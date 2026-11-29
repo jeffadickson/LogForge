@@ -20,13 +20,17 @@
 #pragma comment(lib, "ws2_32.lib")
 #endif
 
+#include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <ctime>
 #include <deque>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -36,9 +40,13 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <source_location>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <thread>
+#include <type_traits>
+#include <unordered_map>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -112,11 +120,23 @@ struct LogConfig {
     std::optional<std::string> run_id;
     LogLevel minimum_level = LogLevel::Trace;
     bool console_enabled = false;
+    bool console_pretty = false;
+    bool console_colorize = true;
     std::optional<std::string> file_path;
     uint64_t max_file_bytes = 10ULL * 1024ULL * 1024ULL;
+    size_t file_retention = 5;
     std::optional<std::string> tcp_endpoint;
     std::optional<std::string> udp_endpoint;
     size_t queue_capacity = 16384;
+    std::optional<std::string> filter_spec;
+    bool include_caller = false;
+    bool redact_enabled = true;
+    std::vector<std::string> redact_keys = {
+        "password", "passwd", "secret", "token", "api_key",
+        "apikey", "authorization", "cookie", "credit_card", "ssn"
+    };
+    size_t sampling_initial = 0;
+    size_t sampling_thereafter = 0;
 };
 
 namespace detail {
@@ -339,6 +359,227 @@ inline SocketHandle connect_tcp(const std::string& ep) {
     return sock;
 }
 
+struct DispatchItem {
+    std::string json;
+    std::string pretty;
+};
+
+inline std::string lower_ascii(std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    for (unsigned char c : s) {
+        out.push_back(static_cast<char>(std::tolower(c)));
+    }
+    return out;
+}
+
+inline std::string trim_ascii(std::string_view s) {
+    size_t start = 0;
+    while (start < s.size() && std::isspace(static_cast<unsigned char>(s[start]))) ++start;
+    size_t end = s.size();
+    while (end > start && std::isspace(static_cast<unsigned char>(s[end - 1]))) --end;
+    return std::string(s.substr(start, end - start));
+}
+
+inline std::optional<LogLevel> parse_level_str(std::string_view s) {
+    auto k = lower_ascii(trim_ascii(s));
+    if (k == "trace") return LogLevel::Trace;
+    if (k == "debug") return LogLevel::Debug;
+    if (k == "info" || k == "success") return LogLevel::Info;
+    if (k == "warn" || k == "warning") return LogLevel::Warn;
+    if (k == "error") return LogLevel::Error;
+    if (k == "fatal") return LogLevel::Fatal;
+    if (k == "off") return LogLevel::Off;
+    return std::nullopt;
+}
+
+inline std::optional<std::string> read_env_var(const char* name) {
+#ifdef _WIN32
+    char* buf = nullptr;
+    size_t len = 0;
+    if (_dupenv_s(&buf, &len, name) != 0 || !buf) return std::nullopt;
+    std::string val(buf);
+    std::free(buf);
+    return val;
+#else
+    const char* v = std::getenv(name);
+    if (!v) return std::nullopt;
+    return std::string(v);
+#endif
+}
+
+struct FilterRule {
+    std::string prefix;
+    LogLevel level = LogLevel::Trace;
+};
+
+inline std::vector<FilterRule> parse_filter_spec(std::string_view spec) {
+    std::vector<FilterRule> rules;
+    size_t pos = 0;
+    while (pos <= spec.size()) {
+        size_t comma = spec.find(',', pos);
+        auto part = (comma == std::string_view::npos) ? spec.substr(pos) : spec.substr(pos, comma - pos);
+        auto trimmed = trim_ascii(part);
+        if (!trimmed.empty()) {
+            auto eq = trimmed.find('=');
+            if (eq == std::string::npos) {
+                if (auto lvl = parse_level_str(trimmed)) {
+                    rules.push_back(FilterRule{"", *lvl});
+                }
+            } else {
+                auto pfx = trim_ascii(std::string_view(trimmed).substr(0, eq));
+                auto rhs = trim_ascii(std::string_view(trimmed).substr(eq + 1));
+                if (auto lvl = parse_level_str(rhs)) {
+                    rules.push_back(FilterRule{std::move(pfx), *lvl});
+                }
+            }
+        }
+        if (comma == std::string_view::npos) break;
+        pos = comma + 1;
+    }
+    std::sort(rules.begin(), rules.end(), [](const FilterRule& a, const FilterRule& b) {
+        return a.prefix.size() > b.prefix.size();
+    });
+    return rules;
+}
+
+inline bool module_matches_pattern(std::string_view logger_name, std::string_view pattern) {
+    if (pattern.empty()) return true;
+    auto l_mod = lower_ascii(logger_name);
+    auto l_pat = lower_ascii(pattern);
+    if (!l_pat.empty() && l_pat.back() == '*') {
+        l_pat.pop_back();
+        return l_mod.rfind(l_pat, 0) == 0;
+    }
+    if (l_mod == l_pat) return true;
+    if (l_mod.size() > l_pat.size() && l_mod.rfind(l_pat, 0) == 0) {
+        char sep = l_mod[l_pat.size()];
+        return sep == '.' || sep == ':' || sep == '/';
+    }
+    return false;
+}
+
+inline std::string format_value_inline(const Value& val) {
+    std::ostringstream oss;
+    std::visit([&](const auto& v) {
+        using T = std::decay_t<decltype(v)>;
+        if constexpr (std::is_same_v<T, std::monostate>) {
+            oss << "null";
+        } else if constexpr (std::is_same_v<T, bool>) {
+            oss << (v ? "true" : "false");
+        } else if constexpr (std::is_same_v<T, int64_t>) {
+            oss << v;
+        } else if constexpr (std::is_same_v<T, double>) {
+            oss << v;
+        } else if constexpr (std::is_same_v<T, std::string>) {
+            oss << v;
+        } else if constexpr (std::is_same_v<T, QuantityValue>) {
+            oss << v.si_value << ' ' << v.display_unit.value_or("SI");
+        }
+    }, val);
+    return oss.str();
+}
+
+inline std::string format_pretty_console(const LogRecord& rec, bool colorize) {
+    const char* reset = colorize ? "\x1b[0m" : "";
+    const char* dim = colorize ? "\x1b[2m" : "";
+    const char* color = "";
+    const char* lbl = to_string(rec.level);
+    bool is_success = false;
+    if (auto it = rec.properties.find("LogSubLevel");
+        it != rec.properties.end() && std::holds_alternative<std::string>(it->second) &&
+        std::get<std::string>(it->second) == "Success") {
+        is_success = true;
+    }
+    if (colorize) {
+        if (is_success) color = "\x1b[32m";
+        else {
+            switch (rec.level) {
+                case LogLevel::Trace: color = "\x1b[90m"; break;
+                case LogLevel::Debug: color = "\x1b[36m"; break;
+                case LogLevel::Info: color = "\x1b[34m"; break;
+                case LogLevel::Warn: color = "\x1b[33m"; break;
+                case LogLevel::Error: color = "\x1b[31m"; break;
+                case LogLevel::Fatal: color = "\x1b[35;1m"; break;
+                case LogLevel::Off: color = ""; break;
+            }
+        }
+    }
+    if (is_success) lbl = "Success";
+
+    std::ostringstream oss;
+    oss << dim << rec.timestamp_utc << reset << " | "
+        << color << std::left << std::setw(7) << lbl << reset << " | "
+        << rec.logger << " | " << rec.message;
+    if (rec.stage) oss << " [stage=" << *rec.stage << ']';
+    if (rec.elapsed_ms) oss << " (" << std::fixed << std::setprecision(1) << *rec.elapsed_ms << "ms)";
+    if (!rec.properties.empty()) {
+        oss << " {";
+        bool first = true;
+        for (const auto& [k, v] : rec.properties) {
+            if (!first) oss << ", ";
+            first = false;
+            oss << k << '=' << format_value_inline(v);
+        }
+        oss << '}';
+    }
+    if (rec.exception) oss << "\n  EXC: " << *rec.exception;
+    return oss.str();
+}
+
+inline void redact_record_if_enabled(LogRecord& rec, const LogConfig& cfg) {
+    if (!cfg.redact_enabled || cfg.redact_keys.empty() || rec.properties.empty()) return;
+    std::vector<std::string> lower_keys;
+    lower_keys.reserve(cfg.redact_keys.size());
+    for (const auto& k : cfg.redact_keys) {
+        lower_keys.push_back(lower_ascii(k));
+    }
+    for (auto& [k, v] : rec.properties) {
+        auto lk = lower_ascii(k);
+        for (const auto& rk : lower_keys) {
+            if (!rk.empty() && lk == rk) {
+                v = Value(std::string("[REDACTED]"));
+                break;
+            }
+        }
+    }
+}
+
+inline void rotate_and_prune_file(const std::string& path_str, size_t retention) {
+    static std::atomic<uint64_t> rot_seq{1};
+    std::error_code ec;
+    auto p = std::filesystem::path(path_str);
+    auto parent = p.has_parent_path() ? p.parent_path() : std::filesystem::path(".");
+    auto fname = p.filename().string();
+    uint64_t seq = rot_seq.fetch_add(1, std::memory_order_relaxed);
+    auto bak = parent / (fname + "." + std::to_string(seq) + ".bak");
+    while (std::filesystem::exists(bak, ec)) {
+        seq = rot_seq.fetch_add(1, std::memory_order_relaxed);
+        bak = parent / (fname + "." + std::to_string(seq) + ".bak");
+    }
+    std::filesystem::rename(p, bak, ec);
+    if (retention == 0) return;
+
+    std::vector<std::pair<std::filesystem::file_time_type, std::filesystem::path>> rotated;
+    std::string prefix = fname + ".";
+    for (const auto& entry : std::filesystem::directory_iterator(parent, ec)) {
+        if (!entry.is_regular_file(ec)) continue;
+        auto ename = entry.path().filename().string();
+        if (ename.rfind(prefix, 0) == 0 && ename.size() > 4 &&
+            ename.substr(ename.size() - 4) == ".bak") {
+            rotated.emplace_back(entry.last_write_time(ec), entry.path());
+        }
+    }
+    if (rotated.size() > retention) {
+        std::sort(rotated.begin(), rotated.end(), [](const auto& a, const auto& b) {
+            return a.first > b.first;
+        });
+        for (size_t i = retention; i < rotated.size(); ++i) {
+            std::filesystem::remove(rotated[i].second, ec);
+        }
+    }
+}
+
 class Dispatcher {
 public:
     explicit Dispatcher(LogConfig cfg) : cfg_(std::move(cfg)) {
@@ -347,13 +588,13 @@ public:
 
     ~Dispatcher() { shutdown(); }
 
-    void enqueue(std::string line) {
+    void enqueue(DispatchItem item) {
         std::lock_guard<std::mutex> lk(mu_);
         if (stopping_) return;
         if (queue_.size() >= cfg_.queue_capacity) {
             queue_.pop_front();
         }
-        queue_.push_back(std::move(line));
+        queue_.push_back(std::move(item));
         cv_.notify_one();
     }
 
@@ -379,7 +620,7 @@ public:
 private:
     void run() {
         while (true) {
-            std::string line;
+            DispatchItem item;
             {
                 std::unique_lock<std::mutex> lk(mu_);
                 cv_.wait(lk, [&] { return stopping_ || !queue_.empty(); });
@@ -387,12 +628,12 @@ private:
                     cv_flushed_.notify_all();
                     break;
                 }
-                line = std::move(queue_.front());
+                item = std::move(queue_.front());
                 queue_.pop_front();
                 in_flight_ = true;
             }
 
-            dispatch(line);
+            dispatch(item);
 
             {
                 std::lock_guard<std::mutex> lk(mu_);
@@ -402,16 +643,21 @@ private:
         }
     }
 
-    void dispatch(const std::string& line) {
+    void dispatch(const DispatchItem& item) {
+        const std::string& line = item.json;
         if (cfg_.console_enabled) {
-            std::cout << line << '\n';
+            if (cfg_.console_pretty && !item.pretty.empty()) {
+                std::cout << item.pretty << '\n';
+            } else {
+                std::cout << line << '\n';
+            }
         }
         if (cfg_.file_path) {
             std::error_code ec;
             auto p = std::filesystem::path(*cfg_.file_path);
             if (p.has_parent_path()) std::filesystem::create_directories(p.parent_path(), ec);
             if (std::filesystem::exists(p, ec) && std::filesystem::file_size(p, ec) >= cfg_.max_file_bytes) {
-                std::filesystem::rename(p, *cfg_.file_path + ".bak", ec);
+                rotate_and_prune_file(*cfg_.file_path, cfg_.file_retention);
             }
             std::ofstream ofs(*cfg_.file_path, std::ios::app | std::ios::binary);
             if (ofs) {
@@ -464,7 +710,7 @@ private:
     std::mutex mu_;
     std::condition_variable cv_;
     std::condition_variable cv_flushed_;
-    std::deque<std::string> queue_;
+    std::deque<DispatchItem> queue_;
     bool stopping_ = false;
     bool in_flight_ = false;
     uint64_t enqueued_seq_ = 0;
@@ -477,11 +723,37 @@ inline std::vector<std::vector<Field>>& thread_scope_stack() {
     return stack;
 }
 
+struct SinkEntry {
+    uint64_t id = 0;
+    LogLevel min_level = LogLevel::Trace;
+    std::function<bool(const LogRecord&)> filter;
+    std::function<void(const LogRecord&)> fn;
+};
+
+struct PatcherEntry {
+    uint64_t id = 0;
+    std::function<void(LogRecord&)> fn;
+};
+
+struct SampleBucket {
+    int64_t second = 0;
+    size_t count = 0;
+};
+
 struct GlobalState {
     std::mutex mu;
     LogConfig config;
     std::map<std::string, Value> global_props;
-    std::vector<std::function<void(const LogRecord&)>> sinks;
+    std::vector<SinkEntry> sinks;
+    uint64_t next_sink_id = 1;
+    std::vector<PatcherEntry> patchers;
+    uint64_t next_patcher_id = 1;
+    std::vector<std::string> disabled_modules;
+    std::vector<FilterRule> filter_rules;
+    bool backtrace_enabled = false;
+    size_t backtrace_capacity = 0;
+    std::deque<LogRecord> backtrace_ring;
+    std::unordered_map<std::string, SampleBucket> sample_buckets;
     std::unique_ptr<Dispatcher> dispatcher;
 
     GlobalState() {
@@ -500,11 +772,47 @@ inline std::atomic<int>& effective_min_level() {
 }
 
 inline void recompute_effective_min_level(const GlobalState& st) noexcept {
-    if (!st.config.enabled || (st.sinks.empty() && !st.dispatcher)) {
+    if (!st.config.enabled || (st.sinks.empty() && !st.dispatcher && !st.backtrace_enabled)) {
         effective_min_level().store(static_cast<int>(LogLevel::Off), std::memory_order_relaxed);
+    } else if (st.backtrace_enabled || !st.filter_rules.empty()) {
+        effective_min_level().store(static_cast<int>(LogLevel::Trace), std::memory_order_relaxed);
     } else {
         effective_min_level().store(static_cast<int>(st.config.minimum_level), std::memory_order_relaxed);
     }
+}
+
+inline bool is_module_disabled(const GlobalState& st, const std::string& logger_name) {
+    for (const auto& disabled : st.disabled_modules) {
+        if (module_matches_pattern(logger_name, disabled)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+inline bool module_level_allows(const GlobalState& st, LogLevel lvl, const std::string& logger_name) {
+    for (const auto& rule : st.filter_rules) {
+        if (module_matches_pattern(logger_name, rule.prefix)) {
+            return static_cast<int>(lvl) >= static_cast<int>(rule.level);
+        }
+    }
+    return static_cast<int>(lvl) >= static_cast<int>(st.config.minimum_level);
+}
+
+inline bool sample_allow_locked(GlobalState& st, LogLevel lvl, const std::string& logger, const std::string& msg) {
+    if (st.config.sampling_initial == 0) return true;
+    auto now_sec = std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    std::string key = std::to_string(static_cast<int>(lvl)) + "|" + logger + "|" + msg;
+    auto& bucket = st.sample_buckets[key];
+    if (bucket.second != now_sec) {
+        bucket.second = now_sec;
+        bucket.count = 0;
+    }
+    ++bucket.count;
+    if (bucket.count <= st.config.sampling_initial) return true;
+    if (st.config.sampling_thereafter == 0) return false;
+    return ((bucket.count - st.config.sampling_initial - 1) % st.config.sampling_thereafter) == 0;
 }
 
 } // namespace detail
@@ -529,8 +837,8 @@ private:
 
 class StageGuard {
 public:
-    StageGuard(std::string stage_name, std::vector<Field> fields)
-        : state_(std::make_unique<State>(std::move(stage_name), std::move(fields))) {}
+    StageGuard(std::string stage_name, std::vector<Field> fields, std::optional<std::string> logger_name = std::nullopt)
+        : state_(std::make_unique<State>(std::move(stage_name), std::move(fields), std::move(logger_name))) {}
     StageGuard() noexcept = default;
 
     StageGuard(const StageGuard&) = delete;
@@ -553,16 +861,22 @@ private:
     struct State {
         std::string stage_name;
         std::vector<Field> fields;
+        std::optional<std::string> logger_name;
         std::chrono::steady_clock::time_point start;
         std::optional<std::string> failure;
         std::vector<Artifact> artifacts;
         bool finished = false;
 
-        State(std::string name, std::vector<Field> f)
-            : stage_name(std::move(name)), fields(std::move(f)), start(std::chrono::steady_clock::now()) {}
+        State(std::string name, std::vector<Field> f, std::optional<std::string> ln)
+            : stage_name(std::move(name)),
+              fields(std::move(f)),
+              logger_name(std::move(ln)),
+              start(std::chrono::steady_clock::now()) {}
     };
     std::unique_ptr<State> state_;
 };
+
+class BoundLogger;
 
 class Log {
 public:
@@ -585,12 +899,20 @@ public:
 
     static void configure(LogConfig cfg) {
         if (cfg.machine.empty()) cfg.machine = detail::default_hostname();
+        auto spec = cfg.filter_spec;
+        if (!spec || spec->empty()) {
+            spec = detail::read_env_var("LOGFORGE_FILTER");
+        }
+        auto rules = (spec && !spec->empty()) ? detail::parse_filter_spec(*spec) : std::vector<detail::FilterRule>{};
+
         auto& st = detail::global_state();
         std::unique_ptr<detail::Dispatcher> old;
         {
             std::lock_guard<std::mutex> lk(st.mu);
             old = std::move(st.dispatcher);
             st.config = std::move(cfg);
+            st.filter_rules = std::move(rules);
+            st.sample_buckets.clear();
             bool needs_bg = st.config.enabled &&
                             (st.config.console_enabled || st.config.file_path.has_value() ||
                              st.config.tcp_endpoint.has_value() || st.config.udp_endpoint.has_value());
@@ -627,11 +949,93 @@ public:
         detail::recompute_effective_min_level(st);
     }
 
-    static void add_sink(std::function<void(const LogRecord&)> sink) {
+    static void set_filter_spec(const std::string& spec) {
+        auto rules = detail::parse_filter_spec(spec);
         auto& st = detail::global_state();
         std::lock_guard<std::mutex> lk(st.mu);
-        st.sinks.push_back(std::move(sink));
+        st.config.filter_spec = spec.empty() ? std::nullopt : std::optional<std::string>(spec);
+        st.filter_rules = std::move(rules);
         detail::recompute_effective_min_level(st);
+    }
+
+    static void disable(const std::string& module_prefix) {
+        auto& st = detail::global_state();
+        std::lock_guard<std::mutex> lk(st.mu);
+        if (std::find(st.disabled_modules.begin(), st.disabled_modules.end(), module_prefix) == st.disabled_modules.end()) {
+            st.disabled_modules.push_back(module_prefix);
+        }
+    }
+
+    static void enable(const std::string& module_prefix) {
+        auto& st = detail::global_state();
+        std::lock_guard<std::mutex> lk(st.mu);
+        st.disabled_modules.erase(
+            std::remove(st.disabled_modules.begin(), st.disabled_modules.end(), module_prefix),
+            st.disabled_modules.end());
+    }
+
+    static void enable_backtrace(size_t capacity = 64) {
+        auto& st = detail::global_state();
+        std::lock_guard<std::mutex> lk(st.mu);
+        st.backtrace_enabled = capacity > 0;
+        st.backtrace_capacity = capacity;
+        while (st.backtrace_ring.size() > st.backtrace_capacity) {
+            st.backtrace_ring.pop_front();
+        }
+        detail::recompute_effective_min_level(st);
+    }
+
+    static void disable_backtrace() {
+        auto& st = detail::global_state();
+        std::lock_guard<std::mutex> lk(st.mu);
+        st.backtrace_enabled = false;
+        st.backtrace_capacity = 0;
+        st.backtrace_ring.clear();
+        detail::recompute_effective_min_level(st);
+    }
+
+    static size_t dump_backtrace() {
+        auto& st = detail::global_state();
+        std::deque<LogRecord> records;
+        LogConfig cfg;
+        std::vector<detail::SinkEntry> sinks;
+        bool has_dispatcher = false;
+        {
+            std::lock_guard<std::mutex> lk(st.mu);
+            records = std::move(st.backtrace_ring);
+            st.backtrace_ring.clear();
+            cfg = st.config;
+            sinks = st.sinks;
+            has_dispatcher = (st.dispatcher != nullptr);
+        }
+        size_t count = records.size();
+        for (auto& rec : records) {
+            rec.properties["Backtrace"] = Value(true);
+            deliver_record(rec, cfg, sinks, has_dispatcher);
+        }
+        return count;
+    }
+
+    static uint64_t add_sink(
+        std::function<void(const LogRecord&)> sink,
+        LogLevel min_level = LogLevel::Trace,
+        std::function<bool(const LogRecord&)> filter = nullptr) {
+        auto& st = detail::global_state();
+        std::lock_guard<std::mutex> lk(st.mu);
+        uint64_t id = st.next_sink_id++;
+        st.sinks.push_back(detail::SinkEntry{id, min_level, std::move(filter), std::move(sink)});
+        detail::recompute_effective_min_level(st);
+        return id;
+    }
+
+    static bool remove_sink(uint64_t id) {
+        auto& st = detail::global_state();
+        std::lock_guard<std::mutex> lk(st.mu);
+        auto it = std::remove_if(st.sinks.begin(), st.sinks.end(), [id](const auto& s) { return s.id == id; });
+        bool removed = it != st.sinks.end();
+        st.sinks.erase(it, st.sinks.end());
+        detail::recompute_effective_min_level(st);
+        return removed;
     }
 
     static void clear_sinks() {
@@ -639,6 +1043,29 @@ public:
         std::lock_guard<std::mutex> lk(st.mu);
         st.sinks.clear();
         detail::recompute_effective_min_level(st);
+    }
+
+    static uint64_t add_patcher(std::function<void(LogRecord&)> patcher) {
+        auto& st = detail::global_state();
+        std::lock_guard<std::mutex> lk(st.mu);
+        uint64_t id = st.next_patcher_id++;
+        st.patchers.push_back(detail::PatcherEntry{id, std::move(patcher)});
+        return id;
+    }
+
+    static bool remove_patcher(uint64_t id) {
+        auto& st = detail::global_state();
+        std::lock_guard<std::mutex> lk(st.mu);
+        auto it = std::remove_if(st.patchers.begin(), st.patchers.end(), [id](const auto& p) { return p.id == id; });
+        bool removed = it != st.patchers.end();
+        st.patchers.erase(it, st.patchers.end());
+        return removed;
+    }
+
+    static void clear_patchers() {
+        auto& st = detail::global_state();
+        std::lock_guard<std::mutex> lk(st.mu);
+        st.patchers.clear();
     }
 
     static void set_global_property(const std::string& key, Value val) {
@@ -652,6 +1079,10 @@ public:
         std::lock_guard<std::mutex> lk(st.mu);
         st.config.run_id = std::move(run_id);
     }
+
+    static BoundLogger bind(std::vector<Field> fields, std::optional<std::string> logger_name = std::nullopt);
+    static BoundLogger with_logger(std::string logger_name);
+    static BoundLogger with_caller(std::source_location loc = std::source_location::current());
 
     [[nodiscard]] static ScopeGuard scope(std::vector<Field> fields) {
         if (!is_any_enabled()) return ScopeGuard();
@@ -718,23 +1149,73 @@ public:
         quantity(name, si_value, kind, std::move(display_unit), standard_uncertainty, std::move(fields));
     }
 
-    static void trace(const std::string& msg, std::vector<Field> fields = {}) {
-        emit(LogLevel::Trace, msg, std::nullopt, std::nullopt, std::nullopt, std::nullopt, {}, std::move(fields));
+    static void trace(const std::string& msg, std::vector<Field> fields = {},
+                      std::source_location loc = std::source_location::current()) {
+        emit_with_caller(LogLevel::Trace, msg, std::nullopt, std::nullopt, std::move(fields), loc);
     }
-    static void debug(const std::string& msg, std::vector<Field> fields = {}) {
-        emit(LogLevel::Debug, msg, std::nullopt, std::nullopt, std::nullopt, std::nullopt, {}, std::move(fields));
+    static void debug(const std::string& msg, std::vector<Field> fields = {},
+                      std::source_location loc = std::source_location::current()) {
+        emit_with_caller(LogLevel::Debug, msg, std::nullopt, std::nullopt, std::move(fields), loc);
     }
-    static void info(const std::string& msg, std::vector<Field> fields = {}) {
-        emit(LogLevel::Info, msg, std::nullopt, std::nullopt, std::nullopt, std::nullopt, {}, std::move(fields));
+    static void info(const std::string& msg, std::vector<Field> fields = {},
+                     std::source_location loc = std::source_location::current()) {
+        emit_with_caller(LogLevel::Info, msg, std::nullopt, std::nullopt, std::move(fields), loc);
     }
-    static void warn(const std::string& msg, std::vector<Field> fields = {}) {
-        emit(LogLevel::Warn, msg, std::nullopt, std::nullopt, std::nullopt, std::nullopt, {}, std::move(fields));
+    static void success(const std::string& msg, std::vector<Field> fields = {},
+                        std::source_location loc = std::source_location::current()) {
+        fields.emplace_back("LogSubLevel", std::string("Success"));
+        emit_with_caller(LogLevel::Info, msg, std::nullopt, std::nullopt, std::move(fields), loc);
     }
-    static void error(const std::string& msg, std::optional<std::string> ex = std::nullopt, std::vector<Field> fields = {}) {
-        emit(LogLevel::Error, msg, std::move(ex), std::nullopt, std::nullopt, std::nullopt, {}, std::move(fields));
+    static void warn(const std::string& msg, std::vector<Field> fields = {},
+                     std::source_location loc = std::source_location::current()) {
+        emit_with_caller(LogLevel::Warn, msg, std::nullopt, std::nullopt, std::move(fields), loc);
     }
-    static void fatal(const std::string& msg, std::optional<std::string> ex = std::nullopt, std::vector<Field> fields = {}) {
-        emit(LogLevel::Fatal, msg, std::move(ex), std::nullopt, std::nullopt, std::nullopt, {}, std::move(fields));
+    static void error(const std::string& msg, std::optional<std::string> ex = std::nullopt,
+                      std::vector<Field> fields = {},
+                      std::source_location loc = std::source_location::current()) {
+        emit_with_caller(LogLevel::Error, msg, std::move(ex), std::nullopt, std::move(fields), loc);
+    }
+    static void fatal(const std::string& msg, std::optional<std::string> ex = std::nullopt,
+                      std::vector<Field> fields = {},
+                      std::source_location loc = std::source_location::current()) {
+        emit_with_caller(LogLevel::Fatal, msg, std::move(ex), std::nullopt, std::move(fields), loc);
+    }
+
+    template <typename Fn>
+    static auto catch_call(Fn&& fn,
+                           const std::string& context_msg = "Unhandled exception caught",
+                           bool reraise = false,
+                           std::vector<Field> fields = {},
+                           std::source_location loc = std::source_location::current())
+        -> std::conditional_t<std::is_void_v<std::invoke_result_t<Fn>>, void, std::optional<std::invoke_result_t<Fn>>> {
+        using R = std::invoke_result_t<Fn>;
+        try {
+            if constexpr (std::is_void_v<R>) {
+                std::forward<Fn>(fn)();
+                return;
+            } else {
+                return std::optional<R>(std::forward<Fn>(fn)());
+            }
+        } catch (const std::exception& ex) {
+            emit_with_caller(LogLevel::Error, context_msg, std::string(ex.what()), std::nullopt, std::move(fields), loc);
+            if (reraise) throw;
+            if constexpr (!std::is_void_v<R>) return std::nullopt;
+        } catch (...) {
+            emit_with_caller(LogLevel::Error, context_msg, std::string("unknown exception"), std::nullopt, std::move(fields), loc);
+            if (reraise) throw;
+            if constexpr (!std::is_void_v<R>) return std::nullopt;
+        }
+    }
+
+    template <typename Fn, typename T>
+    static T catch_or(Fn&& fn,
+                      T fallback,
+                      const std::string& context_msg = "Unhandled exception caught",
+                      std::vector<Field> fields = {},
+                      std::source_location loc = std::source_location::current()) {
+        auto res = catch_call(std::forward<Fn>(fn), context_msg, false, std::move(fields), loc);
+        if (res.has_value()) return *res;
+        return fallback;
     }
 
     static void screenshot(const std::string& msg, const std::string& image_path,
@@ -786,60 +1267,258 @@ public:
         auto& st = detail::global_state();
         LogConfig cfg;
         std::map<std::string, Value> props;
-        std::vector<std::function<void(const LogRecord&)>> sinks;
+        std::vector<detail::SinkEntry> sinks;
+        std::vector<detail::PatcherEntry> patchers;
+        std::deque<LogRecord> backtrace_dump;
+        std::string resolved_logger;
         bool has_dispatcher = false;
+        bool should_deliver_direct = false;
+
+        std::optional<LogRecord> pending_rec;
+        bool level_pass = false;
+        bool bt_enabled = false;
+        size_t bt_capacity = 0;
 
         {
             std::lock_guard<std::mutex> lk(st.mu);
-            if (!st.config.enabled || static_cast<int>(level) < static_cast<int>(st.config.minimum_level)) return;
-            if (st.sinks.empty() && !st.dispatcher) return;
+            if (!st.config.enabled) return;
+            if (st.sinks.empty() && !st.dispatcher && !st.backtrace_enabled) return;
+
             cfg = st.config;
+            resolved_logger = logger.value_or(cfg.application);
+            if (detail::is_module_disabled(st, resolved_logger)) return;
+
+            level_pass = detail::module_level_allows(st, level, resolved_logger);
+            bt_enabled = st.backtrace_enabled;
+            bt_capacity = st.backtrace_capacity;
+            if (!level_pass && !bt_enabled) return;
+
             props = st.global_props;
+            for (const auto& frame : detail::thread_scope_stack()) {
+                for (const auto& [k, v] : frame) {
+                    props[k] = v;
+                }
+            }
+            for (auto& [k, v] : fields) {
+                props[k] = std::move(v);
+            }
+
+            if (level_pass && level != LogLevel::Fatal && !detail::sample_allow_locked(st, level, resolved_logger, message)) {
+                return;
+            }
+
             sinks = st.sinks;
+            patchers = st.patchers;
             has_dispatcher = (st.dispatcher != nullptr);
+            should_deliver_direct = !sinks.empty() || has_dispatcher;
+
+            std::optional<std::string> run_id = cfg.run_id;
+            if (auto it = props.find("RunId"); it != props.end() && std::holds_alternative<std::string>(it->second)) {
+                run_id = std::get<std::string>(it->second);
+            }
+
+            pending_rec.emplace(LogRecord{
+                detail::iso_utc_now(),
+                level,
+                resolved_logger,
+                message,
+                std::move(exception),
+                std::move(run_id),
+                cfg.machine,
+                cfg.application,
+                detail::current_pid(),
+                std::move(stage),
+                elapsed_ms,
+                std::move(props),
+                std::move(artifacts)
+            });
         }
 
-        for (const auto& frame : detail::thread_scope_stack()) {
-            for (const auto& [k, v] : frame) {
-                props[k] = v;
+        LogRecord& rec = *pending_rec;
+        for (const auto& p : patchers) {
+            p.fn(rec);
+        }
+        detail::redact_record_if_enabled(rec, cfg);
+
+        if (bt_enabled) {
+            std::lock_guard<std::mutex> lk(st.mu);
+            if (!level_pass) {
+                if (st.backtrace_enabled && st.backtrace_capacity > 0) {
+                    if (st.backtrace_ring.size() >= st.backtrace_capacity) {
+                        st.backtrace_ring.pop_front();
+                    }
+                    st.backtrace_ring.push_back(std::move(rec));
+                }
+                return;
+            }
+            if (static_cast<int>(level) >= static_cast<int>(LogLevel::Error)) {
+                if (!st.backtrace_ring.empty()) {
+                    backtrace_dump = std::move(st.backtrace_ring);
+                    st.backtrace_ring.clear();
+                }
+            } else if (bt_capacity > 0 && st.backtrace_enabled) {
+                if (st.backtrace_ring.size() >= st.backtrace_capacity) {
+                    st.backtrace_ring.pop_front();
+                }
+                st.backtrace_ring.push_back(rec);
             }
         }
-        for (auto& [k, v] : fields) {
-            props[k] = std::move(v);
+
+        if (!should_deliver_direct) return;
+
+        for (auto& b_rec : backtrace_dump) {
+            b_rec.properties["Backtrace"] = Value(true);
+            deliver_record(b_rec, cfg, sinks, has_dispatcher);
         }
+        deliver_record(rec, cfg, sinks, has_dispatcher);
+    }
 
-        std::optional<std::string> run_id = cfg.run_id;
-        if (auto it = props.find("RunId"); it != props.end() && std::holds_alternative<std::string>(it->second)) {
-            run_id = std::get<std::string>(it->second);
-        }
-
-        LogRecord rec{
-            detail::iso_utc_now(),
-            level,
-            logger.value_or(cfg.application),
-            message,
-            std::move(exception),
-            std::move(run_id),
-            cfg.machine,
-            cfg.application,
-            detail::current_pid(),
-            std::move(stage),
-            elapsed_ms,
-            std::move(props),
-            std::move(artifacts)
-        };
-
-        for (const auto& sink : sinks) {
-            sink(rec);
-        }
-
-        if (has_dispatcher) {
-            auto json = detail::serialize_record(rec);
+private:
+    static void emit_with_caller(LogLevel level,
+                                 const std::string& message,
+                                 std::optional<std::string> exception,
+                                 std::optional<std::string> logger,
+                                 std::vector<Field> fields,
+                                 const std::source_location& loc) {
+        if (!is_enabled(level)) return;
+        bool want_caller = false;
+        {
+            auto& st = detail::global_state();
             std::lock_guard<std::mutex> lk(st.mu);
-            if (st.dispatcher) st.dispatcher->enqueue(std::move(json));
+            want_caller = st.config.include_caller;
+        }
+        if (want_caller) {
+            fields.emplace_back("SourceFile", std::string(loc.file_name()));
+            fields.emplace_back("SourceLine", static_cast<int64_t>(loc.line()));
+            fields.emplace_back("SourceFunction", std::string(loc.function_name()));
+        }
+        emit(level, message, std::move(exception), std::move(logger), std::nullopt, std::nullopt, {}, std::move(fields));
+    }
+
+    static void deliver_record(const LogRecord& rec,
+                               const LogConfig& cfg,
+                               const std::vector<detail::SinkEntry>& sinks,
+                               bool has_dispatcher) {
+        for (const auto& s : sinks) {
+            if (static_cast<int>(rec.level) < static_cast<int>(s.min_level)) continue;
+            if (s.filter && !s.filter(rec)) continue;
+            s.fn(rec);
+        }
+        if (has_dispatcher) {
+            detail::DispatchItem item;
+            item.json = detail::serialize_record(rec);
+            if (cfg.console_enabled && cfg.console_pretty) {
+                item.pretty = detail::format_pretty_console(rec, cfg.console_colorize);
+            }
+            auto& st = detail::global_state();
+            std::lock_guard<std::mutex> lk(st.mu);
+            if (st.dispatcher) st.dispatcher->enqueue(std::move(item));
         }
     }
 };
+
+class BoundLogger {
+public:
+    BoundLogger(std::map<std::string, Value> bound_fields, std::optional<std::string> logger_name)
+        : bound_fields_(std::move(bound_fields)), logger_name_(std::move(logger_name)) {}
+
+    BoundLogger bind(std::vector<Field> extra, std::optional<std::string> logger_override = std::nullopt) const {
+        auto merged = bound_fields_;
+        for (auto& [k, v] : extra) {
+            merged[k] = std::move(v);
+        }
+        return BoundLogger(std::move(merged), logger_override ? logger_override : logger_name_);
+    }
+
+    BoundLogger with_logger(std::string logger_name) const {
+        return BoundLogger(bound_fields_, std::move(logger_name));
+    }
+
+    BoundLogger with_caller(std::source_location loc = std::source_location::current()) const {
+        return bind({
+            {"SourceFile", std::string(loc.file_name())},
+            {"SourceLine", static_cast<int64_t>(loc.line())},
+            {"SourceFunction", std::string(loc.function_name())}
+        });
+    }
+
+    void trace(const std::string& msg, std::vector<Field> fields = {}) const { emit_bound(LogLevel::Trace, msg, std::nullopt, std::move(fields)); }
+    void debug(const std::string& msg, std::vector<Field> fields = {}) const { emit_bound(LogLevel::Debug, msg, std::nullopt, std::move(fields)); }
+    void info(const std::string& msg, std::vector<Field> fields = {}) const { emit_bound(LogLevel::Info, msg, std::nullopt, std::move(fields)); }
+    void success(const std::string& msg, std::vector<Field> fields = {}) const {
+        fields.emplace_back("LogSubLevel", std::string("Success"));
+        emit_bound(LogLevel::Info, msg, std::nullopt, std::move(fields));
+    }
+    void warn(const std::string& msg, std::vector<Field> fields = {}) const { emit_bound(LogLevel::Warn, msg, std::nullopt, std::move(fields)); }
+    void error(const std::string& msg, std::optional<std::string> ex = std::nullopt, std::vector<Field> fields = {}) const {
+        emit_bound(LogLevel::Error, msg, std::move(ex), std::move(fields));
+    }
+    void fatal(const std::string& msg, std::optional<std::string> ex = std::nullopt, std::vector<Field> fields = {}) const {
+        emit_bound(LogLevel::Fatal, msg, std::move(ex), std::move(fields));
+    }
+
+    [[nodiscard]] StageGuard stage(std::string stage_name, std::vector<Field> fields = {}) const {
+        if (!Log::is_enabled(LogLevel::Info)) return StageGuard();
+        return StageGuard(std::move(stage_name), merge_fields(std::move(fields)), logger_name_);
+    }
+
+    template <typename Fn>
+    auto catch_call(Fn&& fn, const std::string& context_msg = "Unhandled exception caught", bool reraise = false) const
+        -> std::conditional_t<std::is_void_v<std::invoke_result_t<Fn>>, void, std::optional<std::invoke_result_t<Fn>>> {
+        using R = std::invoke_result_t<Fn>;
+        try {
+            if constexpr (std::is_void_v<R>) {
+                std::forward<Fn>(fn)();
+                return;
+            } else {
+                return std::optional<R>(std::forward<Fn>(fn)());
+            }
+        } catch (const std::exception& ex) {
+            emit_bound(LogLevel::Error, context_msg, std::string(ex.what()), {});
+            if (reraise) throw;
+            if constexpr (!std::is_void_v<R>) return std::nullopt;
+        } catch (...) {
+            emit_bound(LogLevel::Error, context_msg, std::string("unknown exception"), {});
+            if (reraise) throw;
+            if constexpr (!std::is_void_v<R>) return std::nullopt;
+        }
+    }
+
+private:
+    std::vector<Field> merge_fields(std::vector<Field> extra) const {
+        std::vector<Field> merged;
+        merged.reserve(bound_fields_.size() + extra.size());
+        for (const auto& [k, v] : bound_fields_) merged.emplace_back(k, v);
+        for (auto& kv : extra) merged.push_back(std::move(kv));
+        return merged;
+    }
+
+    void emit_bound(LogLevel lvl, const std::string& msg, std::optional<std::string> ex, std::vector<Field> extra) const {
+        if (!Log::is_enabled(lvl)) return;
+        Log::emit(lvl, msg, std::move(ex), logger_name_, std::nullopt, std::nullopt, {}, merge_fields(std::move(extra)));
+    }
+
+    std::map<std::string, Value> bound_fields_;
+    std::optional<std::string> logger_name_;
+};
+
+inline BoundLogger Log::bind(std::vector<Field> fields, std::optional<std::string> logger_name) {
+    std::map<std::string, Value> m;
+    for (auto& [k, v] : fields) m[k] = std::move(v);
+    return BoundLogger(std::move(m), std::move(logger_name));
+}
+
+inline BoundLogger Log::with_logger(std::string logger_name) {
+    return BoundLogger({}, std::move(logger_name));
+}
+
+inline BoundLogger Log::with_caller(std::source_location loc) {
+    return bind({
+        {"SourceFile", std::string(loc.file_name())},
+        {"SourceLine", static_cast<int64_t>(loc.line())},
+        {"SourceFunction", std::string(loc.function_name())}
+    });
+}
 
 inline StageGuard::~StageGuard() {
     if (!state_ || state_->finished) return;
@@ -849,10 +1528,10 @@ inline StageGuard::~StageGuard() {
     std::ostringstream oss;
     if (state_->failure) {
         oss << "Stage '" << state_->stage_name << "' failed after " << std::fixed << std::setprecision(1) << elapsed << "ms: " << *state_->failure;
-        Log::emit(LogLevel::Error, oss.str(), state_->failure, std::nullopt, state_->stage_name, elapsed, std::move(state_->artifacts), std::move(state_->fields));
+        Log::emit(LogLevel::Error, oss.str(), state_->failure, state_->logger_name, state_->stage_name, elapsed, std::move(state_->artifacts), std::move(state_->fields));
     } else {
         oss << "Stage '" << state_->stage_name << "' completed in " << std::fixed << std::setprecision(1) << elapsed << "ms";
-        Log::emit(LogLevel::Info, oss.str(), std::nullopt, std::nullopt, state_->stage_name, elapsed, std::move(state_->artifacts), std::move(state_->fields));
+        Log::emit(LogLevel::Info, oss.str(), std::nullopt, state_->logger_name, state_->stage_name, elapsed, std::move(state_->artifacts), std::move(state_->fields));
     }
 }
 
@@ -862,8 +1541,12 @@ inline StageGuard::~StageGuard() {
 #define LOGFORGE_TRACE(msg, ...) ((void)0)
 #define LOGFORGE_DEBUG(msg, ...) ((void)0)
 #define LOGFORGE_INFO(msg, ...)  ((void)0)
+#define LOGFORGE_SUCCESS(msg, ...) ((void)0)
 #define LOGFORGE_WARN(msg, ...)  ((void)0)
 #define LOGFORGE_ERROR(msg, ex, ...) ((void)0)
+#define LOGFORGE_EVERY_N(lvl, n, msg, ...) ((void)0)
+#define LOGFORGE_FIRST_N(lvl, n, msg, ...) ((void)0)
+#define LOGFORGE_CATCH(stmt) do { try { stmt; } catch (...) {} } while (0)
 #else
 #define LOGFORGE_TRACE(msg, ...) \
     do { if (::logforge::Log::is_enabled(::logforge::LogLevel::Trace)) [[unlikely]] { \
@@ -877,6 +1560,10 @@ inline StageGuard::~StageGuard() {
     do { if (::logforge::Log::is_enabled(::logforge::LogLevel::Info)) [[unlikely]] { \
         ::logforge::Log::info((msg), {{"SourceFile", std::string(__FILE__)}, {"SourceLine", int64_t(__LINE__)}, ##__VA_ARGS__}); \
     } } while (0)
+#define LOGFORGE_SUCCESS(msg, ...) \
+    do { if (::logforge::Log::is_enabled(::logforge::LogLevel::Info)) [[unlikely]] { \
+        ::logforge::Log::success((msg), {{"SourceFile", std::string(__FILE__)}, {"SourceLine", int64_t(__LINE__)}, ##__VA_ARGS__}); \
+    } } while (0)
 #define LOGFORGE_WARN(msg, ...) \
     do { if (::logforge::Log::is_enabled(::logforge::LogLevel::Warn)) [[unlikely]] { \
         ::logforge::Log::warn((msg), {{"SourceFile", std::string(__FILE__)}, {"SourceLine", int64_t(__LINE__)}, ##__VA_ARGS__}); \
@@ -885,4 +1572,34 @@ inline StageGuard::~StageGuard() {
     do { if (::logforge::Log::is_enabled(::logforge::LogLevel::Error)) [[unlikely]] { \
         ::logforge::Log::error((msg), (ex), {{"SourceFile", std::string(__FILE__)}, {"SourceLine", int64_t(__LINE__)}, ##__VA_ARGS__}); \
     } } while (0)
+#define LOGFORGE_EVERY_N(lvl, n, msg, ...) \
+    do { \
+        if (::logforge::Log::is_enabled((lvl))) [[unlikely]] { \
+            static ::std::atomic<size_t> _lf_every_cnt{0}; \
+            size_t _lf_step = (n) > 0 ? static_cast<size_t>(n) : 1; \
+            size_t _lf_cur = _lf_every_cnt.fetch_add(1, ::std::memory_order_relaxed); \
+            if ((_lf_cur % _lf_step) == 0) { \
+                ::logforge::Log::emit((lvl), (msg), ::std::nullopt, ::std::nullopt, ::std::nullopt, ::std::nullopt, {}, {{"SourceFile", std::string(__FILE__)}, {"SourceLine", int64_t(__LINE__)}, ##__VA_ARGS__}); \
+            } \
+        } \
+    } while (0)
+#define LOGFORGE_FIRST_N(lvl, n, msg, ...) \
+    do { \
+        if (::logforge::Log::is_enabled((lvl))) [[unlikely]] { \
+            static ::std::atomic<size_t> _lf_first_cnt{0}; \
+            size_t _lf_cur = _lf_first_cnt.fetch_add(1, ::std::memory_order_relaxed); \
+            if (_lf_cur < static_cast<size_t>(n)) { \
+                ::logforge::Log::emit((lvl), (msg), ::std::nullopt, ::std::nullopt, ::std::nullopt, ::std::nullopt, {}, {{"SourceFile", std::string(__FILE__)}, {"SourceLine", int64_t(__LINE__)}, ##__VA_ARGS__}); \
+            } \
+        } \
+    } while (0)
+#define LOGFORGE_CATCH(stmt) \
+    do { \
+        try { stmt; } \
+        catch (const ::std::exception& _lf_ex) { \
+            ::logforge::Log::error("Unhandled exception caught", ::std::string(_lf_ex.what()), {{"SourceFile", std::string(__FILE__)}, {"SourceLine", int64_t(__LINE__)}}); \
+        } catch (...) { \
+            ::logforge::Log::error("Unhandled unknown exception caught", ::std::string("unknown exception"), {{"SourceFile", std::string(__FILE__)}, {"SourceLine", int64_t(__LINE__)}}); \
+        } \
+    } while (0)
 #endif

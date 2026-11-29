@@ -1,3 +1,4 @@
+using System.IO.Compression;
 using System.Net;
 using System.Net.Http;
 using System.Net.Sockets;
@@ -6,14 +7,17 @@ using System.Threading.Channels;
 
 namespace LogForge.StaticLogger.Internal;
 
+internal readonly record struct DispatcherItem(string Ndjson, string? Pretty, ConsoleColor? Color);
+
 internal sealed class BackgroundDispatcher : IDisposable
 {
     private readonly LogConfig _config;
-    private readonly Channel<string> _channel;
+    private readonly Channel<DispatcherItem> _channel;
     private readonly CancellationTokenSource _cts = new();
     private readonly Task _worker;
     private readonly HttpClient? _httpClient;
     private readonly object _fileGate = new();
+    private int _rotateSeq;
 
     private TcpClient? _tcpClient;
     private StreamWriter? _tcpWriter;
@@ -23,7 +27,7 @@ internal sealed class BackgroundDispatcher : IDisposable
     public BackgroundDispatcher(LogConfig config)
     {
         _config = config;
-        _channel = Channel.CreateBounded<string>(new BoundedChannelOptions(Math.Max(64, config.QueueCapacity))
+        _channel = Channel.CreateBounded<DispatcherItem>(new BoundedChannelOptions(Math.Max(64, config.QueueCapacity))
         {
             FullMode = BoundedChannelFullMode.DropOldest,
             SingleReader = true,
@@ -44,7 +48,8 @@ internal sealed class BackgroundDispatcher : IDisposable
         _worker = Task.Run(() => ProcessAsync(_cts.Token));
     }
 
-    public bool Enqueue(string ndjsonLine) => _channel.Writer.TryWrite(ndjsonLine);
+    public bool Enqueue(string ndjsonLine, string? prettyLine = null, ConsoleColor? color = null) =>
+        _channel.Writer.TryWrite(new DispatcherItem(ndjsonLine, prettyLine, color));
 
     public bool Flush(TimeSpan? timeout = null)
     {
@@ -53,7 +58,6 @@ internal sealed class BackgroundDispatcher : IDisposable
         {
             Thread.Sleep(10);
         }
-        // Small grace period for the worker's in-flight write
         Thread.Sleep(25);
         return _channel.Reader.Count == 0;
     }
@@ -62,33 +66,56 @@ internal sealed class BackgroundDispatcher : IDisposable
     {
         try
         {
-            await foreach (var line in _channel.Reader.ReadAllAsync(ct).ConfigureAwait(false))
+            await foreach (var item in _channel.Reader.ReadAllAsync(ct).ConfigureAwait(false))
             {
                 if (_config.ConsoleEnabled)
                 {
-                    Console.Out.WriteLine(line);
+                    if (_config.ConsolePretty && item.Pretty is not null)
+                    {
+                        if (_config.ConsoleColorize && item.Color.HasValue)
+                        {
+                            try
+                            {
+                                var prev = Console.ForegroundColor;
+                                Console.ForegroundColor = item.Color.Value;
+                                Console.Out.WriteLine(item.Pretty);
+                                Console.ForegroundColor = prev;
+                            }
+                            catch
+                            {
+                                Console.Out.WriteLine(item.Pretty);
+                            }
+                        }
+                        else
+                        {
+                            Console.Out.WriteLine(item.Pretty);
+                        }
+                    }
+                    else
+                    {
+                        Console.Out.WriteLine(item.Ndjson);
+                    }
                 }
 
                 if (!string.IsNullOrWhiteSpace(_config.FilePath))
                 {
-                    WriteToFile(line);
+                    WriteToFile(item.Ndjson);
                 }
 
                 if (!string.IsNullOrWhiteSpace(_config.TcpEndpoint))
                 {
-                    await WriteToTcpAsync(line, ct).ConfigureAwait(false);
+                    await WriteToTcpAsync(item.Ndjson, ct).ConfigureAwait(false);
                 }
 
                 if (_udpClient is not null && _udpEndPoint is not null)
                 {
                     try
                     {
-                        var bytes = Encoding.UTF8.GetBytes(line + "\n");
+                        var bytes = Encoding.UTF8.GetBytes(item.Ndjson + "\n");
                         await _udpClient.SendAsync(bytes, bytes.Length, _udpEndPoint).ConfigureAwait(false);
                     }
                     catch
                     {
-                        // Ignore transient UDP failures
                     }
                 }
 
@@ -96,12 +123,11 @@ internal sealed class BackgroundDispatcher : IDisposable
                 {
                     try
                     {
-                        using var content = new StringContent(line + "\n", Encoding.UTF8, "application/x-ndjson");
+                        using var content = new StringContent(item.Ndjson + "\n", Encoding.UTF8, "application/x-ndjson");
                         using var _ = await _httpClient.PostAsync(_config.HttpEndpoint, content, ct).ConfigureAwait(false);
                     }
                     catch
                     {
-                        // Ignore transient HTTP failures
                     }
                 }
             }
@@ -124,8 +150,21 @@ internal sealed class BackgroundDispatcher : IDisposable
 
                 if (File.Exists(path) && new FileInfo(path).Length >= _config.MaxFileBytes)
                 {
-                    var rotated = $"{path}.{DateTime.UtcNow:yyyyMMddHHmmss}.bak";
+                    int seq = ++_rotateSeq;
+                    var rotated = $"{path}.{DateTime.UtcNow:yyyyMMddHHmmssfff}.{seq:D4}.bak";
                     File.Move(path, rotated, overwrite: true);
+                    if (_config.CompressRotatedFiles)
+                    {
+                        var gzPath = rotated + ".gz";
+                        using (var src = File.OpenRead(rotated))
+                        using (var dst = File.Create(gzPath))
+                        using (var gz = new GZipStream(dst, CompressionLevel.Optimal))
+                        {
+                            src.CopyTo(gz);
+                        }
+                        try { File.Delete(rotated); } catch { }
+                    }
+                    PruneRotatedFilesLocked(path);
                 }
 
                 File.AppendAllText(path, line + Environment.NewLine, Encoding.UTF8);
@@ -133,7 +172,30 @@ internal sealed class BackgroundDispatcher : IDisposable
         }
         catch
         {
-            // Ignore file I/O errors in logger sink
+        }
+    }
+
+    private void PruneRotatedFilesLocked(string basePath)
+    {
+        int retention = _config.FileRetentionCount;
+        if (retention <= 0) return;
+
+        try
+        {
+            var dir = Path.GetDirectoryName(basePath);
+            if (string.IsNullOrEmpty(dir)) dir = ".";
+            var prefix = Path.GetFileName(basePath) + ".";
+            var rotated = Directory.GetFiles(dir, $"{prefix}*.bak*", SearchOption.TopDirectoryOnly)
+                .OrderBy(f => f, StringComparer.Ordinal)
+                .ToList();
+            while (rotated.Count > retention)
+            {
+                try { File.Delete(rotated[0]); } catch { }
+                rotated.RemoveAt(0);
+            }
+        }
+        catch
+        {
         }
     }
 

@@ -1,23 +1,35 @@
-"""Zero-dependency static-only structured logger SDK for LogForge (Python 3.10+)."""
+"""Zero-dependency static-only structured logger SDK for LogForge (Python 3.10+).
+Includes zero-eval disabled fast paths, SharpUnits physical quantities,
+Loguru-style ergonomics (bind, catch, opt, patch, enable/disable, retention/compression, diagnose),
+plus industry flagship features: spdlog backtrace ring-buffer, pino secret redaction,
+glog every_n/first_n, zap sampling, and EnvFilter (LOGFORGE_FILTER).
+"""
 
 from __future__ import annotations
 
+import asyncio
+from collections import deque
 import contextvars
 import dataclasses
 import datetime
 import functools
+import gzip
+import inspect
 import json
 import logging
 import mimetypes
 import os
 import queue
 import secrets
+import shutil
 import socket
+import sys
 import threading
 import time
 import traceback
 import urllib.request
-from typing import Any, Callable, Iterable, Optional, TypeVar
+import zipfile
+from typing import Any, Callable, Iterable, Optional
 
 _SCOPE_VAR: contextvars.ContextVar[tuple[dict[str, Any], ...]] = contextvars.ContextVar(
     "logforge_scope_stack", default=()
@@ -27,11 +39,36 @@ LEVEL_ORDER = {
     "Trace": 0,
     "Debug": 1,
     "Info": 2,
+    "Success": 2,
     "Warn": 3,
     "Error": 4,
     "Fatal": 5,
     "Off": 99,
 }
+
+DEFAULT_REDACT_KEYS: tuple[str, ...] = (
+    "password",
+    "passwd",
+    "secret",
+    "token",
+    "api_key",
+    "apikey",
+    "authorization",
+    "cookie",
+    "credit_card",
+    "ssn",
+)
+
+_ANSI_COLORS = {
+    "Trace": "\x1b[90m",
+    "Debug": "\x1b[36m",
+    "Info": "\x1b[32m",
+    "Success": "\x1b[92;1m",
+    "Warn": "\x1b[33m",
+    "Error": "\x1b[31m",
+    "Fatal": "\x1b[35;1m",
+}
+_ANSI_RESET = "\x1b[0m"
 
 _EFFECTIVE_MIN_LEVEL: int = 99
 
@@ -44,12 +81,23 @@ class LogConfig:
     run_id: Optional[str] = None
     minimum_level: str = "Trace"
     console_enabled: bool = False
+    console_pretty: bool = False
+    console_colorize: bool = True
     file_path: Optional[str] = None
     max_file_bytes: int = 10 * 1024 * 1024
+    file_retention: int = 5
+    file_compression: Optional[str] = None  # None | "gz" | "zip"
     tcp_endpoint: Optional[str] = None
     udp_endpoint: Optional[str] = None
     http_endpoint: Optional[str] = None
     queue_capacity: int = 16384
+    filter_spec: Optional[str] = None
+    diagnose_exceptions: bool = False
+    capture_caller: bool = False
+    redact_enabled: bool = True
+    redact_keys: tuple[str, ...] = DEFAULT_REDACT_KEYS
+    sampling_initial: int = 0
+    sampling_thereafter: int = 0
 
 
 def _infer_mime(kind: str, path: str) -> str:
@@ -76,26 +124,119 @@ def _parse_host_port(endpoint: str) -> Optional[tuple[str, int]]:
     return None
 
 
+def _parse_level_ord(raw: str, default: int = 2) -> int:
+    clean = raw.strip().lower()
+    mapping = {
+        "trc": 0,
+        "trace": 0,
+        "dbg": 1,
+        "debug": 1,
+        "inf": 2,
+        "info": 2,
+        "success": 2,
+        "wrn": 3,
+        "warn": 3,
+        "warning": 3,
+        "err": 4,
+        "error": 4,
+        "ftl": 5,
+        "fatal": 5,
+        "crit": 5,
+        "critical": 5,
+        "off": 99,
+        "none": 99,
+    }
+    return mapping.get(clean, default)
+
+
+def _canonical_level(raw: str) -> str:
+    clean = raw.strip().lower()
+    mapping = {
+        "trc": "Trace",
+        "trace": "Trace",
+        "dbg": "Debug",
+        "debug": "Debug",
+        "inf": "Info",
+        "info": "Info",
+        "success": "Info",
+        "wrn": "Warn",
+        "warn": "Warn",
+        "warning": "Warn",
+        "err": "Error",
+        "error": "Error",
+        "ftl": "Fatal",
+        "fatal": "Fatal",
+    }
+    return mapping.get(clean, "Info")
+
+
+def _format_exception(exc: BaseException, diagnose: bool) -> str:
+    if diagnose:
+        try:
+            te = traceback.TracebackException.from_exception(exc, capture_locals=True)
+            return "".join(te.format()).strip()
+        except Exception:
+            pass
+    return "".join(traceback.format_exception(type(exc), exc, exc.__traceback__)).strip()
+
+
+def _redact_obj(val: Any, redact_set: set[str], depth: int = 0) -> Any:
+    if depth > 8:
+        return val
+    if isinstance(val, dict):
+        out: dict[str, Any] = {}
+        for k, v in val.items():
+            if isinstance(k, str) and k.lower() in redact_set:
+                out[k] = "[REDACTED]"
+            else:
+                out[k] = _redact_obj(v, redact_set, depth + 1)
+        return out
+    if isinstance(val, list):
+        return [_redact_obj(x, redact_set, depth + 1) for x in val]
+    return val
+
+
+def _format_pretty_line(record: dict[str, Any], colorize: bool) -> str:
+    ts = str(record.get("timestampUtc", ""))[11:23]
+    props = record.get("properties") or {}
+    sub = props.get("LogSubLevel")
+    lvl_label = "SUCCESS" if sub == "Success" else str(record.get("level", "Info")).upper()
+    color_key = "Success" if sub == "Success" else str(record.get("level", "Info"))
+    logger_name = str(record.get("logger", "App"))
+    caller = ""
+    if "CallerFile" in props:
+        caller = f" ({props.get('CallerFile')}:{props.get('CallerLine', '?')})"
+    msg = str(record.get("message", ""))
+    if colorize:
+        col = _ANSI_COLORS.get(color_key, "")
+        head = f"{col}{ts} | {lvl_label:<7}{_ANSI_RESET}"
+    else:
+        head = f"{ts} | {lvl_label:<7}"
+    return f"{head} | {logger_name}{caller} - {msg}"
+
+
 class _BackgroundDispatcher:
     def __init__(self, config: LogConfig) -> None:
         self._config = config
-        self._queue: queue.Queue[Optional[str]] = queue.Queue(maxsize=max(64, config.queue_capacity))
+        self._queue: queue.Queue[Optional[tuple[str, str]]] = queue.Queue(maxsize=max(64, config.queue_capacity))
         self._stop_event = threading.Event()
         self._tcp_sock: Optional[socket.socket] = None
         self._udp_sock: Optional[socket.socket] = (
             socket.socket(socket.AF_INET, socket.SOCK_DGRAM) if config.udp_endpoint else None
         )
         self._udp_target = _parse_host_port(config.udp_endpoint) if config.udp_endpoint else None
+        self._rotate_seq = 0
         self._thread = threading.Thread(target=self._run, name="logforge-dispatcher", daemon=True)
         self._thread.start()
 
-    def enqueue(self, line: str) -> None:
+    def enqueue(self, ndjson_line: str, pretty_line: str = "") -> None:
+        item = (ndjson_line, pretty_line or ndjson_line)
         try:
-            self._queue.put_nowait(line)
+            self._queue.put_nowait(item)
         except queue.Full:
             try:
                 self._queue.get_nowait()
-                self._queue.put_nowait(line)
+                self._queue.put_nowait(item)
             except Exception:
                 pass
 
@@ -135,13 +276,13 @@ class _BackgroundDispatcher:
                 break
 
             try:
-                self._dispatch_line(item)
+                self._dispatch_item(item[0], item[1])
             finally:
                 self._queue.task_done()
 
-    def _dispatch_line(self, line: str) -> None:
+    def _dispatch_item(self, line: str, pretty: str) -> None:
         if self._config.console_enabled:
-            print(line, flush=True)
+            print(pretty if self._config.console_pretty else line, flush=True)
 
         if self._config.file_path:
             self._write_file(line)
@@ -177,10 +318,46 @@ class _BackgroundDispatcher:
             if parent:
                 os.makedirs(parent, exist_ok=True)
             if os.path.exists(path) and os.path.getsize(path) >= self._config.max_file_bytes:
-                rotated = f"{path}.{int(time.time())}.bak"
+                self._rotate_seq += 1
+                stamp = f"{int(time.time())}.{self._rotate_seq:04d}"
+                rotated = f"{path}.{stamp}.bak"
                 os.replace(path, rotated)
+                comp = (self._config.file_compression or "").strip().lower()
+                if comp == "gz":
+                    gz_path = rotated + ".gz"
+                    with open(rotated, "rb") as src, gzip.open(gz_path, "wb") as dst:
+                        shutil.copyfileobj(src, dst)
+                    os.remove(rotated)
+                elif comp == "zip":
+                    zip_path = rotated + ".zip"
+                    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                        zf.write(rotated, arcname=os.path.basename(rotated))
+                    os.remove(rotated)
+                self._prune_rotated(path)
             with open(path, "a", encoding="utf-8") as fh:
                 fh.write(line + "\n")
+        except Exception:
+            pass
+
+    def _prune_rotated(self, base_path: str) -> None:
+        retention = self._config.file_retention
+        if retention <= 0:
+            return
+        parent = os.path.dirname(base_path) or "."
+        base_name = os.path.basename(base_path) + "."
+        try:
+            rotated = [
+                os.path.join(parent, f)
+                for f in os.listdir(parent)
+                if f.startswith(base_name) and ".bak" in f
+            ]
+            rotated.sort()
+            while len(rotated) > retention:
+                oldest = rotated.pop(0)
+                try:
+                    os.remove(oldest)
+                except Exception:
+                    pass
         except Exception:
             pass
 
@@ -269,9 +446,7 @@ class StageScope:
         self._closed = True
         elapsed_ms = round((time.perf_counter() - self._start) * 1000.0, 3)
         if self._failure is not None:
-            ex_text = "".join(
-                traceback.format_exception(type(self._failure), self._failure, self._failure.__traceback__)
-            ).strip()
+            ex_text = _format_exception(self._failure, Log._config.diagnose_exceptions)
             Log._emit(
                 "Error",
                 f"Stage '{self._stage_name}' failed after {elapsed_ms:.1f}ms: {self._failure}",
@@ -292,22 +467,317 @@ class StageScope:
             )
 
 
+class _CatchContext:
+    def __init__(
+        self,
+        exception: Any = Exception,
+        *,
+        level: str = "Error",
+        reraise: bool = False,
+        default: Any = None,
+        message: Optional[str] = None,
+        diagnose: Optional[bool] = None,
+        bound_fields: Optional[dict[str, Any]] = None,
+    ) -> None:
+        self._exception = exception
+        self._level = level
+        self._reraise = reraise
+        self._default = default
+        self._message = message
+        self._diagnose = diagnose
+        self._bound_fields = bound_fields or {}
+
+    def __enter__(self) -> "_CatchContext":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+        if exc is None or not isinstance(exc, self._exception):
+            return False
+        self._log_caught(exc, "with-block")
+        return not self._reraise
+
+    def _log_caught(self, exc: BaseException, origin: str) -> None:
+        if _EFFECTIVE_MIN_LEVEL > _parse_level_ord(self._level, 4):
+            return
+        diag = Log._config.diagnose_exceptions if self._diagnose is None else self._diagnose
+        ex_text = _format_exception(exc, diag)
+        msg = self._message or f"An error occurred in '{origin}': {exc}"
+        Log._emit(
+            _canonical_level(self._level),
+            msg,
+            exception=ex_text,
+            fields=dict(self._bound_fields) if self._bound_fields else None,
+        )
+
+    def __call__(self, fn: Callable[..., Any]) -> Callable[..., Any]:
+        if inspect.iscoroutinefunction(fn):
+            @functools.wraps(fn)
+            async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
+                try:
+                    return await fn(*args, **kwargs)
+                except self._exception as exc:  # type: ignore[misc]
+                    self._log_caught(exc, fn.__qualname__)
+                    if self._reraise:
+                        raise
+                    return self._default
+
+            return async_wrapper
+
+        @functools.wraps(fn)
+        def wrapper(*args: Any, **kwargs: Any) -> Any:
+            try:
+                return fn(*args, **kwargs)
+            except self._exception as exc:  # type: ignore[misc]
+                self._log_caught(exc, fn.__qualname__)
+                if self._reraise:
+                    raise
+                return self._default
+
+        return wrapper
+
+
+class _OptLogger:
+    def __init__(
+        self,
+        *,
+        depth: int = 0,
+        exception: Optional[BaseException] = None,
+        lazy: bool = False,
+        diagnose: Optional[bool] = None,
+        record_caller: bool = True,
+        logger_name: Optional[str] = None,
+        bound_fields: Optional[dict[str, Any]] = None,
+    ) -> None:
+        self._depth = depth
+        self._exception = exception
+        self._lazy = lazy
+        self._diagnose = diagnose
+        self._record_caller = record_caller
+        self._logger_name = logger_name
+        self._bound_fields = bound_fields or {}
+
+    def _dispatch(self, level: str, message: Any, exc: Optional[BaseException], fields: dict[str, Any], is_success: bool = False) -> None:
+        ord_v = LEVEL_ORDER.get(level, 2)
+        if ord_v < _EFFECTIVE_MIN_LEVEL:
+            return
+        msg_str = str(message() if (self._lazy or callable(message)) else message)
+        merged = dict(self._bound_fields)
+        merged.update(fields)
+        if is_success:
+            merged["LogSubLevel"] = "Success"
+        if self._record_caller:
+            try:
+                frame = sys._getframe(self._depth + 2)
+                merged["CallerFile"] = os.path.basename(frame.f_code.co_filename)
+                merged["CallerFunc"] = frame.f_code.co_name
+                merged["CallerLine"] = frame.f_lineno
+            except Exception:
+                pass
+        chosen_exc = exc if exc is not None else self._exception
+        ex_str = None
+        if chosen_exc is not None:
+            diag = Log._config.diagnose_exceptions if self._diagnose is None else self._diagnose
+            ex_str = _format_exception(chosen_exc, diag)
+        Log._emit(level, msg_str, exception=ex_str, logger=self._logger_name, fields=merged)
+
+    def trace(self, message: Any, **fields: Any) -> None:
+        self._dispatch("Trace", message, None, fields)
+
+    def debug(self, message: Any, **fields: Any) -> None:
+        self._dispatch("Debug", message, None, fields)
+
+    def info(self, message: Any, **fields: Any) -> None:
+        self._dispatch("Info", message, None, fields)
+
+    def success(self, message: Any, **fields: Any) -> None:
+        self._dispatch("Info", message, None, fields, is_success=True)
+
+    def warn(self, message: Any, **fields: Any) -> None:
+        self._dispatch("Warn", message, None, fields)
+
+    def error(self, message: Any, exc: Optional[BaseException] = None, **fields: Any) -> None:
+        self._dispatch("Error", message, exc, fields)
+
+    def fatal(self, message: Any, exc: Optional[BaseException] = None, **fields: Any) -> None:
+        self._dispatch("Fatal", message, exc, fields)
+
+
+class BoundLogger:
+    """Lightweight pre-bound structured child logger (`Log.bind(...)`)."""
+
+    def __init__(self, fields: dict[str, Any]) -> None:
+        self._fields = dict(fields)
+
+    def bind(self, **extra: Any) -> "BoundLogger":
+        merged = dict(self._fields)
+        merged.update(extra)
+        return BoundLogger(merged)
+
+    def opt(self, **kwargs: Any) -> _OptLogger:
+        return _OptLogger(bound_fields=self._fields, **kwargs)
+
+    def catch(self, exception: Any = Exception, **kwargs: Any) -> Any:
+        return _CatchContext(exception, bound_fields=self._fields, **kwargs)
+
+    def stage(self, stage_name: str, **fields: Any) -> StageScope:
+        if _EFFECTIVE_MIN_LEVEL > 2:
+            return StageScope(stage_name, fields)
+        merged = dict(self._fields)
+        merged.update(fields)
+        return StageScope(stage_name, merged)
+
+    def _merge(self, fields: dict[str, Any]) -> dict[str, Any]:
+        if not fields:
+            return dict(self._fields)
+        merged = dict(self._fields)
+        merged.update(fields)
+        return merged
+
+    def trace(self, message: Any, **fields: Any) -> None:
+        if _EFFECTIVE_MIN_LEVEL > 0:
+            return
+        Log._emit("Trace", message() if callable(message) else message, fields=self._merge(fields))
+
+    def debug(self, message: Any, **fields: Any) -> None:
+        if _EFFECTIVE_MIN_LEVEL > 1:
+            return
+        Log._emit("Debug", message() if callable(message) else message, fields=self._merge(fields))
+
+    def info(self, message: Any, **fields: Any) -> None:
+        if _EFFECTIVE_MIN_LEVEL > 2:
+            return
+        Log._emit("Info", message() if callable(message) else message, fields=self._merge(fields))
+
+    def success(self, message: Any, **fields: Any) -> None:
+        if _EFFECTIVE_MIN_LEVEL > 2:
+            return
+        m = self._merge(fields)
+        m["LogSubLevel"] = "Success"
+        Log._emit("Info", message() if callable(message) else message, fields=m)
+
+    def warn(self, message: Any, **fields: Any) -> None:
+        if _EFFECTIVE_MIN_LEVEL > 3:
+            return
+        Log._emit("Warn", message() if callable(message) else message, fields=self._merge(fields))
+
+    def error(self, message: Any, exc: Optional[BaseException] = None, **fields: Any) -> None:
+        if _EFFECTIVE_MIN_LEVEL > 4:
+            return
+        ex_str = _format_exception(exc, Log._config.diagnose_exceptions) if exc else None
+        Log._emit("Error", message() if callable(message) else message, exception=ex_str, fields=self._merge(fields))
+
+    def fatal(self, message: Any, exc: Optional[BaseException] = None, **fields: Any) -> None:
+        if _EFFECTIVE_MIN_LEVEL > 5:
+            return
+        ex_str = _format_exception(exc, Log._config.diagnose_exceptions) if exc else None
+        Log._emit("Fatal", message() if callable(message) else message, exception=ex_str, fields=self._merge(fields))
+
+    def metric(self, name: str, value: float, unit: Optional[str] = None, **fields: Any) -> None:
+        Log.metric(name, value, unit=unit, **self._merge(fields))
+
+    def quantity(
+        self,
+        name: str,
+        si_value: float,
+        kind: str,
+        display_unit: Optional[str] = None,
+        standard_uncertainty: Optional[float] = None,
+        **fields: Any,
+    ) -> None:
+        Log.quantity(name, si_value, kind, display_unit=display_unit, standard_uncertainty=standard_uncertainty, **self._merge(fields))
+
+    def measurement(
+        self,
+        name: str,
+        si_value: float,
+        standard_uncertainty: float,
+        kind: str,
+        display_unit: Optional[str] = None,
+        **fields: Any,
+    ) -> None:
+        Log.measurement(name, si_value, standard_uncertainty, kind, display_unit=display_unit, **self._merge(fields))
+
+
+@dataclasses.dataclass
+class _SinkEntry:
+    sink_id: int
+    callback: Callable[[dict[str, Any]], None]
+    min_level: int = 0
+    filter_fn: Optional[Callable[[dict[str, Any]], bool]] = None
+
+
 class Log:
     """Static-only structured logger facade matching LogForge's canonical NDJSON schema."""
 
     _lock = threading.Lock()
     _config = LogConfig()
     _global_props: dict[str, Any] = {}
-    _sinks: list[Callable[[dict[str, Any]], None]] = []
+    _sinks: list[_SinkEntry] = []
+    _next_sink_id: int = 1
+    _patchers: list[Callable[[dict[str, Any]], None]] = []
+    _disabled_prefixes: set[str] = set()
+    _env_default_level: Optional[int] = None
+    _env_rules: dict[str, int] = {}
     _dispatcher: Optional[_BackgroundDispatcher] = None
+    _bt_capacity: int = 0
+    _bt_max_level: int = 1
+    _bt_auto_dump: bool = True
+    _bt_buffer: deque[dict[str, Any]] = deque()
+    _every_counters: dict[str, int] = {}
+    _sample_buckets: dict[tuple[str, str], tuple[int, int]] = {}
 
     @classmethod
     def _recompute_effective_level(cls) -> None:
         global _EFFECTIVE_MIN_LEVEL
-        if not cls._config.enabled or (not cls._sinks and cls._dispatcher is None):
+        if not cls._config.enabled or (not cls._sinks and cls._dispatcher is None and cls._bt_capacity <= 0):
             _EFFECTIVE_MIN_LEVEL = 99
         else:
-            _EFFECTIVE_MIN_LEVEL = LEVEL_ORDER.get(cls._config.minimum_level, 0)
+            cfg_ord = LEVEL_ORDER.get(cls._config.minimum_level, 0)
+            if cls._bt_capacity > 0:
+                _EFFECTIVE_MIN_LEVEL = 0
+            else:
+                candidates = [cfg_ord]
+                if cls._env_default_level is not None:
+                    candidates.append(cls._env_default_level)
+                if cls._env_rules:
+                    candidates.extend(cls._env_rules.values())
+                _EFFECTIVE_MIN_LEVEL = min(candidates)
+
+    @classmethod
+    def _parse_filter_spec_locked(cls, spec: Optional[str]) -> None:
+        cls._env_default_level = None
+        cls._env_rules.clear()
+        raw = spec if spec is not None else os.environ.get("LOGFORGE_FILTER", "")
+        if not raw or not raw.strip():
+            return
+        for part in raw.split(","):
+            tok = part.strip()
+            if not tok:
+                continue
+            if "=" in tok:
+                mod, lvl = tok.split("=", 1)
+                cls._env_rules[mod.strip().lower()] = _parse_level_ord(lvl, 2)
+            else:
+                cls._env_default_level = _parse_level_ord(tok, 2)
+
+    @classmethod
+    def _resolve_logger_min_level_locked(cls, logger_name: str) -> int:
+        name_l = logger_name.lower()
+        for pref in cls._disabled_prefixes:
+            if not pref or name_l == pref or name_l.startswith(pref + "."):
+                return 99
+
+        best_len = -1
+        best_ord: Optional[int] = None
+        for mod, lvl in cls._env_rules.items():
+            if (name_l == mod or name_l.startswith(mod + ".") or mod in name_l) and len(mod) > best_len:
+                best_len = len(mod)
+                best_ord = lvl
+        if best_ord is not None:
+            return best_ord
+        if cls._env_default_level is not None:
+            return cls._env_default_level
+        return LEVEL_ORDER.get(cls._config.minimum_level, 0)
 
     @classmethod
     def is_enabled(cls, level: str = "Info") -> bool:
@@ -333,6 +803,25 @@ class Log:
             cls._recompute_effective_level()
 
     @classmethod
+    def set_filter_spec(cls, spec: Optional[str]) -> None:
+        with cls._lock:
+            cls._config.filter_spec = spec
+            cls._parse_filter_spec_locked(spec)
+            cls._recompute_effective_level()
+
+    @classmethod
+    def disable(cls, module_prefix: str) -> None:
+        with cls._lock:
+            cls._disabled_prefixes.add(module_prefix.strip().lower())
+
+    @classmethod
+    def enable(cls, module_prefix: str) -> None:
+        with cls._lock:
+            p = module_prefix.strip().lower()
+            cls._disabled_prefixes.discard(p)
+            cls._env_rules.pop(p, None)
+
+    @classmethod
     def configure(
         cls,
         config: Optional[LogConfig] = None,
@@ -343,10 +832,22 @@ class Log:
         run_id: Optional[str] = None,
         minimum_level: str = "Trace",
         console_enabled: bool = False,
+        console_pretty: bool = False,
+        console_colorize: bool = True,
         file_path: Optional[str] = None,
+        max_file_bytes: int = 10 * 1024 * 1024,
+        file_retention: int = 5,
+        file_compression: Optional[str] = None,
         tcp_endpoint: Optional[str] = None,
         udp_endpoint: Optional[str] = None,
         http_endpoint: Optional[str] = None,
+        filter_spec: Optional[str] = None,
+        diagnose_exceptions: bool = False,
+        capture_caller: bool = False,
+        redact_enabled: bool = True,
+        redact_keys: tuple[str, ...] = DEFAULT_REDACT_KEYS,
+        sampling_initial: int = 0,
+        sampling_thereafter: int = 0,
     ) -> None:
         cfg = config or LogConfig(
             enabled=enabled,
@@ -355,15 +856,28 @@ class Log:
             run_id=run_id,
             minimum_level=minimum_level,
             console_enabled=console_enabled,
+            console_pretty=console_pretty,
+            console_colorize=console_colorize,
             file_path=file_path,
+            max_file_bytes=max_file_bytes,
+            file_retention=file_retention,
+            file_compression=file_compression,
             tcp_endpoint=tcp_endpoint,
             udp_endpoint=udp_endpoint,
             http_endpoint=http_endpoint,
+            filter_spec=filter_spec,
+            diagnose_exceptions=diagnose_exceptions,
+            capture_caller=capture_caller,
+            redact_enabled=redact_enabled,
+            redact_keys=redact_keys,
+            sampling_initial=sampling_initial,
+            sampling_thereafter=sampling_thereafter,
         )
         with cls._lock:
             if cls._dispatcher is not None:
                 cls._dispatcher.shutdown()
             cls._config = cfg
+            cls._parse_filter_spec_locked(cfg.filter_spec)
             needs_bg = cfg.enabled and any(
                 [cfg.console_enabled, cfg.file_path, cfg.tcp_endpoint, cfg.udp_endpoint, cfg.http_endpoint]
             )
@@ -371,17 +885,129 @@ class Log:
             cls._recompute_effective_level()
 
     @classmethod
-    def add_sink(cls, sink: Callable[[dict[str, Any]], None]) -> None:
+    def add_sink(
+        cls,
+        sink: Callable[[dict[str, Any]], None],
+        *,
+        min_level: str = "Trace",
+        filter_fn: Optional[Callable[[dict[str, Any]], bool]] = None,
+    ) -> int:
         with cls._lock:
-            if sink not in cls._sinks:
-                cls._sinks.append(sink)
+            sid = cls._next_sink_id
+            cls._next_sink_id += 1
+            cls._sinks.append(_SinkEntry(sid, sink, _parse_level_ord(min_level, 0), filter_fn))
             cls._recompute_effective_level()
+            return sid
+
+    @classmethod
+    def remove_sink(cls, sink: Callable[[dict[str, Any]], None]) -> None:
+        with cls._lock:
+            cls._sinks = [s for s in cls._sinks if s.callback != sink]
+            cls._recompute_effective_level()
+
+    @classmethod
+    def remove_sink_by_id(cls, sink_id: int) -> bool:
+        with cls._lock:
+            before = len(cls._sinks)
+            cls._sinks = [s for s in cls._sinks if s.sink_id != sink_id]
+            cls._recompute_effective_level()
+            return len(cls._sinks) < before
 
     @classmethod
     def clear_sinks(cls) -> None:
         with cls._lock:
             cls._sinks.clear()
+            cls._patchers.clear()
+            cls._disabled_prefixes.clear()
+            cls._every_counters.clear()
+            cls._sample_buckets.clear()
+            cls._bt_capacity = 0
+            cls._bt_buffer.clear()
             cls._recompute_effective_level()
+
+    @classmethod
+    def add_patcher(cls, fn: Callable[[dict[str, Any]], None]) -> None:
+        with cls._lock:
+            cls._patchers.append(fn)
+
+    @classmethod
+    def clear_patchers(cls) -> None:
+        with cls._lock:
+            cls._patchers.clear()
+
+    @classmethod
+    def enable_backtrace(
+        cls, capacity: int = 64, max_level: str = "Debug", auto_dump_on_error: bool = True
+    ) -> None:
+        with cls._lock:
+            cls._bt_capacity = max(1, capacity)
+            cls._bt_max_level = _parse_level_ord(max_level, 1)
+            cls._bt_auto_dump = auto_dump_on_error
+            cls._bt_buffer = deque(maxlen=cls._bt_capacity)
+            cls._recompute_effective_level()
+
+    @classmethod
+    def disable_backtrace(cls) -> None:
+        with cls._lock:
+            cls._bt_capacity = 0
+            cls._bt_buffer.clear()
+            cls._recompute_effective_level()
+
+    @classmethod
+    def dump_backtrace(cls) -> int:
+        with cls._lock:
+            buffered = list(cls._bt_buffer)
+            cls._bt_buffer.clear()
+            sinks = list(cls._sinks)
+            disp = cls._dispatcher
+            cfg = cls._config
+        if not buffered:
+            return 0
+        for rec in buffered:
+            rec.setdefault("properties", {})["Backtrace"] = True
+            cls._deliver(rec, sinks, disp, cfg)
+        return len(buffered)
+
+    @classmethod
+    def bind(cls, **fields: Any) -> BoundLogger:
+        return BoundLogger(fields)
+
+    @classmethod
+    def opt(
+        cls,
+        *,
+        depth: int = 0,
+        exception: Optional[BaseException] = None,
+        lazy: bool = False,
+        diagnose: Optional[bool] = None,
+        record_caller: bool = True,
+        logger: Optional[str] = None,
+    ) -> _OptLogger:
+        return _OptLogger(
+            depth=depth,
+            exception=exception,
+            lazy=lazy,
+            diagnose=diagnose,
+            record_caller=record_caller,
+            logger_name=logger,
+        )
+
+    @classmethod
+    def catch(
+        cls,
+        exception: Any = Exception,
+        *,
+        level: str = "Error",
+        reraise: bool = False,
+        default: Any = None,
+        message: Optional[str] = None,
+        diagnose: Optional[bool] = None,
+    ) -> Any:
+        # Handle bare @Log.catch without parens
+        if inspect.isfunction(exception) or inspect.iscoroutinefunction(exception):
+            fn = exception
+            return _CatchContext(Exception, level=level, reraise=reraise, default=default, message=message, diagnose=diagnose)(fn)
+        return _CatchContext(exception, level=level, reraise=reraise, default=default, message=message, diagnose=diagnose)
 
     @classmethod
     def set_global_property(cls, key: str, value: Any) -> None:
@@ -489,6 +1115,26 @@ class Log:
         return decorator
 
     @classmethod
+    def every_n(cls, key: str, n: int, level: str, message: Any, **fields: Any) -> None:
+        if n <= 0 or _parse_level_ord(level, 2) < _EFFECTIVE_MIN_LEVEL:
+            return
+        with cls._lock:
+            count = cls._every_counters.get(key, 0) + 1
+            cls._every_counters[key] = count
+        if (count - 1) % n == 0:
+            cls._emit(_canonical_level(level), message() if callable(message) else message, fields=fields)
+
+    @classmethod
+    def first_n(cls, key: str, n: int, level: str, message: Any, **fields: Any) -> None:
+        if n <= 0 or _parse_level_ord(level, 2) < _EFFECTIVE_MIN_LEVEL:
+            return
+        with cls._lock:
+            count = cls._every_counters.get(key, 0) + 1
+            cls._every_counters[key] = count
+        if count <= n:
+            cls._emit(_canonical_level(level), message() if callable(message) else message, fields=fields)
+
+    @classmethod
     def trace(cls, message: Any, **fields: Any) -> None:
         if _EFFECTIVE_MIN_LEVEL > 0:
             return
@@ -507,6 +1153,14 @@ class Log:
         cls._emit("Info", message() if callable(message) else message, fields=fields)
 
     @classmethod
+    def success(cls, message: Any, **fields: Any) -> None:
+        if _EFFECTIVE_MIN_LEVEL > 2:
+            return
+        merged = dict(fields)
+        merged["LogSubLevel"] = "Success"
+        cls._emit("Info", message() if callable(message) else message, fields=merged)
+
+    @classmethod
     def warn(cls, message: Any, **fields: Any) -> None:
         if _EFFECTIVE_MIN_LEVEL > 3:
             return
@@ -516,14 +1170,14 @@ class Log:
     def error(cls, message: Any, exc: Optional[BaseException] = None, **fields: Any) -> None:
         if _EFFECTIVE_MIN_LEVEL > 4:
             return
-        ex_str = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__)).strip() if exc else None
+        ex_str = _format_exception(exc, cls._config.diagnose_exceptions) if exc else None
         cls._emit("Error", message() if callable(message) else message, exception=ex_str, fields=fields)
 
     @classmethod
     def fatal(cls, message: Any, exc: Optional[BaseException] = None, **fields: Any) -> None:
         if _EFFECTIVE_MIN_LEVEL > 5:
             return
-        ex_str = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__)).strip() if exc else None
+        ex_str = _format_exception(exc, cls._config.diagnose_exceptions) if exc else None
         cls._emit("Fatal", message() if callable(message) else message, exception=ex_str, fields=fields)
 
     @classmethod
@@ -556,6 +1210,11 @@ class Log:
         return disp.flush(timeout) if disp is not None else True
 
     @classmethod
+    async def complete(cls, timeout: float = 5.0) -> bool:
+        """Async equivalent of Log.flush() (`Loguru logger.complete()`)."""
+        return await asyncio.to_thread(cls.flush, timeout)
+
+    @classmethod
     def shutdown(cls) -> None:
         with cls._lock:
             disp = cls._dispatcher
@@ -565,10 +1224,37 @@ class Log:
             disp.shutdown()
 
     @classmethod
+    def _deliver(
+        cls,
+        record: dict[str, Any],
+        sinks: list[_SinkEntry],
+        disp: Optional[_BackgroundDispatcher],
+        cfg: LogConfig,
+    ) -> None:
+        lvl_ord = LEVEL_ORDER.get(str(record.get("level", "Info")), 2)
+        for entry in sinks:
+            if lvl_ord < entry.min_level:
+                continue
+            if entry.filter_fn is not None:
+                try:
+                    if not entry.filter_fn(record):
+                        continue
+                except Exception:
+                    continue
+            try:
+                entry.callback(record)
+            except Exception:
+                pass
+
+        if disp is not None:
+            pretty = _format_pretty_line(record, cfg.console_colorize) if cfg.console_pretty else ""
+            disp.enqueue(json.dumps(record, default=str, separators=(",", ":")), pretty)
+
+    @classmethod
     def _emit(
         cls,
         level: str,
-        message: str,
+        message: Any,
         *,
         exception: Optional[str] = None,
         logger: Optional[str] = None,
@@ -577,15 +1263,39 @@ class Log:
         artifacts: Optional[Iterable[dict[str, Any]]] = None,
         fields: Optional[dict[str, Any]] = None,
     ) -> None:
+        msg_str = str(message)
+        lvl_ord = LEVEL_ORDER.get(level, 2)
+        bt_dump_records: list[dict[str, Any]] = []
+
         with cls._lock:
             cfg = cls._config
-            min_ord = LEVEL_ORDER.get(cfg.minimum_level, 0)
-            if not cfg.enabled or LEVEL_ORDER.get(level, 2) < min_ord:
+            if not cfg.enabled or (not cls._sinks and cls._dispatcher is None and cls._bt_capacity <= 0):
                 return
-            if not cls._sinks and cls._dispatcher is None:
+            resolved_logger = logger or cfg.application
+            min_ord = cls._resolve_logger_min_level_locked(resolved_logger)
+            should_emit = lvl_ord >= min_ord and (len(cls._sinks) > 0 or cls._dispatcher is not None)
+            should_buffer = not should_emit and cls._bt_capacity > 0 and lvl_ord <= cls._bt_max_level
+            if not should_emit and not should_buffer:
                 return
+
+            if should_emit and cfg.sampling_initial > 0:
+                sec = int(time.monotonic())
+                key = (level, msg_str)
+                prev_sec, cnt = cls._sample_buckets.get(key, (-1, 0))
+                if prev_sec != sec:
+                    cnt = 1
+                else:
+                    cnt += 1
+                cls._sample_buckets[key] = (sec, cnt)
+                if len(cls._sample_buckets) > 4096:
+                    cls._sample_buckets.clear()
+                if cnt > cfg.sampling_initial:
+                    if cfg.sampling_thereafter <= 0 or ((cnt - cfg.sampling_initial) % cfg.sampling_thereafter) != 0:
+                        return
+
             merged: dict[str, Any] = dict(cls._global_props)
             sinks = list(cls._sinks)
+            patchers = list(cls._patchers)
             disp = cls._dispatcher
 
         for frame in _SCOPE_VAR.get():
@@ -593,14 +1303,23 @@ class Log:
         if fields:
             merged.update(fields)
 
+        if cfg.capture_caller and "CallerFile" not in merged:
+            try:
+                f = sys._getframe(2)
+                merged["CallerFile"] = os.path.basename(f.f_code.co_filename)
+                merged["CallerFunc"] = f.f_code.co_name
+                merged["CallerLine"] = f.f_lineno
+            except Exception:
+                pass
+
         run_id = merged.get("RunId") or merged.get("runId") or cfg.run_id
         resolved_stage = stage or merged.get("Stage") or merged.get("stage")
 
         record: dict[str, Any] = {
             "timestampUtc": datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z"),
             "level": level,
-            "logger": logger or cfg.application,
-            "message": message,
+            "logger": resolved_logger,
+            "message": msg_str,
             "runId": run_id,
             "machine": cfg.machine,
             "application": cfg.application,
@@ -613,14 +1332,31 @@ class Log:
             "artifacts": list(artifacts) if artifacts else [],
         }
 
-        for sink in sinks:
+        for p in patchers:
             try:
-                sink(record)
+                p(record)
             except Exception:
                 pass
 
-        if disp is not None:
-            disp.enqueue(json.dumps(record, default=str, separators=(",", ":")))
+        if cfg.redact_enabled and cfg.redact_keys:
+            rset = {k.lower() for k in cfg.redact_keys}
+            record["properties"] = _redact_obj(record.get("properties") or {}, rset)
+
+        if should_buffer:
+            with cls._lock:
+                if cls._bt_capacity > 0:
+                    cls._bt_buffer.append(record)
+            return
+
+        if lvl_ord >= 4 and cls._bt_capacity > 0 and cls._bt_auto_dump:
+            with cls._lock:
+                bt_dump_records = list(cls._bt_buffer)
+                cls._bt_buffer.clear()
+
+        cls._deliver(record, sinks, disp, cfg)
+        for bt in bt_dump_records:
+            bt.setdefault("properties", {})["Backtrace"] = True
+            cls._deliver(bt, sinks, disp, cfg)
 
 
 class LogForgeHandler(logging.Handler):
@@ -638,7 +1374,7 @@ class LogForgeHandler(logging.Handler):
         level = self._MAP.get(record.levelno, "Trace" if record.levelno < logging.DEBUG else "Info")
         ex_str = None
         if record.exc_info:
-            ex_str = "".join(traceback.format_exception(*record.exc_info)).strip()
+            ex_str = _format_exception(record.exc_info[1], Log._config.diagnose_exceptions) if record.exc_info[1] else "".join(traceback.format_exception(*record.exc_info)).strip()
         Log._emit(
             level,
             self.format(record) if self.formatter else record.getMessage(),

@@ -219,6 +219,128 @@ class PythonLogForgeTests(unittest.TestCase):
         self.assertEqual(parsed_tcp[0]["level"], "Warn")
         self.assertEqual(parsed_tcp[1]["properties"]["Language"], "python")
 
+    def test_loguru_bind_catch_opt_patch_success_and_complete(self) -> None:
+        captured: list[dict] = []
+        Log.configure(application="PyLoguru", minimum_level="Trace")
+        sid = Log.add_sink(captured.append, min_level="Info", filter_fn=lambda r: "dropme" not in r["message"])
+        Log.add_patcher(lambda r: r["properties"].update(Patched="yes"))
+
+        bound = Log.bind(Rink=2).bind(ClipNumber=88)
+        bound.debug("filtered-by-sink-min-level")
+        bound.info("dropme-by-sink-filter")
+        bound.success("Ready on rink")
+
+        @Log.catch(ZeroDivisionError, reraise=False, default=-1, diagnose=True)
+        def bad_math(secret_num: int) -> int:
+            local_val = secret_num + 1
+            return local_val // 0
+
+        self.assertEqual(bad_math(41), -1)
+
+        with Log.catch(ValueError, reraise=False):
+            raise ValueError("context-caught")
+
+        async def async_caught() -> str:
+            @Log.catch(RuntimeError, reraise=False, default="safe")
+            async def boom() -> str:
+                raise RuntimeError("async-boom")
+            return await boom()
+
+        self.assertEqual(asyncio.run(async_caught()), "safe")
+
+        def wrapper_call(msg: str) -> None:
+            Log.opt(depth=1, lazy=True, record_caller=True).info(lambda: f"wrapped:{msg}")
+
+        wrapper_call("caller-ok")
+        self.assertTrue(asyncio.run(Log.complete(2.0)))
+
+        # Verify captured events: success, bad_math, context-caught, async-boom, caller-ok
+        self.assertEqual(len(captured), 5)
+        self.assertEqual(captured[0]["properties"]["LogSubLevel"], "Success")
+        self.assertEqual(captured[0]["properties"]["Rink"], 2)
+        self.assertEqual(captured[0]["properties"]["Patched"], "yes")
+        self.assertIn("42", captured[1]["exception"])  # diagnose captured locals
+        self.assertEqual(captured[4]["message"], "wrapped:caller-ok")
+        self.assertEqual(captured[4]["properties"]["CallerFunc"], "test_loguru_bind_catch_opt_patch_success_and_complete")
+        self.assertTrue(Log.remove_sink_by_id(sid))
+
+    def test_enable_disable_env_filter_and_redaction(self) -> None:
+        captured: list[dict] = []
+        Log.configure(
+            application="PyFilter",
+            filter_spec="warn,noisy.module=off,verbose.module=debug",
+            redact_enabled=True,
+        )
+        Log.add_sink(captured.append)
+
+        Log.opt(logger="other.module", record_caller=False).info("default-blocked-by-warn")
+        Log.opt(logger="noisy.module.worker", record_caller=False).error("noisy-blocked-by-off")
+        Log.opt(logger="verbose.module.sub", record_caller=False).debug("verbose-allowed")
+        Log.disable("explicit.lib")
+        Log.opt(logger="explicit.lib.sub", record_caller=False).fatal("explicit-disabled")
+        Log.enable("explicit.lib")
+        Log.opt(logger="explicit.lib.sub", record_caller=False).warn(
+            "explicit-reenabled", token="gho_secret_123", Nested={"api_key": "abc", "safe": 7}
+        )
+
+        self.assertEqual(len(captured), 2)
+        self.assertEqual(captured[0]["message"], "verbose-allowed")
+        self.assertEqual(captured[1]["message"], "explicit-reenabled")
+        self.assertEqual(captured[1]["properties"]["token"], "[REDACTED]")
+        self.assertEqual(captured[1]["properties"]["Nested"]["api_key"], "[REDACTED]")
+        self.assertEqual(captured[1]["properties"]["Nested"]["safe"], 7)
+
+    def test_backtrace_every_n_first_n_and_sampling(self) -> None:
+        captured: list[dict] = []
+        Log.configure(application="PyBt", minimum_level="Warn", sampling_initial=2, sampling_thereafter=3)
+        Log.enable_backtrace(capacity=4, max_level="Debug", auto_dump_on_error=True)
+        Log.add_sink(captured.append)
+
+        for i in range(6):
+            Log.debug(f"bt-{i}")  # buffered silently, only last 4 kept (bt-2..bt-5)
+        self.assertEqual(len(captured), 0)
+
+        Log.error("trigger-dump")  # should emit error + dump bt-2..bt-5
+        self.assertEqual(len(captured), 5)
+        self.assertEqual(captured[0]["message"], "trigger-dump")
+        self.assertEqual([e["message"] for e in captured[1:]], ["bt-2", "bt-3", "bt-4", "bt-5"])
+        self.assertTrue(all(e["properties"]["Backtrace"] for e in captured[1:]))
+        Log.disable_backtrace()
+
+        captured.clear()
+        for i in range(10):
+            Log.every_n("k1", 4, "Warn", f"every-{i}")
+            Log.first_n("k2", 2, "Warn", f"first-{i}")
+        msgs = [e["message"] for e in captured]
+        self.assertEqual([m for m in msgs if m.startswith("every-")], ["every-0", "every-4", "every-8"])
+        self.assertEqual([m for m in msgs if m.startswith("first-")], ["first-0", "first-1"])
+
+        captured.clear()
+        for i in range(8):
+            Log.warn("burst-same")
+        self.assertEqual(len(captured), 4)  # 1, 2, then every 3rd after (5, 8) -> 4 emitted
+
+    def test_file_retention_and_gzip_compression(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = os.path.join(tmp, "ret.ndjson")
+            Log.configure(
+                LogConfig(
+                    application="PyRet",
+                    file_path=p,
+                    max_file_bytes=120,
+                    file_retention=2,
+                    file_compression="gz",
+                )
+            )
+            for i in range(10):
+                Log.info(f"compress-retain-line-{i}-" + ("X" * 90))
+                time.sleep(0.01)
+            Log.flush(3.0)
+            Log.shutdown()
+            gz_files = [f for f in os.listdir(tmp) if f.endswith(".gz")]
+            self.assertGreaterEqual(len(gz_files), 1)
+            self.assertLessEqual(len(gz_files), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

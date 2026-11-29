@@ -23,13 +23,26 @@ public static class Log
         Converters = { new JsonStringEnumConverter() }
     };
 
+    private sealed record SinkEntry(int Id, Action<StaticLogRecord> Callback, StaticLogLevel MinLevel, Func<StaticLogRecord, bool>? Filter);
+
     private static readonly Lock Gate = new();
     private static readonly Dictionary<string, object?> GlobalProps = new(StringComparer.OrdinalIgnoreCase);
-    private static readonly List<Action<StaticLogRecord>> InProcSinks = new();
+    private static readonly List<SinkEntry> InProcSinks = new();
+    private static readonly List<Func<StaticLogRecord, StaticLogRecord>> Patchers = new();
+    private static readonly HashSet<string> DisabledPrefixes = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly Dictionary<string, StaticLogLevel> EnvRules = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly Dictionary<string, long> EveryCounters = new(StringComparer.Ordinal);
+    private static readonly Dictionary<(StaticLogLevel Level, string Message), (long Sec, long Count)> SampleBuckets = new();
     private static readonly AsyncLocal<ImmutableStack<IReadOnlyDictionary<string, object?>>> ScopeStack = new();
 
     private static LogConfig _config = new();
     private static BackgroundDispatcher? _dispatcher;
+    private static StaticLogLevel? _envDefaultLevel;
+    private static int _nextSinkId = 1;
+    private static int _btCapacity;
+    private static StaticLogLevel _btMaxLevel = StaticLogLevel.Debug;
+    private static bool _btAutoDump = true;
+    private static readonly Queue<StaticLogRecord> BacktraceBuffer = new();
     private static volatile int _effectiveMinLevel = (int)StaticLogLevel.Off;
 
     public static bool Enabled
@@ -51,14 +64,83 @@ public static class Log
 
     private static void RecomputeEffectiveMinLevelLocked()
     {
-        if (!_config.Enabled || (InProcSinks.Count == 0 && _dispatcher is null))
+        if (!_config.Enabled || (InProcSinks.Count == 0 && _dispatcher is null && _btCapacity <= 0))
         {
             _effectiveMinLevel = (int)StaticLogLevel.Off;
         }
+        else if (_btCapacity > 0)
+        {
+            _effectiveMinLevel = (int)StaticLogLevel.Trace;
+        }
         else
         {
-            _effectiveMinLevel = (int)_config.MinimumLevel;
+            int minOrd = (int)_config.MinimumLevel;
+            if (_envDefaultLevel.HasValue) minOrd = Math.Min(minOrd, (int)_envDefaultLevel.Value);
+            foreach (var v in EnvRules.Values) minOrd = Math.Min(minOrd, (int)v);
+            _effectiveMinLevel = minOrd;
         }
+    }
+
+    private static void ParseFilterSpecLocked(string? spec)
+    {
+        _envDefaultLevel = null;
+        EnvRules.Clear();
+        var raw = spec ?? Environment.GetEnvironmentVariable("LOGFORGE_FILTER");
+        if (string.IsNullOrWhiteSpace(raw)) return;
+        foreach (var part in raw.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            int eq = part.IndexOf('=');
+            if (eq > 0 && eq < part.Length - 1)
+            {
+                var key = part[..eq].Trim();
+                var val = part[(eq + 1)..].Trim();
+                EnvRules[key] = ParseLevelString(val, StaticLogLevel.Info);
+            }
+            else
+            {
+                _envDefaultLevel = ParseLevelString(part, StaticLogLevel.Info);
+            }
+        }
+    }
+
+    private static StaticLogLevel ParseLevelString(string s, StaticLogLevel fallback) =>
+        s.Trim().ToLowerInvariant() switch
+        {
+            "trc" or "trace" => StaticLogLevel.Trace,
+            "dbg" or "debug" => StaticLogLevel.Debug,
+            "inf" or "info" or "success" => StaticLogLevel.Info,
+            "wrn" or "warn" or "warning" => StaticLogLevel.Warn,
+            "err" or "error" => StaticLogLevel.Error,
+            "ftl" or "fatal" or "crit" or "critical" => StaticLogLevel.Fatal,
+            "off" or "none" => StaticLogLevel.Off,
+            _ => fallback
+        };
+
+    private static StaticLogLevel ResolveLoggerMinLevelLocked(string loggerName)
+    {
+        foreach (var pref in DisabledPrefixes)
+        {
+            if (pref.Length == 0 ||
+                loggerName.Equals(pref, StringComparison.OrdinalIgnoreCase) ||
+                loggerName.StartsWith(pref + ".", StringComparison.OrdinalIgnoreCase))
+                return StaticLogLevel.Off;
+        }
+
+        int bestLen = -1;
+        StaticLogLevel? best = null;
+        foreach (var kv in EnvRules)
+        {
+            if ((loggerName.Equals(kv.Key, StringComparison.OrdinalIgnoreCase) ||
+                 loggerName.StartsWith(kv.Key + ".", StringComparison.OrdinalIgnoreCase) ||
+                 loggerName.Contains(kv.Key, StringComparison.OrdinalIgnoreCase)) &&
+                kv.Key.Length > bestLen)
+            {
+                bestLen = kv.Key.Length;
+                best = kv.Value;
+            }
+        }
+        if (best.HasValue) return best.Value;
+        return _envDefaultLevel ?? _config.MinimumLevel;
     }
 
     public static void Configure(Action<LogConfig> configure)
@@ -69,6 +151,7 @@ public static class Log
             var next = new LogConfig();
             configure(next);
             _config = next;
+            ParseFilterSpecLocked(next.FilterSpec);
             _dispatcher?.Dispose();
             _dispatcher = next.Enabled && NeedsBackgroundDispatcher(next)
                 ? new BackgroundDispatcher(next)
@@ -104,14 +187,56 @@ public static class Log
         }
     }
 
+    public static void SetFilterSpec(string? filterSpec)
+    {
+        lock (Gate)
+        {
+            _config.FilterSpec = filterSpec;
+            ParseFilterSpecLocked(filterSpec);
+            RecomputeEffectiveMinLevelLocked();
+        }
+    }
+
+    public static void Disable(string modulePrefix)
+    {
+        if (string.IsNullOrWhiteSpace(modulePrefix)) return;
+        lock (Gate) { DisabledPrefixes.Add(modulePrefix.Trim()); }
+    }
+
+    public static void Enable(string modulePrefix)
+    {
+        if (string.IsNullOrWhiteSpace(modulePrefix)) return;
+        var p = modulePrefix.Trim();
+        lock (Gate)
+        {
+            DisabledPrefixes.Remove(p);
+            EnvRules.Remove(p);
+        }
+    }
+
     public static void AddSink(Action<StaticLogRecord> sink)
     {
         ArgumentNullException.ThrowIfNull(sink);
         lock (Gate)
         {
-            if (!InProcSinks.Contains(sink))
-                InProcSinks.Add(sink);
+            if (!InProcSinks.Any(s => s.Callback == sink))
+                InProcSinks.Add(new SinkEntry(_nextSinkId++, sink, StaticLogLevel.Trace, null));
             RecomputeEffectiveMinLevelLocked();
+        }
+    }
+
+    public static int AddFilteredSink(
+        Action<StaticLogRecord> sink,
+        StaticLogLevel minLevel = StaticLogLevel.Trace,
+        Func<StaticLogRecord, bool>? filter = null)
+    {
+        ArgumentNullException.ThrowIfNull(sink);
+        lock (Gate)
+        {
+            int id = _nextSinkId++;
+            InProcSinks.Add(new SinkEntry(id, sink, minLevel, filter));
+            RecomputeEffectiveMinLevelLocked();
+            return id;
         }
     }
 
@@ -119,8 +244,18 @@ public static class Log
     {
         lock (Gate)
         {
-            InProcSinks.Remove(sink);
+            InProcSinks.RemoveAll(s => s.Callback == sink);
             RecomputeEffectiveMinLevelLocked();
+        }
+    }
+
+    public static bool RemoveSink(int sinkId)
+    {
+        lock (Gate)
+        {
+            int removed = InProcSinks.RemoveAll(s => s.Id == sinkId);
+            RecomputeEffectiveMinLevelLocked();
+            return removed > 0;
         }
     }
 
@@ -129,8 +264,98 @@ public static class Log
         lock (Gate)
         {
             InProcSinks.Clear();
+            Patchers.Clear();
+            DisabledPrefixes.Clear();
+            EnvRules.Clear();
+            _envDefaultLevel = null;
+            EveryCounters.Clear();
+            SampleBuckets.Clear();
+            _btCapacity = 0;
+            BacktraceBuffer.Clear();
             RecomputeEffectiveMinLevelLocked();
         }
+    }
+
+    public static void AddPatcher(Func<StaticLogRecord, StaticLogRecord> patcher)
+    {
+        ArgumentNullException.ThrowIfNull(patcher);
+        lock (Gate) { Patchers.Add(patcher); }
+    }
+
+    public static void ClearPatchers()
+    {
+        lock (Gate) { Patchers.Clear(); }
+    }
+
+    public static void EnableBacktrace(
+        int capacity = 64,
+        StaticLogLevel maxLevel = StaticLogLevel.Debug,
+        bool autoDumpOnError = true)
+    {
+        lock (Gate)
+        {
+            _btCapacity = Math.Max(1, capacity);
+            _btMaxLevel = maxLevel;
+            _btAutoDump = autoDumpOnError;
+            BacktraceBuffer.Clear();
+            RecomputeEffectiveMinLevelLocked();
+        }
+    }
+
+    public static void DisableBacktrace()
+    {
+        lock (Gate)
+        {
+            _btCapacity = 0;
+            BacktraceBuffer.Clear();
+            RecomputeEffectiveMinLevelLocked();
+        }
+    }
+
+    public static int DumpBacktrace()
+    {
+        StaticLogRecord[] dumped;
+        SinkEntry[] sinks;
+        BackgroundDispatcher? dispatcher;
+        LogConfig cfg;
+        lock (Gate)
+        {
+            dumped = BacktraceBuffer.ToArray();
+            BacktraceBuffer.Clear();
+            sinks = InProcSinks.ToArray();
+            dispatcher = _dispatcher;
+            cfg = _config;
+        }
+        foreach (var rec in dumped)
+        {
+            var props = new Dictionary<string, object?>(rec.Properties, StringComparer.OrdinalIgnoreCase)
+            {
+                ["Backtrace"] = true
+            };
+            Deliver(rec with { Properties = new ReadOnlyDictionary<string, object?>(props) }, sinks, dispatcher, cfg);
+        }
+        return dumped.Length;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static BoundLogger Bind(params ReadOnlySpan<LogField> fields)
+    {
+        if (!IsAnyEnabled || fields.Length == 0) return default;
+        return new BoundLogger(fields.ToArray());
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static BoundLogger WithCaller(
+        [CallerFilePath] string file = "",
+        [CallerMemberName] string member = "",
+        [CallerLineNumber] int line = 0)
+    {
+        if (!IsAnyEnabled) return default;
+        return new BoundLogger([
+            ("CallerFile", Path.GetFileName(file)),
+            ("CallerFunc", member),
+            ("CallerLine", line)
+        ]);
     }
 
     public static void SetGlobalProperty(string key, object? value)
@@ -286,6 +511,96 @@ public static class Log
     {
         if (!IsEnabled(StaticLogLevel.Info)) return;
         Write(StaticLogLevel.Info, message, null, null, null, null, null, fields);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static void Success(string message, params ReadOnlySpan<LogField> fields)
+    {
+        if (!IsEnabled(StaticLogLevel.Info)) return;
+        var extra = new LogField[fields.Length + 1];
+        fields.CopyTo(extra);
+        extra[^1] = ("LogSubLevel", "Success");
+        Write(StaticLogLevel.Info, message, null, null, null, null, null, extra);
+    }
+
+    public static void Catch(Action action, string? context = null, bool reraise = false)
+    {
+        ArgumentNullException.ThrowIfNull(action);
+        try { action(); }
+        catch (Exception ex)
+        {
+            if (IsEnabled(StaticLogLevel.Error))
+                Write(StaticLogLevel.Error, context ?? $"Unhandled exception in '{action.Method.Name}': {ex.Message}", ex, null, null, null, null, default);
+            if (reraise) throw;
+        }
+    }
+
+    public static T Catch<T>(Func<T> func, T fallback = default!, string? context = null, bool reraise = false)
+    {
+        ArgumentNullException.ThrowIfNull(func);
+        try { return func(); }
+        catch (Exception ex)
+        {
+            if (IsEnabled(StaticLogLevel.Error))
+                Write(StaticLogLevel.Error, context ?? $"Unhandled exception in '{func.Method.Name}': {ex.Message}", ex, null, null, null, null, default);
+            if (reraise) throw;
+            return fallback;
+        }
+    }
+
+    public static async Task CatchAsync(Func<Task> func, string? context = null, bool reraise = false)
+    {
+        ArgumentNullException.ThrowIfNull(func);
+        try { await func().ConfigureAwait(false); }
+        catch (Exception ex)
+        {
+            if (IsEnabled(StaticLogLevel.Error))
+                Write(StaticLogLevel.Error, context ?? $"Unhandled exception in '{func.Method.Name}': {ex.Message}", ex, null, null, null, null, default);
+            if (reraise) throw;
+        }
+    }
+
+    public static async Task<T> CatchAsync<T>(Func<Task<T>> func, T fallback = default!, string? context = null, bool reraise = false)
+    {
+        ArgumentNullException.ThrowIfNull(func);
+        try { return await func().ConfigureAwait(false); }
+        catch (Exception ex)
+        {
+            if (IsEnabled(StaticLogLevel.Error))
+                Write(StaticLogLevel.Error, context ?? $"Unhandled exception in '{func.Method.Name}': {ex.Message}", ex, null, null, null, null, default);
+            if (reraise) throw;
+            return fallback;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static void EveryN(string key, int n, StaticLogLevel level, string message, params ReadOnlySpan<LogField> fields)
+    {
+        if (n <= 0 || !IsEnabled(level)) return;
+        long count;
+        lock (Gate)
+        {
+            EveryCounters.TryGetValue(key, out count);
+            count++;
+            EveryCounters[key] = count;
+        }
+        if ((count - 1) % n == 0)
+            Write(level, message, null, null, null, null, null, fields);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static void FirstN(string key, int n, StaticLogLevel level, string message, params ReadOnlySpan<LogField> fields)
+    {
+        if (n <= 0 || !IsEnabled(level)) return;
+        long count;
+        lock (Gate)
+        {
+            EveryCounters.TryGetValue(key, out count);
+            count++;
+            EveryCounters[key] = count;
+        }
+        if (count <= n)
+            Write(level, message, null, null, null, null, null, fields);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -482,20 +797,51 @@ public static class Log
 
         LogConfig cfg;
         BackgroundDispatcher? dispatcher;
-        Action<StaticLogRecord>[] sinksSnapshot;
+        SinkEntry[] sinksSnapshot;
+        Func<StaticLogRecord, StaticLogRecord>[] patcherSnapshot;
+        bool shouldEmit;
+        bool shouldBuffer;
         var merged = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
+
+        string resolvedLogger = !string.IsNullOrWhiteSpace(logger)
+            ? logger
+            : (string.IsNullOrWhiteSpace(callerFile) ? _config.Application : Path.GetFileNameWithoutExtension(callerFile));
 
         lock (Gate)
         {
             cfg = _config;
-            if (!cfg.Enabled || level < cfg.MinimumLevel)
+            if (!cfg.Enabled)
                 return;
 
             dispatcher = _dispatcher;
             sinksSnapshot = InProcSinks.ToArray();
-            if (sinksSnapshot.Length == 0 && dispatcher is null)
+            if (sinksSnapshot.Length == 0 && dispatcher is null && _btCapacity <= 0)
                 return;
 
+            var minLevel = ResolveLoggerMinLevelLocked(resolvedLogger);
+            shouldEmit = level >= minLevel && (sinksSnapshot.Length > 0 || dispatcher is not null);
+            shouldBuffer = !shouldEmit && _btCapacity > 0 && level <= _btMaxLevel;
+            if (!shouldEmit && !shouldBuffer)
+                return;
+
+            if (shouldEmit && cfg.SamplingInitial > 0)
+            {
+                long sec = Environment.TickCount64 / 1000;
+                var sk = (level, message);
+                if (!SampleBuckets.TryGetValue(sk, out var b) || b.Sec != sec)
+                    b = (sec, 1);
+                else
+                    b = (sec, b.Count + 1);
+                SampleBuckets[sk] = b;
+                if (SampleBuckets.Count > 4096) SampleBuckets.Clear();
+                if (b.Count > cfg.SamplingInitial)
+                {
+                    if (cfg.SamplingThereafter <= 0 || ((b.Count - cfg.SamplingInitial) % cfg.SamplingThereafter) != 0)
+                        return;
+                }
+            }
+
+            patcherSnapshot = Patchers.ToArray();
             foreach (var kv in GlobalProps)
                 merged[kv.Key] = kv.Value;
         }
@@ -518,6 +864,22 @@ public static class Log
                 merged[field.Key] = field.ToBoxedValue();
         }
 
+        if (cfg.IncludeCaller && !merged.ContainsKey("CallerFile"))
+        {
+            var st = new StackTrace(2, fNeedFileInfo: true);
+            for (int f = 0; f < st.FrameCount; f++)
+            {
+                var sf = st.GetFrame(f);
+                var m = sf?.GetMethod();
+                if (m is null || m.DeclaringType == typeof(Log) || m.DeclaringType == typeof(BoundLogger)) continue;
+                var fn = sf?.GetFileName();
+                if (!string.IsNullOrEmpty(fn)) merged["CallerFile"] = Path.GetFileName(fn);
+                merged["CallerFunc"] = m.Name;
+                merged["CallerLine"] = sf?.GetFileLineNumber() ?? 0;
+                break;
+            }
+        }
+
         string? runId = cfg.RunId;
         if (merged.TryGetValue("RunId", out var runVal) && runVal is not null)
             runId = Convert.ToString(runVal);
@@ -526,9 +888,17 @@ public static class Log
         if (string.IsNullOrWhiteSpace(resolvedStage) && merged.TryGetValue("Stage", out var stVal) && stVal is not null)
             resolvedStage = Convert.ToString(stVal);
 
-        string resolvedLogger = !string.IsNullOrWhiteSpace(logger)
-            ? logger
-            : (string.IsNullOrWhiteSpace(callerFile) ? cfg.Application : Path.GetFileNameWithoutExtension(callerFile));
+        if (string.IsNullOrWhiteSpace(logger) && string.IsNullOrWhiteSpace(callerFile))
+            resolvedLogger = cfg.Application;
+
+        if (cfg.RedactEnabled && cfg.RedactKeys.Count > 0)
+        {
+            foreach (var key in merged.Keys.ToList())
+            {
+                if (cfg.RedactKeys.Contains(key))
+                    merged[key] = "[REDACTED]";
+            }
+        }
 
         var record = new StaticLogRecord
         {
@@ -548,16 +918,92 @@ public static class Log
             Artifacts = artifacts ?? Array.Empty<StaticLogArtifact>()
         };
 
-        foreach (var sink in sinksSnapshot)
+        foreach (var patcher in patcherSnapshot)
         {
-            try { sink(record); } catch { }
+            try { record = patcher(record) ?? record; } catch { }
+        }
+
+        if (shouldBuffer)
+        {
+            lock (Gate)
+            {
+                if (_btCapacity > 0)
+                {
+                    while (BacktraceBuffer.Count >= _btCapacity)
+                        BacktraceBuffer.Dequeue();
+                    BacktraceBuffer.Enqueue(record);
+                }
+            }
+            return;
+        }
+
+        StaticLogRecord[]? btDump = null;
+        if (level >= StaticLogLevel.Error && _btCapacity > 0 && _btAutoDump)
+        {
+            lock (Gate)
+            {
+                if (BacktraceBuffer.Count > 0)
+                {
+                    btDump = BacktraceBuffer.ToArray();
+                    BacktraceBuffer.Clear();
+                }
+            }
+        }
+
+        Deliver(record, sinksSnapshot, dispatcher, cfg);
+        if (btDump is not null)
+        {
+            foreach (var bt in btDump)
+            {
+                var btProps = new Dictionary<string, object?>(bt.Properties, StringComparer.OrdinalIgnoreCase) { ["Backtrace"] = true };
+                Deliver(bt with { Properties = new ReadOnlyDictionary<string, object?>(btProps) }, sinksSnapshot, dispatcher, cfg);
+            }
+        }
+    }
+
+    private static void Deliver(StaticLogRecord record, SinkEntry[] sinksSnapshot, BackgroundDispatcher? dispatcher, LogConfig cfg)
+    {
+        foreach (var entry in sinksSnapshot)
+        {
+            if (record.Level < entry.MinLevel) continue;
+            if (entry.Filter is not null)
+            {
+                try { if (!entry.Filter(record)) continue; } catch { continue; }
+            }
+            try { entry.Callback(record); } catch { }
         }
 
         if (dispatcher is not null)
         {
             var json = JsonSerializer.Serialize(record, JsonOptions);
-            dispatcher.Enqueue(json);
+            string? pretty = cfg.ConsolePretty ? FormatPretty(record) : null;
+            ConsoleColor? color = cfg.ConsolePretty && cfg.ConsoleColorize ? LevelToConsoleColor(record) : null;
+            dispatcher.Enqueue(json, pretty, color);
         }
+    }
+
+    private static string FormatPretty(StaticLogRecord r)
+    {
+        string lbl = r.Properties.TryGetValue("LogSubLevel", out var sub) && string.Equals(Convert.ToString(sub), "Success", StringComparison.OrdinalIgnoreCase)
+            ? "SUCCESS"
+            : r.Level.ToString().ToUpperInvariant();
+        return $"{r.TimestampUtc:HH:mm:ss.fff} | {lbl,-7} | {r.Logger} - {r.Message}";
+    }
+
+    private static ConsoleColor LevelToConsoleColor(StaticLogRecord r)
+    {
+        if (r.Properties.TryGetValue("LogSubLevel", out var sub) && string.Equals(Convert.ToString(sub), "Success", StringComparison.OrdinalIgnoreCase))
+            return ConsoleColor.Green;
+        return r.Level switch
+        {
+            StaticLogLevel.Trace => ConsoleColor.DarkGray,
+            StaticLogLevel.Debug => ConsoleColor.Cyan,
+            StaticLogLevel.Info => ConsoleColor.Green,
+            StaticLogLevel.Warn => ConsoleColor.Yellow,
+            StaticLogLevel.Error => ConsoleColor.Red,
+            StaticLogLevel.Fatal => ConsoleColor.Magenta,
+            _ => ConsoleColor.Gray
+        };
     }
 
     private static bool NeedsBackgroundDispatcher(LogConfig cfg) =>

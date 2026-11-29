@@ -157,6 +157,183 @@ static void run_unit_tests() {
     assert(total.load() == 800);
     logforge::Log::clear_sinks();
 
+    // Flagship features: BoundLogger, catch_call, patcher, EnvFilter/enable/disable, filtered sinks, redaction
+    {
+        std::vector<logforge::LogRecord> fs;
+        logforge::LogConfig fcfg;
+        fcfg.application = "FlagshipCpp";
+        fcfg.include_caller = true;
+        logforge::Log::configure(fcfg);
+        auto warn_id = logforge::Log::add_sink(
+            [&](const logforge::LogRecord& r) { fs.push_back(r); },
+            logforge::LogLevel::Warn,
+            [](const logforge::LogRecord& r) {
+                auto it = r.properties.find("Skip");
+                return it == r.properties.end();
+            });
+        auto all_id = logforge::Log::add_sink([&](const logforge::LogRecord& r) { fs.push_back(r); });
+
+        auto pid = logforge::Log::add_patcher([](logforge::LogRecord& rec) {
+            rec.properties["Patched"] = true;
+            rec.properties["token"] = std::string("patcher-secret");
+        });
+
+        logforge::Log::set_filter_spec("noisy=Error,worker=Debug,Warn");
+        logforge::Log::disable("muted*");
+
+        auto b_logger = logforge::Log::bind({{"Tenant", std::string("acme")}}, "worker.sub")
+                         .bind({{"Clip", int64_t(7)}})
+                         .with_caller();
+        b_logger.debug("worker debug visible", {{"password", std::string("hunter2")}, {"api_key", std::string("k123")}, {"Safe", std::string("ok")}});
+        b_logger.success("worker ok");
+
+        auto noisy = logforge::Log::with_logger("noisy.child");
+        noisy.warn("filtered by noisy=Error");
+        noisy.error("noisy error passes");
+
+        auto muted = logforge::Log::with_logger("muted.subsystem");
+        muted.error("never emitted because disabled");
+
+        logforge::Log::enable("muted*");
+        muted.error("emitted after enable");
+
+        // catch_call + catch_or + LOGFORGE_CATCH
+        auto ok_val = logforge::Log::catch_call([]() -> int { return 42; });
+        assert(ok_val.has_value() && *ok_val == 42);
+        auto bad_val = logforge::Log::catch_call([]() -> int { throw std::runtime_error("boom"); }, "caught fn");
+        assert(!bad_val.has_value());
+        int fallback_val = logforge::Log::catch_or([]() -> int { throw std::runtime_error("fallback"); }, 99, "fallback fn");
+        assert(fallback_val == 99);
+        bool rethrown = false;
+        try {
+            logforge::Log::catch_call([]() { throw std::runtime_error("rethrow"); }, "rethrow ctx", true);
+        } catch (const std::runtime_error&) {
+            rethrown = true;
+        }
+        assert(rethrown);
+        LOGFORGE_CATCH(throw std::runtime_error("macro boom"));
+        b_logger.catch_call([]() { throw std::runtime_error("bound boom"); }, "bound caught");
+
+        // Remove warn filtered sink and patcher
+        assert(logforge::Log::remove_sink(warn_id));
+        assert(!logforge::Log::remove_sink(999999));
+        assert(logforge::Log::remove_patcher(pid));
+        logforge::Log::clear_patchers();
+        assert(logforge::Log::remove_sink(all_id));
+
+        // Expected events in `fs`:
+        // worker.sub debug (all_id) -> 1
+        // worker.sub success (all_id) -> 2
+        // noisy.child error (warn_id + all_id) -> +2 = 4
+        // muted.subsystem error after enable (warn_id + all_id) -> +2 = 6
+        // caught fn (warn_id + all_id) -> +2 = 8
+        // fallback fn (warn_id + all_id) -> +2 = 10
+        // rethrow ctx (warn_id + all_id) -> +2 = 12
+        // macro boom (warn_id + all_id) -> +2 = 14
+        // bound caught (warn_id + all_id) -> +2 = 16
+        assert(fs.size() == 16);
+        assert(std::get<std::string>(fs[0].properties.at("Tenant")) == "acme");
+        assert(std::get<int64_t>(fs[0].properties.at("Clip")) == 7);
+        assert(fs[0].properties.contains("SourceLine"));
+        assert(std::get<bool>(fs[0].properties.at("Patched")) == true);
+        assert(std::get<std::string>(fs[0].properties.at("password")) == "[REDACTED]");
+        assert(std::get<std::string>(fs[0].properties.at("api_key")) == "[REDACTED]");
+        assert(std::get<std::string>(fs[0].properties.at("token")) == "[REDACTED]");
+        assert(std::get<std::string>(fs[0].properties.at("Safe")) == "ok");
+        assert(std::get<std::string>(fs[1].properties.at("LogSubLevel")) == "Success");
+
+        std::string pretty = logforge::detail::format_pretty_console(fs[1], true);
+        assert(pretty.find("Success") != std::string::npos);
+
+        logforge::Log::set_filter_spec("");
+        logforge::Log::clear_sinks();
+    }
+
+    // Backtrace ring buffer + every_n + first_n + sampling + file_retention
+    {
+        std::vector<logforge::LogRecord> bt_recs;
+        logforge::LogConfig bcfg;
+        bcfg.application = "BtApp";
+        bcfg.minimum_level = logforge::LogLevel::Warn;
+        logforge::Log::configure(bcfg);
+        logforge::Log::add_sink([&](const logforge::LogRecord& r) { bt_recs.push_back(r); });
+        logforge::Log::enable_backtrace(3);
+
+        for (int i = 0; i < 4; ++i) {
+            logforge::Log::debug("buffered debug", {{"Idx", int64_t(i)}});
+        }
+        assert(bt_recs.empty());
+        logforge::Log::error("boom triggers auto backtrace");
+        assert(bt_recs.size() == 4);
+        assert(std::get<int64_t>(bt_recs[0].properties.at("Idx")) == 1);
+        assert(std::get<bool>(bt_recs[0].properties.at("Backtrace")) == true);
+        assert(std::get<int64_t>(bt_recs[2].properties.at("Idx")) == 3);
+        assert(bt_recs[3].level == logforge::LogLevel::Error);
+
+        logforge::Log::debug("manual dump rec");
+        assert(logforge::Log::dump_backtrace() == 1);
+        assert(bt_recs.size() == 5);
+        logforge::Log::disable_backtrace();
+
+        // every_n and first_n (sampling_initial == 0)
+        std::vector<logforge::LogRecord> rate_recs;
+        logforge::Log::clear_sinks();
+        logforge::Log::configure(logforge::LogConfig{});
+        logforge::Log::add_sink([&](const logforge::LogRecord& r) { rate_recs.push_back(r); });
+        for (int i = 0; i < 10; ++i) {
+            LOGFORGE_EVERY_N(logforge::LogLevel::Info, 3, "every3", {"I", int64_t(i)});
+        }
+        for (int i = 0; i < 5; ++i) {
+            LOGFORGE_FIRST_N(logforge::LogLevel::Info, 2, "first2", {"I", int64_t(i)});
+        }
+        assert(rate_recs.size() == 6);
+        assert(std::get<int64_t>(rate_recs[0].properties.at("I")) == 0);
+        assert(std::get<int64_t>(rate_recs[1].properties.at("I")) == 3);
+        assert(std::get<int64_t>(rate_recs[2].properties.at("I")) == 6);
+        assert(std::get<int64_t>(rate_recs[3].properties.at("I")) == 9);
+
+        // zap sampling
+        std::vector<logforge::LogRecord> samp_recs;
+        logforge::LogConfig scfg;
+        scfg.sampling_initial = 2;
+        scfg.sampling_thereafter = 3;
+        logforge::Log::clear_sinks();
+        logforge::Log::configure(scfg);
+        logforge::Log::add_sink([&](const logforge::LogRecord& r) { samp_recs.push_back(r); });
+        for (int i = 0; i < 10; ++i) {
+            logforge::Log::info("hot spam");
+        }
+        assert(samp_recs.size() == 5);
+
+        // file_retention pruning
+        auto ret_dir = std::filesystem::temp_directory_path() / "logforge_cpp_ret_test";
+        std::filesystem::remove_all(ret_dir, ec);
+        std::filesystem::create_directories(ret_dir, ec);
+        auto ret_file = (ret_dir / "app.ndjson").string();
+
+        logforge::LogConfig rcfg;
+        rcfg.file_path = ret_file;
+        rcfg.max_file_bytes = 128;
+        rcfg.file_retention = 2;
+        rcfg.sampling_initial = 0;
+        logforge::Log::clear_sinks();
+        logforge::Log::configure(rcfg);
+        for (int i = 0; i < 20; ++i) {
+            LOGFORGE_SUCCESS("rotating line payload", {"Seq", int64_t(i)});
+        }
+        assert(logforge::Log::flush(std::chrono::milliseconds(3000)));
+        logforge::Log::shutdown();
+
+        size_t bak_count = 0;
+        for (const auto& entry : std::filesystem::directory_iterator(ret_dir, ec)) {
+            if (entry.path().extension() == ".bak") ++bak_count;
+        }
+        assert(bak_count > 0 && bak_count <= 2);
+        std::filesystem::remove_all(ret_dir, ec);
+    }
+
+    logforge::Log::clear_sinks();
+
     std::cout << "PASS: All C++20 LogForge static logger tests passed.\n";
 }
 

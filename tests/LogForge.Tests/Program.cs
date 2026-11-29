@@ -72,7 +72,9 @@ public static class Program
             ("TcpListener_OversizedLine_And_ConnectionLimit", TestTcpBoundsAndLimitAsync),
             ("WebServer_Auth_Cors_And_RemoteBindGuard", TestWebAuthCorsAndRemoteGuardAsync),
             ("WebServer_Tls_Https_And_PrometheusMetrics", TestWebTlsAndPrometheusAsync),
-            ("OtlpProtobuf_Http_And_Grpc_Export", TestOtlpProtobufAndGrpcAsync)
+            ("OtlpProtobuf_Http_And_Grpc_Export", TestOtlpProtobufAndGrpcAsync),
+            ("CSharp_StaticLogger_Loguru_Backtrace_Sampling_Redaction", TestStaticLoggerFlagshipFeaturesAsync),
+            ("CSharp_StaticLogger_FileRetention_And_Gzip", TestStaticLoggerFileRetentionGzipAsync)
         };
 
         int failed = 0;
@@ -1037,5 +1039,119 @@ public static class Program
         rl.AddRange(TagLen(1, resource));
         rl.AddRange(TagLen(2, scopeLogs.ToArray()));
         return TagLen(1, rl.ToArray());
+    }
+
+    private static async Task TestStaticLoggerFlagshipFeaturesAsync()
+    {
+        var list = new List<StaticLogRecord>();
+        Log.ClearSinks();
+        Log.Configure(c =>
+        {
+            c.Application = "CsFlagship";
+            c.MinimumLevel = StaticLogLevel.Trace;
+            c.FilterSpec = "info,VerboseMod=debug,NoisyMod=off";
+            c.RedactEnabled = true;
+            c.SamplingInitial = 2;
+            c.SamplingThereafter = 3;
+            c.IncludeCaller = true;
+        });
+
+        int sid = Log.AddFilteredSink(r => list.Add(r), StaticLogLevel.Debug, r => !r.Message.Contains("drop-filter"));
+        Log.AddPatcher(r =>
+        {
+            var p = new Dictionary<string, object?>(r.Properties, StringComparer.OrdinalIgnoreCase) { ["Patched"] = "ok" };
+            return r with { Properties = new ReadOnlyDictionary<string, object?>(p) };
+        });
+
+        var bound = Log.Bind(("Rink", 3)).Bind(("ClipNumber", 505));
+        bound.Trace("ignored-by-sink-min-level");
+        bound.Info("drop-filter-msg");
+        bound.Success("Ready!", ("api_key", "secret_val"));
+
+        int caughtVal = Log.Catch(() => int.Parse("not-an-int"), fallback: -99, context: "ParseFailed");
+        Assert(caughtVal == -99, "Catch fallback mismatch.");
+        int asyncCaught = await Log.CatchAsync<int>(async () => { await Task.Yield(); throw new InvalidOperationException("async-ex"); }, fallback: -7).ConfigureAwait(false);
+        Assert(asyncCaught == -7, "CatchAsync fallback mismatch.");
+
+        // Caller helper
+        Log.WithCaller().Warn("with-caller-warn");
+
+        // Hot-reload EnvFilter + Disable/Enable
+        Log.SetFilterSpec("warn,VerboseMod=debug,NoisyMod=off");
+        Log.LogEvent(StaticLogLevel.Info, "default-warn-blocks", logger: "OtherMod");
+        Log.LogEvent(StaticLogLevel.Fatal, "noisy-off-blocks", logger: "NoisyMod.Worker");
+        Log.LogEvent(StaticLogLevel.Debug, "verbose-allowed", logger: "VerboseMod.Sub");
+        Log.Disable("DynMod");
+        Log.LogEvent(StaticLogLevel.Fatal, "dyn-disabled", logger: "DynMod.Task");
+        Log.Enable("DynMod");
+        Log.LogEvent(StaticLogLevel.Warn, "dyn-enabled", logger: "DynMod.Task");
+
+        // Sampling test: 8 identical messages -> 1, 2, 5, 8 = 4 emitted
+        for (int i = 0; i < 8; i++)
+            Log.Warn("cs-burst");
+
+        // EveryN & FirstN
+        for (int i = 0; i < 10; i++)
+        {
+            Log.EveryN("cs-every", 4, StaticLogLevel.Warn, $"ev-{i}");
+            Log.FirstN("cs-first", 2, StaticLogLevel.Warn, $"fr-{i}");
+        }
+
+        Assert(list.Any(r => r.Properties.TryGetValue("LogSubLevel", out var s) && s?.ToString() == "Success" &&
+                             r.Properties["Rink"]?.ToString() == "3" &&
+                             r.Properties["api_key"]?.ToString() == "[REDACTED]" &&
+                             r.Properties["Patched"]?.ToString() == "ok"), "Bound/Success/Redaction/Patcher failed.");
+        Assert(list.Any(r => r.Message == "ParseFailed" && r.Level == StaticLogLevel.Error), "Catch failed.");
+        Assert(list.Any(r => r.Message == "verbose-allowed") && !list.Any(r => r.Message == "noisy-off-blocks") && !list.Any(r => r.Message == "dyn-disabled") && list.Any(r => r.Message == "dyn-enabled"), "EnvFilter/Disable/Enable failed.");
+        Assert(list.Count(r => r.Message == "cs-burst") == 4, $"Expected 4 sampled messages, got {list.Count(r => r.Message == "cs-burst")}");
+        Assert(list.Count(r => r.Message.StartsWith("ev-")) == 3, "EveryN count mismatch.");
+        Assert(list.Count(r => r.Message.StartsWith("fr-")) == 2, "FirstN count mismatch.");
+        Assert(list.Any(r => r.Message == "with-caller-warn" && r.Properties.ContainsKey("CallerFunc")), "Caller metadata missing.");
+
+        // Backtrace ring-buffer auto-dump on error
+        list.Clear();
+        Log.Configure(c => { c.Application = "CsBt"; c.MinimumLevel = StaticLogLevel.Warn; });
+        Log.EnableBacktrace(capacity: 3, maxLevel: StaticLogLevel.Debug, autoDumpOnError: true);
+        for (int i = 0; i < 5; i++) Log.Debug($"bt-{i}");
+        Assert(list.Count == 0, "Backtrace messages should buffer silently until Error.");
+        Log.Error("bt-trigger");
+        Assert(list.Count == 4 && list[0].Message == "bt-trigger" && list[1].Message == "bt-2" && list[3].Message == "bt-4",
+            "Backtrace auto-dump failed.");
+        Assert(Log.RemoveSink(sid), "RemoveSink(id) failed.");
+        Log.ClearSinks();
+        Log.Shutdown();
+    }
+
+    private static Task TestStaticLoggerFileRetentionGzipAsync()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), $"lf-cs-gz-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(dir);
+        try
+        {
+            var path = Path.Combine(dir, "app.ndjson");
+            Log.ClearSinks();
+            Log.Configure(c =>
+            {
+                c.FilePath = path;
+                c.MaxFileBytes = 180;
+                c.FileRetentionCount = 2;
+                c.CompressRotatedFiles = true;
+            });
+            for (int i = 0; i < 10; i++)
+            {
+                Log.Info($"cs-gz-line-{i}-" + new string('A', 90));
+                Thread.Sleep(5);
+            }
+            Log.Flush(TimeSpan.FromSeconds(5));
+            Log.Shutdown();
+
+            var gzFiles = Directory.GetFiles(dir, "*.gz");
+            Assert(gzFiles.Length >= 1 && gzFiles.Length <= 2, $"Expected 1..2 retained .gz files, got {gzFiles.Length}.");
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        }
+        return Task.CompletedTask;
     }
 }

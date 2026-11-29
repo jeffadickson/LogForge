@@ -117,10 +117,24 @@ public sealed class LogConfig
     public string? RunId { get; set; }
     public StaticLogLevel MinimumLevel { get; set; } = StaticLogLevel.Trace;
     public bool ConsoleEnabled { get; set; } = false;
+    public bool ConsolePretty { get; set; } = false;
+    public bool ConsoleColorize { get; set; } = true;
     public string? FilePath { get; set; }
     public long MaxFileBytes { get; set; } = 10 * 1024 * 1024;
+    public int FileRetentionCount { get; set; } = 5;
+    public bool CompressRotatedFiles { get; set; } = false;
     public string? TcpEndpoint { get; set; }
     public string? UdpEndpoint { get; set; }
     public string? HttpEndpoint { get; set; }
     public int QueueCapacity { get; set; } = 16384;
+    public string? FilterSpec { get; set; }
+    public bool IncludeCaller { get; set; } = false;
+    public bool RedactEnabled { get; set; } = true;
+    public HashSet<string> RedactKeys { get; } = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "password", "passwd", "secret", "token", "api_key", "apikey",
+        "authorization", "cookie", "credit_card", "ssn"
+    };
+    public int SamplingInitial { get; set; } = 0;
+    public int SamplingThereafter { get; set; } = 0;
 }

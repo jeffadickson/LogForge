@@ -2,10 +2,12 @@
 //! Emits canonical NDJSON over Console, rotating File, TCP, UDP, or HTTP POST /api/ingest.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::fmt::Debug;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::net::{TcpStream, UdpSocket};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{self, SyncSender};
@@ -124,12 +126,20 @@ pub struct LogConfig {
     pub run_id: Option<String>,
     pub minimum_level: LogLevel,
     pub console_enabled: bool,
+    pub console_pretty: bool,
+    pub console_colorize: bool,
     pub file_path: Option<String>,
     pub max_file_bytes: u64,
+    pub file_retention: usize,
     pub tcp_endpoint: Option<String>,
     pub udp_endpoint: Option<String>,
     pub http_endpoint: Option<String>,
     pub queue_capacity: usize,
+    pub filter_spec: Option<String>,
+    pub redact_enabled: bool,
+    pub redact_keys: Vec<String>,
+    pub sampling_initial: u64,
+    pub sampling_thereafter: u64,
 }
 
 impl Default for LogConfig {
@@ -141,20 +151,44 @@ impl Default for LogConfig {
             run_id: None,
             minimum_level: LogLevel::Trace,
             console_enabled: false,
+            console_pretty: false,
+            console_colorize: true,
             file_path: None,
             max_file_bytes: 10 * 1024 * 1024,
+            file_retention: 5,
             tcp_endpoint: None,
             udp_endpoint: None,
             http_endpoint: None,
             queue_capacity: 16384,
+            filter_spec: None,
+            redact_enabled: true,
+            redact_keys: vec![
+                "password", "passwd", "secret", "token", "api_key", "apikey",
+                "authorization", "cookie", "credit_card", "ssn",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+            sampling_initial: 0,
+            sampling_thereafter: 0,
         }
     }
 }
 
 type SinkFn = Arc<dyn Fn(&LogRecord) + Send + Sync>;
+type SinkFilterFn = Arc<dyn Fn(&LogRecord) -> bool + Send + Sync>;
+type PatcherFn = Arc<dyn Fn(&mut LogRecord) + Send + Sync>;
+
+#[derive(Clone)]
+struct SinkEntry {
+    id: u64,
+    min_level: LogLevel,
+    filter: Option<SinkFilterFn>,
+    callback: SinkFn,
+}
 
 enum WorkerMsg {
-    Line(String),
+    Line { json: String, pretty: Option<String> },
     Flush(SyncSender<()>),
     Shutdown,
 }
@@ -171,6 +205,7 @@ impl Dispatcher {
             .name("logforge-rust-dispatcher".to_string())
             .spawn(move || {
                 let mut tcp_stream: Option<TcpStream> = None;
+                let mut rotate_seq: u64 = 0;
                 let udp_socket = cfg
                     .udp_endpoint
                     .as_ref()
@@ -178,8 +213,8 @@ impl Dispatcher {
 
                 while let Ok(msg) = rx.recv() {
                     match msg {
-                        WorkerMsg::Line(line) => {
-                            dispatch_line(&cfg, &line, &mut tcp_stream, udp_socket.as_ref());
+                        WorkerMsg::Line { json, pretty } => {
+                            dispatch_line(&cfg, &json, pretty.as_deref(), &mut tcp_stream, udp_socket.as_ref(), &mut rotate_seq);
                         }
                         WorkerMsg::Flush(ack) => {
                             if let Some(ref mut s) = tcp_stream {
@@ -196,8 +231,8 @@ impl Dispatcher {
         Self { tx, handle }
     }
 
-    fn enqueue(&self, line: String) {
-        let _ = self.tx.try_send(WorkerMsg::Line(line));
+    fn enqueue(&self, json: String, pretty: Option<String>) {
+        let _ = self.tx.try_send(WorkerMsg::Line { json, pretty });
     }
 
     fn flush(&self, timeout: Duration) -> bool {
@@ -219,11 +254,17 @@ impl Dispatcher {
 fn dispatch_line(
     cfg: &LogConfig,
     line: &str,
+    pretty: Option<&str>,
     tcp_stream: &mut Option<TcpStream>,
     udp_socket: Option<&UdpSocket>,
+    rotate_seq: &mut u64,
 ) {
     if cfg.console_enabled {
-        println!("{line}");
+        if let Some(p) = pretty {
+            println!("{p}");
+        } else {
+            println!("{line}");
+        }
     }
 
     if let Some(ref path) = cfg.file_path {
@@ -234,8 +275,10 @@ fn dispatch_line(
         }
         if let Ok(meta) = fs::metadata(path) {
             if meta.len() >= cfg.max_file_bytes {
-                let rotated = format!("{path}.{}.bak", unix_epoch_secs());
+                *rotate_seq += 1;
+                let rotated = format!("{path}.{}.{:04}.bak", unix_epoch_secs(), *rotate_seq);
                 let _ = fs::rename(path, rotated);
+                prune_rotated_files(path, cfg.file_retention);
             }
         }
         if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
@@ -285,10 +328,49 @@ fn send_http_post(url: &str, body_line: &str) -> Result<(), ()> {
     stream.flush().map_err(|_| ())
 }
 
+fn prune_rotated_files(base_path: &str, retention: usize) {
+    if retention == 0 {
+        return;
+    }
+    let p = Path::new(base_path);
+    let parent = p.parent().filter(|x| !x.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let base_name = match p.file_name().and_then(|s| s.to_str()) {
+        Some(n) => format!("{n}."),
+        None => return,
+    };
+    if let Ok(entries) = fs::read_dir(parent) {
+        let mut rotated: Vec<_> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|fp| {
+                fp.file_name()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.starts_with(&base_name) && s.contains(".bak"))
+                    .unwrap_or(false)
+            })
+            .collect();
+        rotated.sort();
+        while rotated.len() > retention {
+            let old = rotated.remove(0);
+            let _ = fs::remove_file(old);
+        }
+    }
+}
+
 struct GlobalState {
     config: LogConfig,
     global_props: BTreeMap<String, LogValue>,
-    sinks: Vec<SinkFn>,
+    sinks: Vec<SinkEntry>,
+    next_sink_id: u64,
+    patchers: Vec<PatcherFn>,
+    disabled_prefixes: HashSet<String>,
+    env_default: Option<LogLevel>,
+    env_rules: BTreeMap<String, LogLevel>,
+    bt_capacity: usize,
+    bt_max_level: LogLevel,
+    bt_auto_dump: bool,
+    bt_buffer: VecDeque<LogRecord>,
+    sample_buckets: BTreeMap<(u8, String), (u64, u64)>,
     dispatcher: Option<Dispatcher>,
 }
 
@@ -298,6 +380,16 @@ impl GlobalState {
             config: LogConfig::default(),
             global_props: BTreeMap::new(),
             sinks: Vec::new(),
+            next_sink_id: 1,
+            patchers: Vec::new(),
+            disabled_prefixes: HashSet::new(),
+            env_default: None,
+            env_rules: BTreeMap::new(),
+            bt_capacity: 0,
+            bt_max_level: LogLevel::Debug,
+            bt_auto_dump: true,
+            bt_buffer: VecDeque::new(),
+            sample_buckets: BTreeMap::new(),
             dispatcher: None,
         }
     }
@@ -329,11 +421,72 @@ impl Drop for ScopeGuard {
 
 static EFFECTIVE_MIN_LEVEL: AtomicU8 = AtomicU8::new(LogLevel::Off as u8);
 
+fn parse_level_str(s: &str, fallback: LogLevel) -> LogLevel {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "trc" | "trace" => LogLevel::Trace,
+        "dbg" | "debug" => LogLevel::Debug,
+        "inf" | "info" | "success" => LogLevel::Info,
+        "wrn" | "warn" | "warning" => LogLevel::Warn,
+        "err" | "error" => LogLevel::Error,
+        "ftl" | "fatal" | "crit" | "critical" => LogLevel::Fatal,
+        "off" | "none" => LogLevel::Off,
+        _ => fallback,
+    }
+}
+
+fn apply_filter_spec(guard: &mut GlobalState, spec: Option<&str>) {
+    guard.env_default = None;
+    guard.env_rules.clear();
+    let env_val = std::env::var("LOGFORGE_FILTER").ok();
+    let raw = spec.or(env_val.as_deref()).unwrap_or("");
+    if raw.trim().is_empty() {
+        return;
+    }
+    for part in raw.split(',') {
+        let tok = part.trim();
+        if tok.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = tok.split_once('=') {
+            guard.env_rules.insert(k.trim().to_ascii_lowercase(), parse_level_str(v, LogLevel::Info));
+        } else {
+            guard.env_default = Some(parse_level_str(tok, LogLevel::Info));
+        }
+    }
+}
+
+fn resolve_logger_min_level(guard: &GlobalState, logger_name: &str) -> LogLevel {
+    let lower = logger_name.to_ascii_lowercase();
+    for pref in &guard.disabled_prefixes {
+        if pref.is_empty() || lower == *pref || lower.starts_with(&format!("{pref}.")) || lower.starts_with(&format!("{pref}::")) {
+            return LogLevel::Off;
+        }
+    }
+    let mut best_len = 0usize;
+    let mut best: Option<LogLevel> = None;
+    for (k, &lvl) in &guard.env_rules {
+        if (lower == *k || lower.starts_with(&format!("{k}.")) || lower.starts_with(&format!("{k}::")) || lower.contains(k)) && k.len() > best_len {
+            best_len = k.len();
+            best = Some(lvl);
+        }
+    }
+    best.or(guard.env_default).unwrap_or(guard.config.minimum_level)
+}
+
 fn recompute_effective_min_level(guard: &GlobalState) {
-    let eff = if !guard.config.enabled || (guard.sinks.is_empty() && guard.dispatcher.is_none()) {
+    let eff = if !guard.config.enabled || (guard.sinks.is_empty() && guard.dispatcher.is_none() && guard.bt_capacity == 0) {
         LogLevel::Off as u8
+    } else if guard.bt_capacity > 0 {
+        LogLevel::Trace as u8
     } else {
-        guard.config.minimum_level as u8
+        let mut min_v = guard.config.minimum_level as u8;
+        if let Some(d) = guard.env_default {
+            min_v = min_v.min(d as u8);
+        }
+        for &v in guard.env_rules.values() {
+            min_v = min_v.min(v as u8);
+        }
+        min_v
     };
     EFFECTIVE_MIN_LEVEL.store(eff, Ordering::Relaxed);
 }
@@ -422,6 +575,128 @@ impl Drop for StageGuard {
     }
 }
 
+#[derive(Clone, Default)]
+pub struct BoundLogger {
+    fields: Vec<(String, LogValue)>,
+}
+
+impl BoundLogger {
+    pub fn bind<I, K, V>(&self, fields: I) -> Self
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: Into<String>,
+        V: Into<LogValue>,
+    {
+        if !Log::is_any_enabled() {
+            return Self::default();
+        }
+        let mut combined = self.fields.clone();
+        for (k, v) in fields {
+            combined.push((k.into(), v.into()));
+        }
+        Self { fields: combined }
+    }
+
+    fn merge(&self, fields: Vec<(&str, LogValue)>, is_success: bool) -> Vec<(String, LogValue)> {
+        let mut all = self.fields.clone();
+        for (k, v) in fields {
+            all.push((k.to_string(), v));
+        }
+        if is_success {
+            all.push(("LogSubLevel".to_string(), LogValue::Text("Success".to_string())));
+        }
+        all
+    }
+
+    pub fn trace(&self, message: &str, fields: Vec<(&str, LogValue)>) {
+        if Log::is_enabled(LogLevel::Trace) {
+            Log::emit_internal(LogLevel::Trace, message, None, None, None, None, Vec::new(), self.merge(fields, false));
+        }
+    }
+
+    pub fn debug(&self, message: &str, fields: Vec<(&str, LogValue)>) {
+        if Log::is_enabled(LogLevel::Debug) {
+            Log::emit_internal(LogLevel::Debug, message, None, None, None, None, Vec::new(), self.merge(fields, false));
+        }
+    }
+
+    pub fn info(&self, message: &str, fields: Vec<(&str, LogValue)>) {
+        if Log::is_enabled(LogLevel::Info) {
+            Log::emit_internal(LogLevel::Info, message, None, None, None, None, Vec::new(), self.merge(fields, false));
+        }
+    }
+
+    pub fn success(&self, message: &str, fields: Vec<(&str, LogValue)>) {
+        if Log::is_enabled(LogLevel::Info) {
+            Log::emit_internal(LogLevel::Info, message, None, None, None, None, Vec::new(), self.merge(fields, true));
+        }
+    }
+
+    pub fn warn(&self, message: &str, fields: Vec<(&str, LogValue)>) {
+        if Log::is_enabled(LogLevel::Warn) {
+            Log::emit_internal(LogLevel::Warn, message, None, None, None, None, Vec::new(), self.merge(fields, false));
+        }
+    }
+
+    pub fn error(&self, message: &str, exception: Option<&str>, fields: Vec<(&str, LogValue)>) {
+        if Log::is_enabled(LogLevel::Error) {
+            Log::emit_internal(LogLevel::Error, message, exception.map(str::to_string), None, None, None, Vec::new(), self.merge(fields, false));
+        }
+    }
+
+    pub fn fatal(&self, message: &str, exception: Option<&str>, fields: Vec<(&str, LogValue)>) {
+        if Log::is_enabled(LogLevel::Fatal) {
+            Log::emit_internal(LogLevel::Fatal, message, exception.map(str::to_string), None, None, None, Vec::new(), self.merge(fields, false));
+        }
+    }
+
+    pub fn stage(&self, stage_name: impl Into<String>, fields: Vec<(&str, LogValue)>) -> StageGuard {
+        if !Log::is_enabled(LogLevel::Info) {
+            return StageGuard { inner: None };
+        }
+        StageGuard {
+            inner: Some(StageInner {
+                stage_name: stage_name.into(),
+                fields: self.merge(fields, false),
+                start: Instant::now(),
+                failure: None,
+                artifacts: Vec::new(),
+                finished: false,
+            }),
+        }
+    }
+
+    pub fn quantity(
+        &self,
+        name: &str,
+        si_value: f64,
+        kind: &str,
+        display_unit: Option<&str>,
+        standard_uncertainty: Option<f64>,
+        fields: Vec<(&str, LogValue)>,
+    ) {
+        if !Log::is_enabled(LogLevel::Info) {
+            return;
+        }
+        let mut all = self.merge(fields, false);
+        all.push((
+            name.to_string(),
+            LogValue::Quantity {
+                kind: kind.to_string(),
+                si_value,
+                display_unit: display_unit.map(|s| s.to_string()),
+                standard_uncertainty,
+            },
+        ));
+        let unit_lbl = display_unit.unwrap_or("SI");
+        let msg = match standard_uncertainty {
+            Some(u) => format!("Quantity {name}={si_value} {unit_lbl} +/- {u} ({kind})"),
+            None => format!("Quantity {name}={si_value} {unit_lbl} ({kind})"),
+        };
+        Log::emit_internal(LogLevel::Info, &msg, None, None, None, None, Vec::new(), all);
+    }
+}
+
 pub struct Log;
 
 impl Log {
@@ -468,7 +743,9 @@ impl Log {
         } else {
             None
         };
+        let spec = cfg.filter_spec.clone();
         guard.config = cfg;
+        apply_filter_spec(&mut guard, spec.as_deref());
         recompute_effective_min_level(&guard);
     }
 
@@ -497,15 +774,187 @@ impl Log {
     where
         F: Fn(&LogRecord) + Send + Sync + 'static,
     {
+        Self::add_sink_filtered(LogLevel::Trace, None, sink);
+    }
+
+    pub fn add_sink_filtered<F>(
+        min_level: LogLevel,
+        filter: Option<SinkFilterFn>,
+        sink: F,
+    ) -> u64
+    where
+        F: Fn(&LogRecord) + Send + Sync + 'static,
+    {
         let mut guard = state().lock().unwrap();
-        guard.sinks.push(Arc::new(sink));
+        let id = guard.next_sink_id;
+        guard.next_sink_id += 1;
+        guard.sinks.push(SinkEntry {
+            id,
+            min_level,
+            filter,
+            callback: Arc::new(sink),
+        });
         recompute_effective_min_level(&guard);
+        id
+    }
+
+    pub fn remove_sink(sink_id: u64) -> bool {
+        let mut guard = state().lock().unwrap();
+        let before = guard.sinks.len();
+        guard.sinks.retain(|s| s.id != sink_id);
+        recompute_effective_min_level(&guard);
+        guard.sinks.len() < before
     }
 
     pub fn clear_sinks() {
         let mut guard = state().lock().unwrap();
         guard.sinks.clear();
+        guard.patchers.clear();
+        guard.disabled_prefixes.clear();
+        guard.env_default = None;
+        guard.env_rules.clear();
+        guard.bt_capacity = 0;
+        guard.bt_buffer.clear();
+        guard.sample_buckets.clear();
         recompute_effective_min_level(&guard);
+    }
+
+    pub fn add_patcher<F>(patcher: F)
+    where
+        F: Fn(&mut LogRecord) + Send + Sync + 'static,
+    {
+        let mut guard = state().lock().unwrap();
+        guard.patchers.push(Arc::new(patcher));
+    }
+
+    pub fn clear_patchers() {
+        state().lock().unwrap().patchers.clear();
+    }
+
+    pub fn disable(prefix: &str) {
+        let mut guard = state().lock().unwrap();
+        guard.disabled_prefixes.insert(prefix.trim().to_ascii_lowercase());
+    }
+
+    pub fn enable(prefix: &str) {
+        let p = prefix.trim().to_ascii_lowercase();
+        let mut guard = state().lock().unwrap();
+        guard.disabled_prefixes.remove(&p);
+        guard.env_rules.remove(&p);
+    }
+
+    pub fn set_filter_spec(spec: Option<&str>) {
+        let mut guard = state().lock().unwrap();
+        guard.config.filter_spec = spec.map(|s| s.to_string());
+        apply_filter_spec(&mut guard, spec);
+        recompute_effective_min_level(&guard);
+    }
+
+    pub fn enable_backtrace(capacity: usize, max_level: LogLevel, auto_dump_on_error: bool) {
+        let mut guard = state().lock().unwrap();
+        guard.bt_capacity = capacity.max(1);
+        guard.bt_max_level = max_level;
+        guard.bt_auto_dump = auto_dump_on_error;
+        guard.bt_buffer.clear();
+        recompute_effective_min_level(&guard);
+    }
+
+    pub fn disable_backtrace() {
+        let mut guard = state().lock().unwrap();
+        guard.bt_capacity = 0;
+        guard.bt_buffer.clear();
+        recompute_effective_min_level(&guard);
+    }
+
+    pub fn dump_backtrace() -> usize {
+        let (items, sinks, has_disp, cfg) = {
+            let mut guard = state().lock().unwrap();
+            let v: Vec<LogRecord> = guard.bt_buffer.drain(..).collect();
+            (v, guard.sinks.clone(), guard.dispatcher.is_some(), guard.config.clone())
+        };
+        let n = items.len();
+        for mut rec in items {
+            rec.properties.insert("Backtrace".to_string(), LogValue::Bool(true));
+            Self::deliver_record(&rec, &sinks, has_disp, &cfg);
+        }
+        n
+    }
+
+    pub fn bind<I, K, V>(fields: I) -> BoundLogger
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: Into<String>,
+        V: Into<LogValue>,
+    {
+        if !Self::is_any_enabled() {
+            return BoundLogger::default();
+        }
+        BoundLogger {
+            fields: fields.into_iter().map(|(k, v)| (k.into(), v.into())).collect(),
+        }
+    }
+
+    pub fn success(message: &str, fields: Vec<(&str, LogValue)>) {
+        if !Self::is_enabled(LogLevel::Info) {
+            return;
+        }
+        let mut owned: Vec<(String, LogValue)> = fields.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+        owned.push(("LogSubLevel".to_string(), LogValue::Text("Success".to_string())));
+        Self::emit_internal(LogLevel::Info, message, None, None, None, None, Vec::new(), owned);
+    }
+
+    pub fn catch_result<T, E: Debug>(res: Result<T, E>, context: &str) -> Option<T> {
+        match res {
+            Ok(v) => Some(v),
+            Err(e) => {
+                if Self::is_enabled(LogLevel::Error) {
+                    let msg = format!("{context}: {e:?}");
+                    Self::emit_internal(
+                        LogLevel::Error,
+                        &msg,
+                        Some(format!("{e:?}")),
+                        None,
+                        None,
+                        None,
+                        Vec::new(),
+                        Vec::new(),
+                    );
+                }
+                None
+            }
+        }
+    }
+
+    pub fn catch_unwind<F, T>(f: F, context: &str) -> Option<T>
+    where
+        F: FnOnce() -> T,
+    {
+        match catch_unwind(AssertUnwindSafe(f)) {
+            Ok(v) => Some(v),
+            Err(payload) => {
+                if Self::is_enabled(LogLevel::Error) {
+                    let desc = if let Some(s) = payload.downcast_ref::<&str>() {
+                        (*s).to_string()
+                    } else if let Some(s) = payload.downcast_ref::<String>() {
+                        s.clone()
+                    } else {
+                        "panic".to_string()
+                    };
+                    let msg = format!("{context}: panic: {desc}");
+                    Self::emit_internal(
+                        LogLevel::Error,
+                        &msg,
+                        Some(desc),
+                        None,
+                        None,
+                        None,
+                        Vec::new(),
+                        Vec::new(),
+                    );
+                }
+                None
+            }
+        }
     }
 
     pub fn set_global_property(key: impl Into<String>, value: impl Into<LogValue>) {
@@ -738,6 +1187,56 @@ impl Log {
         Self::emit_internal(level, message, exception, None, None, None, Vec::new(), owned);
     }
 
+    pub fn emit_with_logger(
+        level: LogLevel,
+        message: &str,
+        exception: Option<&str>,
+        logger: Option<&str>,
+        fields: Vec<(&str, LogValue)>,
+    ) {
+        if !Self::is_enabled(level) {
+            return;
+        }
+        let owned = fields.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+        Self::emit_internal(
+            level,
+            message,
+            exception.map(|s| s.to_string()),
+            logger.map(|s| s.to_string()),
+            None,
+            None,
+            Vec::new(),
+            owned,
+        );
+    }
+
+    fn deliver_record(r: &LogRecord, sinks: &[SinkEntry], has_dispatcher: bool, cfg: &LogConfig) {
+        for entry in sinks {
+            if r.level < entry.min_level {
+                continue;
+            }
+            if let Some(ref flt) = entry.filter {
+                if !flt(r) {
+                    continue;
+                }
+            }
+            (entry.callback)(r);
+        }
+
+        if has_dispatcher {
+            let json = serialize_record(r);
+            let pretty = if cfg.console_pretty {
+                Some(format_pretty_record(r, cfg.console_colorize))
+            } else {
+                None
+            };
+            let guard = state().lock().unwrap();
+            if let Some(ref d) = guard.dispatcher {
+                d.enqueue(json, pretty);
+            }
+        }
+    }
+
     fn emit_internal(
         level: LogLevel,
         message: &str,
@@ -751,19 +1250,50 @@ impl Log {
         if !Self::is_enabled(level) {
             return;
         }
-        let (cfg, mut props, sinks, has_dispatcher) = {
-            let guard = state().lock().unwrap();
-            if !guard.config.enabled || level < guard.config.minimum_level {
+        let (cfg, mut props, sinks, patchers, has_dispatcher, should_buffer, resolved_logger) = {
+            let mut guard = state().lock().unwrap();
+            if !guard.config.enabled {
                 return;
             }
-            if guard.sinks.is_empty() && guard.dispatcher.is_none() {
+            if guard.sinks.is_empty() && guard.dispatcher.is_none() && guard.bt_capacity == 0 {
                 return;
             }
+            let r_logger = logger.unwrap_or_else(|| guard.config.application.clone());
+            let min_lvl = resolve_logger_min_level(&guard, &r_logger);
+            let should_emit = level >= min_lvl && (!guard.sinks.is_empty() || guard.dispatcher.is_some());
+            let should_buf = !should_emit && guard.bt_capacity > 0 && level <= guard.bt_max_level;
+            if !should_emit && !should_buf {
+                return;
+            }
+
+            if should_emit && guard.config.sampling_initial > 0 {
+                let sec = unix_epoch_secs();
+                let key = (level as u8, message.to_string());
+                let entry = guard.sample_buckets.entry(key).or_insert((sec, 0));
+                if entry.0 != sec {
+                    *entry = (sec, 1);
+                } else {
+                    entry.1 += 1;
+                }
+                let cnt = entry.1;
+                let init = guard.config.sampling_initial;
+                let thereafter = guard.config.sampling_thereafter;
+                if guard.sample_buckets.len() > 4096 {
+                    guard.sample_buckets.clear();
+                }
+                if cnt > init && (thereafter == 0 || (cnt - init) % thereafter != 0) {
+                    return;
+                }
+            }
+
             (
                 guard.config.clone(),
                 guard.global_props.clone(),
                 guard.sinks.clone(),
+                guard.patchers.clone(),
                 guard.dispatcher.is_some(),
+                should_buf,
+                r_logger,
             )
         };
 
@@ -779,6 +1309,15 @@ impl Log {
             props.insert(k, v);
         }
 
+        if cfg.redact_enabled && !cfg.redact_keys.is_empty() {
+            let redact_set: Vec<String> = cfg.redact_keys.iter().map(|s| s.to_ascii_lowercase()).collect();
+            for (k, v) in props.iter_mut() {
+                if redact_set.iter().any(|rk| rk == &k.to_ascii_lowercase()) {
+                    *v = LogValue::Text("[REDACTED]".to_string());
+                }
+            }
+        }
+
         let run_id = match props.get("RunId").or_else(|| props.get("runId")) {
             Some(LogValue::Text(s)) => Some(s.clone()),
             _ => cfg.run_id.clone(),
@@ -789,10 +1328,10 @@ impl Log {
             _ => None,
         });
 
-        let record = LogRecord {
+        let mut record = LogRecord {
             timestamp_utc: iso_utc_now(),
             level,
-            logger: logger.unwrap_or_else(|| cfg.application.clone()),
+            logger: resolved_logger,
             message: message.to_string(),
             exception,
             run_id,
@@ -806,17 +1345,63 @@ impl Log {
             artifacts,
         };
 
-        for sink in sinks {
-            sink(&record);
+        for p in patchers {
+            p(&mut record);
         }
 
-        if has_dispatcher {
-            let json = serialize_record(&record);
-            let guard = state().lock().unwrap();
-            if let Some(ref d) = guard.dispatcher {
-                d.enqueue(json);
+        if should_buffer {
+            let mut guard = state().lock().unwrap();
+            if guard.bt_capacity > 0 {
+                while guard.bt_buffer.len() >= guard.bt_capacity {
+                    guard.bt_buffer.pop_front();
+                }
+                guard.bt_buffer.push_back(record);
+            }
+            return;
+        }
+
+        let bt_dump = if level >= LogLevel::Error {
+            let mut guard = state().lock().unwrap();
+            if guard.bt_capacity > 0 && guard.bt_auto_dump && !guard.bt_buffer.is_empty() {
+                Some(guard.bt_buffer.drain(..).collect::<Vec<_>>())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        Self::deliver_record(&record, &sinks, has_dispatcher, &cfg);
+        if let Some(dumped) = bt_dump {
+            for mut bt in dumped {
+                bt.properties.insert("Backtrace".to_string(), LogValue::Bool(true));
+                Self::deliver_record(&bt, &sinks, has_dispatcher, &cfg);
             }
         }
+    }
+}
+
+fn format_pretty_record(r: &LogRecord, colorize: bool) -> String {
+    let ts = r.timestamp_utc.get(11..23).unwrap_or(&r.timestamp_utc);
+    let is_success = matches!(r.properties.get("LogSubLevel"), Some(LogValue::Text(s)) if s == "Success");
+    let label = if is_success { "SUCCESS" } else { r.level.as_str() };
+    if colorize {
+        let code = if is_success {
+            "\x1b[92;1m"
+        } else {
+            match r.level {
+                LogLevel::Trace => "\x1b[90m",
+                LogLevel::Debug => "\x1b[36m",
+                LogLevel::Info => "\x1b[32m",
+                LogLevel::Warn => "\x1b[33m",
+                LogLevel::Error => "\x1b[31m",
+                LogLevel::Fatal => "\x1b[35;1m",
+                LogLevel::Off => "",
+            }
+        };
+        format!("{code}{ts} | {label:<7}\x1b[0m | {} - {}", r.logger, r.message)
+    } else {
+        format!("{ts} | {label:<7} | {} - {}", r.logger, r.message)
     }
 }
 
@@ -1053,6 +1638,82 @@ macro_rules! lf_fatal {
     }};
 }
 
+#[cfg(feature = "disable_all")]
+#[macro_export]
+macro_rules! lf_success {
+    ($($tt:tt)*) => {{}};
+}
+#[cfg(not(feature = "disable_all"))]
+#[macro_export]
+macro_rules! lf_success {
+    ($msg:expr $(, $k:expr => $v:expr)* $(,)?) => {{
+        if $crate::Log::is_enabled($crate::LogLevel::Info) {
+            $crate::Log::success($msg, vec![$(($k, $crate::LogValue::from($v))),*]);
+        }
+    }};
+}
+
+#[cfg(feature = "disable_all")]
+#[macro_export]
+macro_rules! lf_every_n {
+    ($($tt:tt)*) => {{}};
+}
+#[cfg(not(feature = "disable_all"))]
+#[macro_export]
+macro_rules! lf_every_n {
+    ($n:expr, $lvl:expr, $msg:expr $(, $k:expr => $v:expr)* $(,)?) => {{
+        if $crate::Log::is_enabled($lvl) {
+            static COUNTER: ::std::sync::atomic::AtomicU64 = ::std::sync::atomic::AtomicU64::new(0);
+            let c = COUNTER.fetch_add(1, ::std::sync::atomic::Ordering::Relaxed);
+            let step = ($n) as u64;
+            if step > 0 && c % step == 0 {
+                $crate::Log::emit_with_logger($lvl, $msg, None, None, vec![$(($k, $crate::LogValue::from($v))),*]);
+            }
+        }
+    }};
+}
+
+#[cfg(feature = "disable_all")]
+#[macro_export]
+macro_rules! lf_first_n {
+    ($($tt:tt)*) => {{}};
+}
+#[cfg(not(feature = "disable_all"))]
+#[macro_export]
+macro_rules! lf_first_n {
+    ($n:expr, $lvl:expr, $msg:expr $(, $k:expr => $v:expr)* $(,)?) => {{
+        if $crate::Log::is_enabled($lvl) {
+            static COUNTER: ::std::sync::atomic::AtomicU64 = ::std::sync::atomic::AtomicU64::new(0);
+            let c = COUNTER.fetch_add(1, ::std::sync::atomic::Ordering::Relaxed);
+            if c < (($n) as u64) {
+                $crate::Log::emit_with_logger($lvl, $msg, None, None, vec![$(($k, $crate::LogValue::from($v))),*]);
+            }
+        }
+    }};
+}
+
+#[cfg(feature = "disable_all")]
+#[macro_export]
+macro_rules! lf_catch {
+    ($expr:expr) => {{
+        ($expr).ok()
+    }};
+    ($ctx:expr => $expr:expr) => {{
+        let _ = $ctx;
+        ($expr).ok()
+    }};
+}
+#[cfg(not(feature = "disable_all"))]
+#[macro_export]
+macro_rules! lf_catch {
+    ($expr:expr) => {{
+        $crate::Log::catch_result($expr, concat!(file!(), ":", line!()))
+    }};
+    ($ctx:expr => $expr:expr) => {{
+        $crate::Log::catch_result($expr, $ctx)
+    }};
+}
+
 fn iso_utc_now() -> String {
     let dur = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
     let total_secs = dur.as_secs() as i64;
@@ -1286,5 +1947,141 @@ mod tests {
         }
         assert_eq!(count.load(Ordering::Relaxed), 1200);
         Log::clear_sinks();
+    }
+
+    #[test]
+    fn bind_catch_success_patch_redact_and_filtered_sink() {
+        let _g = test_lock();
+        let captured = Arc::new(StdMutex::new(Vec::<LogRecord>::new()));
+        let c2 = Arc::clone(&captured);
+
+        Log::clear_sinks();
+        Log::configure(LogConfig {
+            application: "RustFlagship".into(),
+            filter_spec: Some("info,VerboseMod=debug,NoisyMod=off".into()),
+            redact_enabled: true,
+            ..LogConfig::default()
+        });
+        let sid = Log::add_sink_filtered(
+            LogLevel::Debug,
+            Some(Arc::new(|r| !r.message.contains("drop-me"))),
+            move |rec| c2.lock().unwrap().push(rec.clone()),
+        );
+        Log::add_patcher(|r| {
+            r.properties.insert("Patched".into(), LogValue::from("yes"));
+        });
+
+        let bound = Log::bind([("Rink", LogValue::from(5))]).bind([("Clip", LogValue::from(99))]);
+        bound.info("drop-me-filtered", vec![]);
+        bound.success("Bound OK", vec![("secret", LogValue::from("hunter2"))]);
+        lf_success!("Macro OK");
+
+        let bad: Result<i32, &str> = Err("oops-rs");
+        assert!(lf_catch!("ParseCheck" => bad).is_none());
+        assert!(Log::catch_unwind(|| -> i32 { panic!("boom-unwind") }, "UnwindCheck").is_none());
+
+        Log::emit_with_logger(LogLevel::Info, "blocked-default-or-wait", None, Some("OtherMod"), vec![]);
+        Log::emit_with_logger(LogLevel::Fatal, "blocked-noisy", None, Some("NoisyMod::Sub"), vec![]);
+        Log::emit_with_logger(LogLevel::Debug, "allowed-verbose", None, Some("VerboseMod::Sub"), vec![]);
+        Log::disable("DynLib");
+        Log::emit_with_logger(LogLevel::Error, "blocked-dyn", None, Some("DynLib::Worker"), vec![]);
+        Log::enable("DynLib");
+        Log::emit_with_logger(LogLevel::Error, "allowed-dyn", None, Some("DynLib::Worker"), vec![]);
+
+        let items = captured.lock().unwrap();
+        assert!(items.iter().any(|r| {
+            matches!(r.properties.get("LogSubLevel"), Some(LogValue::Text(s)) if s == "Success")
+                && matches!(r.properties.get("Rink"), Some(LogValue::Int(5)))
+                && matches!(r.properties.get("secret"), Some(LogValue::Text(s)) if s == "[REDACTED]")
+                && matches!(r.properties.get("Patched"), Some(LogValue::Text(s)) if s == "yes")
+        }));
+        assert!(items.iter().any(|r| r.message.contains("ParseCheck: \"oops-rs\"")));
+        assert!(items.iter().any(|r| r.message.contains("UnwindCheck: panic: boom-unwind")));
+        assert!(items.iter().any(|r| r.message == "allowed-verbose"));
+        assert!(!items.iter().any(|r| r.message == "blocked-noisy" || r.message == "blocked-dyn"));
+        assert!(items.iter().any(|r| r.message == "allowed-dyn"));
+        drop(items);
+        assert!(Log::remove_sink(sid));
+        Log::clear_sinks();
+    }
+
+    #[test]
+    fn backtrace_every_n_first_n_sampling_and_file_retention() {
+        let _g = test_lock();
+        let captured = Arc::new(StdMutex::new(Vec::<LogRecord>::new()));
+        let c2 = Arc::clone(&captured);
+
+        Log::clear_sinks();
+        Log::configure(LogConfig {
+            application: "RustBt".into(),
+            minimum_level: LogLevel::Warn,
+            sampling_initial: 2,
+            sampling_thereafter: 3,
+            ..LogConfig::default()
+        });
+        Log::enable_backtrace(3, LogLevel::Debug, true);
+        Log::add_sink(move |rec| c2.lock().unwrap().push(rec.clone()));
+
+        for i in 0..5 {
+            lf_debug!("bt-dbg", "Idx" => i);
+        }
+        assert_eq!(captured.lock().unwrap().len(), 0);
+        lf_error!("trigger-bt");
+        {
+            let guard = captured.lock().unwrap();
+            assert_eq!(guard.len(), 4);
+            assert_eq!(guard[0].message, "trigger-bt");
+            assert!(guard[1..].iter().all(|r| matches!(r.properties.get("Backtrace"), Some(LogValue::Bool(true)))));
+        }
+        Log::disable_backtrace();
+
+        captured.lock().unwrap().clear();
+        Log::configure(LogConfig {
+            application: "RustEveryFirst".into(),
+            minimum_level: LogLevel::Warn,
+            ..LogConfig::default()
+        });
+        for _ in 0..10 {
+            lf_every_n!(4, LogLevel::Warn, "every-4");
+            lf_first_n!(2, LogLevel::Warn, "first-2");
+        }
+        Log::configure(LogConfig {
+            application: "RustSample".into(),
+            minimum_level: LogLevel::Warn,
+            sampling_initial: 2,
+            sampling_thereafter: 3,
+            ..LogConfig::default()
+        });
+        for _ in 0..8 {
+            lf_warn!("burst-rs");
+        }
+        let guard = captured.lock().unwrap();
+        assert_eq!(guard.iter().filter(|r| r.message == "every-4").count(), 3);
+        assert_eq!(guard.iter().filter(|r| r.message == "first-2").count(), 2);
+        assert_eq!(guard.iter().filter(|r| r.message == "burst-rs").count(), 4);
+        drop(guard);
+        Log::clear_sinks();
+
+        let dir = std::env::temp_dir().join(format!("lf_rs_rot_{}", unix_epoch_secs()));
+        let _ = fs::create_dir_all(&dir);
+        let fpath = dir.join("rs.ndjson");
+        Log::configure(LogConfig {
+            file_path: Some(fpath.display().to_string()),
+            max_file_bytes: 120,
+            file_retention: 2,
+            ..LogConfig::default()
+        });
+        for i in 0..10 {
+            lf_info!("rs-retention-line", "Idx" => i, "Pad" => "XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX");
+        }
+        Log::flush(Duration::from_secs(3));
+        Log::shutdown();
+        let baks: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".bak"))
+            .collect();
+        assert!(baks.len() >= 1 && baks.len() <= 2);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

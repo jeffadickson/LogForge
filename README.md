@@ -41,6 +41,25 @@ It ships **two complete, wire-compatible viewer & collector engines** — **.NET
 
 ---
 
+## Flagship Static Logger Features (`C#`, `Rust`, `Python`, `C++20`)
+
+Every LogForge static SDK unifies ergonomic highlights from **Loguru**, **spdlog**, **.NET `LogBuffering`**, **pino**, **glog**, **zap**, and **Rust `tracing`**:
+
+| Feature | Inspiration | C# (`Log`) | Rust (`logforge`) | Python (`logforge`) | C++20 (`logforge.hpp`) |
+|---|---|---|---|---|---|
+| **Child / Bound Loggers** | Loguru `bind`, pino child | `Log.Bind(...)` / `BoundLogger` | `Log::bind(...)` / `BoundLogger` | `Log.bind(...)` / `BoundLogger` | `Log::bind(...)` / `BoundLogger` |
+| **Exception Catching** | Loguru `catch` | `Log.Catch` / `CatchAsync` | `catch_result`, `catch_unwind`, `lf_catch!` | `@Log.catch` (sync, `async`, `with`) | `Log::catch_call`, `catch_or`, `LOGFORGE_CATCH` |
+| **Record Patchers** | Loguru `patch`, structlog | `AddPatcher` / `ClearPatchers` | `add_patcher` / `clear_patchers` | `Log.patch(...)` | `add_patcher` / `clear_patchers` |
+| **Module / `EnvFilter`** | Loguru `enable`/`disable`, `tracing` | `Enable` / `Disable` / `FilterSpec` (`LOGFORGE_FILTER`) | `enable` / `disable` / `set_filter_spec` | `enable` / `disable` / `set_filter_spec` | `enable` / `disable` / `set_filter_spec` |
+| **Filtered Indexed Sinks** | Loguru `add(filter, level)` | `AddFilteredSink` / `RemoveSink` | `add_sink_filtered` / `remove_sink` | `add_sink(..., filter=)` / `remove_sink_by_id` | `add_sink(fn, min, filter)` / `remove_sink` |
+| **Backtrace Ring Buffer** | `spdlog`, `.NET LogBuffering` | `EnableBacktrace` / `DumpBacktrace` (auto on Error/Fatal) | `enable_backtrace` / `dump_backtrace` | `enable_backtrace` / `dump_backtrace` | `enable_backtrace` / `dump_backtrace` |
+| **Secret / PII Redaction** | `pino` redaction | `RedactEnabled` / `RedactKeys` -> `"[REDACTED]"` | `redact_enabled` / `redact_keys` | `redact_enabled` / `redact_keys` | `redact_enabled` / `redact_keys` |
+| **Log Rate / Burst Sampling** | `glog`, `zap` | `EveryN` / `FirstN` + `SamplingInitial`/`Thereafter` | `lf_every_n!` / `lf_first_n!` + 1s `zap` sampler | `every_n` / `first_n` + 1s `zap` sampler | `LOGFORGE_EVERY_N` / `LOGFORGE_FIRST_N` + `zap` sampler |
+| **Retention & Compression** | Loguru file lifecycle | `FileRetentionCount`, `.gz` rotation | `file_retention` pruning | `file_retention`, `.gz` / `.zip` compression | `file_retention` pruning |
+| **Pretty Console & Caller** | Loguru color & `opt()` | `ConsolePretty`, `WithCaller`, `Success` | `console_pretty`, `lf_success!`, `module_path!`/`line!` | `opt(depth, lazy, diagnose)`, `console_pretty`, `success`, `await complete()` | `console_pretty`, `with_caller` (`std::source_location`), `success` / `LOGFORGE_SUCCESS` |
+
+---
+
 ## `SharpUnits` Physical Quantity Support
 
 All four static SDKs emit canonical `SharpUnits.SemanticQuantityRecord` (`version: 1`, `kind`, `siValue`, `displayUnit`, `standardUncertainty`) envelopes, and both the **.NET 11** and **Rust** query engines plus the **Web SPA** perform unit-aware conversions:
