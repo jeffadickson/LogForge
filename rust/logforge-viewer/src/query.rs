@@ -807,97 +807,27 @@ fn matches_regex(evt: &LogEvent, raw_pat: &str) -> bool {
         return true;
     }
 
-    let mut haystacks = vec![evt.message.as_str(), evt.logger.as_str()];
-    if let Some(ref ex) = evt.exception {
-        haystacks.push(ex.as_str());
-    }
-    if let Some(ref st) = evt.stage {
-        haystacks.push(st.as_str());
-    }
-    let prop_strings: Vec<String> = evt.properties.values().map(|v| v.to_display_string()).collect();
+    let rx = match crate::regex::Regex::compile(pat, case_insensitive) {
+        Ok(r) => r,
+        Err(_) => return false,
+    };
 
-    for branch in pat.split('|') {
-        let target_fn = |text: &str| -> bool {
-            if case_insensitive {
-                simple_glob_regex_match(&branch.to_ascii_lowercase(), &text.to_ascii_lowercase())
-            } else {
-                simple_glob_regex_match(branch, text)
-            }
-        };
-        if haystacks.iter().any(|h| target_fn(h)) || prop_strings.iter().any(|p| target_fn(p)) {
+    if rx.is_match(&evt.message) || rx.is_match(&evt.logger) {
+        return true;
+    }
+    if let Some(ref ex) = evt.exception {
+        if rx.is_match(ex) {
             return true;
         }
     }
-    false
-}
-
-/// Lightweight pure-Rust regex/glob matcher supporting `^`, `$`, `.`, `.*`, `.+`, `\d`, `\s`, `\w`.
-fn simple_glob_regex_match(pat: &str, text: &str) -> bool {
-    let anchored_start = pat.starts_with('^');
-    let anchored_end = pat.ends_with('$');
-    let p_trimmed = pat.strip_prefix('^').unwrap_or(pat);
-    let p_trimmed = p_trimmed.strip_suffix('$').unwrap_or(p_trimmed);
-
-    let p_chars: Vec<char> = p_trimmed.chars().collect();
-    let t_chars: Vec<char> = text.chars().collect();
-
-    if anchored_start {
-        match_here(&p_chars, &t_chars, anchored_end)
-    } else {
-        for start in 0..=t_chars.len() {
-            if match_here(&p_chars, &t_chars[start..], anchored_end) {
-                return true;
-            }
+    if let Some(ref st) = evt.stage {
+        if rx.is_match(st) {
+            return true;
         }
-        false
     }
-}
-
-fn match_here(pat: &[char], text: &[char], anchored_end: bool) -> bool {
-    if pat.is_empty() {
-        return !anchored_end || text.is_empty();
-    }
-    // Check quantifiers '*' or '+'
-    if pat.len() >= 2 && (pat[1] == '*' || pat[1] == '+') {
-        let q = pat[1];
-        let atom = pat[0];
-        if q == '+' && (text.is_empty() || !atom_matches(atom, text[0])) {
-            return false;
-        }
-        let mut idx = if q == '+' { 1 } else { 0 };
-        while idx <= text.len() {
-            if match_here(&pat[2..], &text[idx..], anchored_end) {
-                return true;
-            }
-            if idx == text.len() || !atom_matches(atom, text[idx]) {
-                break;
-            }
-            idx += 1;
-        }
-        return false;
-    }
-
-    if pat[0] == '\\' && pat.len() >= 2 {
-        if text.is_empty() {
-            return false;
-        }
-        let ok = match pat[1] {
-            'd' => text[0].is_ascii_digit(),
-            'w' => text[0].is_ascii_alphanumeric() || text[0] == '_',
-            's' => text[0].is_whitespace(),
-            lit => text[0] == lit,
-        };
-        return ok && match_here(&pat[2..], &text[1..], anchored_end);
-    }
-
-    if !text.is_empty() && atom_matches(pat[0], text[0]) {
-        return match_here(&pat[1..], &text[1..], anchored_end);
-    }
-    false
-}
-
-fn atom_matches(atom: char, ch: char) -> bool {
-    atom == '.' || atom == ch
+    evt.properties
+        .values()
+        .any(|v| rx.is_match(&v.to_display_string()))
 }
 
 fn contains_ci(haystack: &str, needle: &str) -> bool {

@@ -1,16 +1,21 @@
 using System.Collections.ObjectModel;
 using System.Globalization;
 using System.IO;
+using System.Text;
+using System.Text.Json;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
+using Rectangle = System.Windows.Shapes.Rectangle;
 using LogForge.Core.Artifacts;
 using LogForge.Core.Demo;
 using LogForge.Core.Models;
+using LogForge.Core.Protocol;
 using LogForge.Core.Query;
 using LogForge.Core.Storage;
+using LogForge.Core.Units;
 using Microsoft.Win32;
 
 namespace LogForge.Desktop.Controls;
@@ -137,8 +142,84 @@ public partial class LogViewerControl : UserControl
             EventsGrid.ScrollIntoView(_rows[^1]);
     }
 
-    private void UpdateCounts() =>
+    private void UpdateCounts()
+    {
         CountsText.Text = $"{_rows.Count} / {_allEvents.Count} events";
+        var filteredEvents = _rows.Select(r => r.Event).ToList();
+        var metrics = LogGrouping.ComputeMetrics(filteredEvents);
+        double errPct = filteredEvents.Count > 0
+            ? 100.0 * (metrics.LevelCounts.GetValueOrDefault("Error") + metrics.LevelCounts.GetValueOrDefault("Fatal")) / filteredEvents.Count
+            : 0.0;
+        ErrorRateText.Text = $"{errPct:F1}% err";
+        P95Text.Text = metrics.P95ElapsedMs > 0 ? $"P95 {metrics.P95ElapsedMs:F0}ms" : "P95 -";
+        RenderSparkline(filteredEvents);
+    }
+
+    private void OnSparklineSizeChanged(object sender, SizeChangedEventArgs e) =>
+        RenderSparkline(_rows.Select(r => r.Event).ToList());
+
+    private void RenderSparkline(IReadOnlyList<LogEvent> filtered)
+    {
+        SparklineCanvas.Children.Clear();
+        double w = SparklineCanvas.ActualWidth;
+        double h = SparklineCanvas.ActualHeight;
+        if (w < 20 || h < 6) return;
+
+        const int buckets = 40;
+        var counts = new (int Inf, int Wrn, int Err)[buckets];
+        if (filtered.Count > 0)
+        {
+            long minT = filtered[0].TimestampUtc.ToUnixTimeMilliseconds();
+            long maxT = filtered[^1].TimestampUtc.ToUnixTimeMilliseconds();
+            long span = Math.Max(1, maxT - minT);
+            for (int i = 0; i < filtered.Count; i++)
+            {
+                long t = filtered[i].TimestampUtc.ToUnixTimeMilliseconds();
+                int b = span <= 1
+                    ? (i * buckets) / Math.Max(1, filtered.Count)
+                    : (int)(((t - minT) * (buckets - 1)) / span);
+                b = Math.Clamp(b, 0, buckets - 1);
+                var lvl = filtered[i].Level;
+                if (lvl is LogSeverity.Error or LogSeverity.Fatal) counts[b].Err++;
+                else if (lvl == LogSeverity.Warn) counts[b].Wrn++;
+                else counts[b].Inf++;
+            }
+        }
+
+        int maxTot = Math.Max(1, counts.Max(c => c.Inf + c.Wrn + c.Err));
+        double bw = w / buckets;
+        double barW = Math.Max(1.0, bw - 2.0);
+        for (int i = 0; i < buckets; i++)
+        {
+            var c = counts[i];
+            int tot = c.Inf + c.Wrn + c.Err;
+            double x = i * bw + 1.0;
+            if (tot == 0)
+            {
+                var emptyRect = new Rectangle { Width = barW, Height = 1.5, Fill = new SolidColorBrush(Color.FromRgb(51, 65, 85)) };
+                Canvas.SetLeft(emptyRect, x);
+                Canvas.SetTop(emptyRect, h - 2);
+                SparklineCanvas.Children.Add(emptyRect);
+                continue;
+            }
+
+            double y = h;
+            void AddBar(int n, Color col)
+            {
+                if (n <= 0) return;
+                double bh = (n / (double)maxTot) * (h - 2);
+                y -= bh;
+                var rect = new Rectangle { Width = barW, Height = Math.Max(1.0, bh), Fill = new SolidColorBrush(col), RadiusX = 1, RadiusY = 1 };
+                Canvas.SetLeft(rect, x);
+                Canvas.SetTop(rect, Math.Max(0, y));
+                SparklineCanvas.Children.Add(rect);
+            }
+
+            AddBar(c.Inf, Color.FromRgb(52, 211, 153));
+            AddBar(c.Wrn, Color.FromRgb(251, 191, 36));
+            AddBar(c.Err, Color.FromRgb(248, 113, 113));
+        }
+    }
 
     private void RefreshMachineTree()
     {
@@ -234,6 +315,8 @@ public partial class LogViewerControl : UserControl
         if (EventsGrid.SelectedItem is not LogRowItem row)
         {
             InspectorMessage.Text = string.Empty;
+            InspectorSummaryBox.Text = string.Empty;
+            RawJsonBox.Text = string.Empty;
             PropsGrid.ItemsSource = null;
             ScreenshotPreview.Source = null;
             NoPreviewText.Visibility = Visibility.Visible;
@@ -247,6 +330,22 @@ public partial class LogViewerControl : UserControl
             ? evt.Message
             : $"{evt.Message}\n\n--- Exception ---\n{evt.Exception}";
 
+        RawJsonBox.Text = JsonSerializer.Serialize(evt, new JsonSerializerOptions(LogEventSerializer.JsonOptions) { WriteIndented = true });
+
+        var summary = new StringBuilder();
+        summary.AppendLine($"Machine / Run : {evt.Machine} / {evt.RunId ?? "-"}");
+        summary.AppendLine($"Stage / ms    : {evt.Stage ?? "-"} / {(evt.ElapsedMs.HasValue ? $"{evt.ElapsedMs.Value:F2} ms" : "-")}");
+        foreach (var kv in evt.Properties)
+        {
+            if (SharpUnitsSupport.TryExtractQuantity(kv.Value, out var q) && q is not null)
+            {
+                string unc = q.StandardUncertainty.HasValue ? $" ±{q.StandardUncertainty.Value:G}" : string.Empty;
+                string unit = string.IsNullOrWhiteSpace(q.DisplayUnit) ? "SI" : q.DisplayUnit;
+                summary.AppendLine($"[SharpUnits] {kv.Key} = {q.SiValue:G} {unit}{unc} ({q.Kind})");
+            }
+        }
+        InspectorSummaryBox.Text = summary.ToString().TrimEnd();
+
         var props = new List<KeyValuePair<string, string>>
         {
             new("SequenceId", evt.SequenceId.ToString(CultureInfo.InvariantCulture)),
@@ -259,7 +358,16 @@ public partial class LogViewerControl : UserControl
         };
         foreach (var kv in evt.Properties)
         {
-            props.Add(new KeyValuePair<string, string>(kv.Key, Convert.ToString(kv.Value, CultureInfo.InvariantCulture) ?? ""));
+            if (SharpUnitsSupport.TryExtractQuantity(kv.Value, out var q) && q is not null)
+            {
+                string unc = q.StandardUncertainty.HasValue ? $" ±{q.StandardUncertainty.Value:G}" : string.Empty;
+                string unit = string.IsNullOrWhiteSpace(q.DisplayUnit) ? "SI" : q.DisplayUnit;
+                props.Add(new KeyValuePair<string, string>(kv.Key, $"{q.SiValue:G} {unit}{unc} ({q.Kind})"));
+            }
+            else
+            {
+                props.Add(new KeyValuePair<string, string>(kv.Key, Convert.ToString(kv.Value, CultureInfo.InvariantCulture) ?? ""));
+            }
         }
         PropsGrid.ItemsSource = props;
 
@@ -306,6 +414,13 @@ public partial class LogViewerControl : UserControl
         if (_currentTrace is null) return;
         var res = ArtifactOpener.Open(_currentTrace);
         FooterStatus.Text = res.Message;
+    }
+
+    private void OnCopyJsonClick(object sender, RoutedEventArgs e)
+    {
+        if (string.IsNullOrEmpty(RawJsonBox.Text)) return;
+        Clipboard.SetText(RawJsonBox.Text);
+        FooterStatus.Text = "Copied raw event JSON to clipboard";
     }
 
     private void OnDemoClick(object sender, RoutedEventArgs e)

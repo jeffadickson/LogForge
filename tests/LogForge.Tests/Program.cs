@@ -1,10 +1,14 @@
 using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.Net;
+using System.Net.Http;
 using System.Net.Http.Json;
 using System.Net.Sockets;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
+using LogForge.Core.Artifacts;
 using LogForge.Core.Bridges;
 using LogForge.Core.Demo;
 using LogForge.Core.Ingestion;
@@ -25,8 +29,17 @@ namespace LogForge.Tests;
 
 public static class Program
 {
-    public static async Task<int> Main()
+    public static async Task<int> Main(string[] args)
     {
+        for (int i = 0; i < args.Length - 1; i++)
+        {
+            if (args[i].Equals("--fuzz-seconds", StringComparison.OrdinalIgnoreCase) &&
+                int.TryParse(args[i + 1], out int secs))
+            {
+                return await FuzzRunner.RunAsync(secs).ConfigureAwait(false);
+            }
+        }
+
         var tests = new (string Name, Func<Task> Run)[]
         {
             ("Store_RingBuffer_PauseAndCatchup_Subscribe", TestStoreRingBufferAndPauseAsync),
@@ -53,7 +66,13 @@ public static class Program
             ("WebServer_FiltersCrud_Export_Clear", TestWebServerCrudAndExportAsync),
             ("TuiRenderer_Live_And_PausedBuffered", TestTuiRendererAsync),
             ("TuiRenderer_SavedFiltersModal_SearchBar_NarrowAndWide", TestTuiRendererModesAsync),
-            ("DemoDataGenerator_ProducesValidPngAndZip", TestDemoDataGeneratorFilesAsync)
+            ("DemoDataGenerator_ProducesValidPngAndZip", TestDemoDataGeneratorFilesAsync),
+            ("ArtifactPolicy_RootScoping_And_Extensions", TestArtifactPolicyAsync),
+            ("DiskWalStore_Rotate_Replay_And_CorruptRecovery", TestDiskWalStoreAsync),
+            ("TcpListener_OversizedLine_And_ConnectionLimit", TestTcpBoundsAndLimitAsync),
+            ("WebServer_Auth_Cors_And_RemoteBindGuard", TestWebAuthCorsAndRemoteGuardAsync),
+            ("WebServer_Tls_Https_And_PrometheusMetrics", TestWebTlsAndPrometheusAsync),
+            ("OtlpProtobuf_Http_And_Grpc_Export", TestOtlpProtobufAndGrpcAsync)
         };
 
         int failed = 0;
@@ -374,6 +393,9 @@ public static class Program
         var parsed = OtlpLogParser.ParseOtlpJson(otlp);
         Assert(parsed.Count == 1 && parsed[0].Level == LogSeverity.Fatal, "OTLP severityNumber 21 should map to Fatal.");
         Assert(parsed[0].Machine == "HOST-1" && parsed[0].Application == "Svc", "OTLP resource mapping failed.");
+        Assert(OtlpLogParser.ParseOtlpJson("123").Count == 0, "Scalar OTLP JSON should safely return empty.");
+        Assert(OtlpLogParser.ParseOtlpJson("{\"resourceLogs\":[123,{\"scopeLogs\":[null,{\"logRecords\":[42]}]}]}").Count == 0,
+            "Non-object nested OTLP elements should safely skip.");
         return Task.CompletedTask;
     }
 
@@ -756,5 +778,264 @@ public static class Program
             if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
         }
         return Task.CompletedTask;
+    }
+
+    private static async Task TestArtifactPolicyAsync()
+    {
+        var allowedDir = Path.Combine(Path.GetTempPath(), $"lf-art-allowed-{Guid.NewGuid():N}");
+        var outsideDir = Path.Combine(Path.GetTempPath(), $"lf-art-outside-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(allowedDir);
+        Directory.CreateDirectory(outsideDir);
+        try
+        {
+            var goodPng = Path.Combine(allowedDir, "ok.png");
+            var badExt = Path.Combine(allowedDir, "evil.exe");
+            var outsidePng = Path.Combine(outsideDir, "secret.png");
+            DemoDataGenerator.CreateValidPng(goodPng, 8, 8, 10, 20, 30);
+            DemoDataGenerator.CreateValidPng(outsidePng, 8, 8, 10, 20, 30);
+            File.WriteAllText(badExt, "MZ");
+
+            var policy = new ArtifactPolicy { RequireAllowedRoots = true };
+            policy.AllowedRoots.Add(allowedDir);
+
+            Assert(policy.ValidateLocalFile(goodPng, out _, out _) == ArtifactValidationStatus.Ok, "Valid root PNG should pass.");
+            Assert(policy.ValidateLocalFile(badExt, out _, out _) == ArtifactValidationStatus.ExtensionBlocked, ".exe should be blocked.");
+            Assert(policy.ValidateLocalFile(outsidePng, out _, out _) == ArtifactValidationStatus.OutsideAllowedRoots, "Outside root should be blocked.");
+
+            await using var forge = await LogForgeEmbedded.StartAsync(o =>
+            {
+                o.WebPort = 0;
+                o.TcpPort = null;
+                o.UdpPort = null;
+                o.AttachStaticLogger = false;
+                o.WebOptions.ArtifactPolicy = policy;
+            }).ConfigureAwait(false);
+
+            var eGood = forge.Store.Append(new LogEvent { Message = "good", Artifacts = [new LogArtifact("screenshot", goodPng)] });
+            var eOut = forge.Store.Append(new LogEvent { Message = "out", Artifacts = [new LogArtifact("screenshot", outsidePng)] });
+
+            using var http = new HttpClient();
+            var rGood = await http.GetAsync($"{forge.WebUrl}/api/artifacts/file?seq={eGood.SequenceId}&index=0").ConfigureAwait(false);
+            var rOut = await http.GetAsync($"{forge.WebUrl}/api/artifacts/file?seq={eOut.SequenceId}&index=0").ConfigureAwait(false);
+            Assert(rGood.StatusCode == HttpStatusCode.OK, "Allowed artifact should return 200.");
+            Assert(rOut.StatusCode == HttpStatusCode.Forbidden, "Outside-root artifact should return 403.");
+        }
+        finally
+        {
+            if (Directory.Exists(allowedDir)) Directory.Delete(allowedDir, true);
+            if (Directory.Exists(outsideDir)) Directory.Delete(outsideDir, true);
+        }
+    }
+
+    private static Task TestDiskWalStoreAsync()
+    {
+        var walDir = Path.Combine(Path.GetTempPath(), $"lf-wal-{Guid.NewGuid():N}");
+        try
+        {
+            var opts = new DiskWalOptions { DataDir = walDir, MaxSegmentBytes = 1024, MaxSegments = 3 };
+            using (var store = new LogEventStore(capacity: 100, opts))
+            {
+                for (int i = 0; i < 40; i++)
+                    store.Append(new LogEvent { Message = $"wal-msg-{i:D2}-payload-padding-for-rotation" });
+                Assert(store.WalBytesWritten > 1024, "WAL bytes written should reflect rotated batches.");
+            }
+
+            var segs = Directory.GetFiles(walDir, "logforge-wal-*.ndjson");
+            Assert(segs.Length >= 1 && segs.Length <= 4, $"WAL retention should prune segments cleanly, got {segs.Length}.");
+            File.AppendAllText(segs[^1], "{corrupt_truncated_json\n");
+
+            using (var reloaded = new LogEventStore(capacity: 100, opts))
+            {
+                Assert(reloaded.Count > 0, "Reloaded store should recover events from WAL.");
+                Assert(reloaded.WalCorruptLinesSkipped == 1, $"Expected 1 corrupt WAL line skipped, got {reloaded.WalCorruptLinesSkipped}");
+                var next = reloaded.Append(new LogEvent { Message = "after-reload" });
+                Assert(next.SequenceId > 40, $"Expected SequenceId > 40 after WAL replay, got {next.SequenceId}");
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(walDir)) Directory.Delete(walDir, true);
+        }
+        return Task.CompletedTask;
+    }
+
+    private static async Task TestTcpBoundsAndLimitAsync()
+    {
+        using var store = new LogEventStore(100);
+        await using var tcp = new TcpNdjsonListener(store, 0, IPAddress.Loopback, maxLineBytes: 512, maxConcurrentConnections: 1);
+        tcp.Start();
+
+        using var c1 = new TcpClient();
+        await c1.ConnectAsync(IPAddress.Loopback, tcp.BoundPort).ConfigureAwait(false);
+        await using var s1 = c1.GetStream();
+
+        string huge = new string('X', 2000) + "\n";
+        string ok = "{\"message\":\"after-oversized\",\"level\":\"Info\"}\n";
+        await s1.WriteAsync(Encoding.UTF8.GetBytes(huge + ok)).ConfigureAwait(false);
+        await s1.FlushAsync().ConfigureAwait(false);
+
+        for (int i = 0; i < 40 && store.Count == 0; i++)
+            await Task.Delay(25).ConfigureAwait(false);
+
+        Assert(store.DroppedOversizedCount == 1, $"Expected 1 oversized drop, got {store.DroppedOversizedCount}");
+        Assert(store.Count == 1 && store.GetSnapshot()[0].Message == "after-oversized", "Valid line after oversized should ingest.");
+
+        // 2nd simultaneous connection should be rejected by MaxConcurrentConnections=1
+        using var c2 = new TcpClient();
+        try { await c2.ConnectAsync(IPAddress.Loopback, tcp.BoundPort).ConfigureAwait(false); } catch { }
+        for (int i = 0; i < 20 && store.DroppedConnectionCount == 0; i++)
+            await Task.Delay(20).ConfigureAwait(false);
+        Assert(store.DroppedConnectionCount >= 1, "Expected DroppedConnectionCount >= 1.");
+    }
+
+    private static async Task TestWebAuthCorsAndRemoteGuardAsync()
+    {
+        using var store = new LogEventStore(50);
+        var filters = new SavedFilterStore(Path.Combine(Path.GetTempPath(), $"lf-auth-f-{Guid.NewGuid():N}.json"));
+        await using var remoteDenied = new LogForgeWebServer(store, filters);
+        bool threw = false;
+        try
+        {
+            await remoteDenied.StartAsync(0, IPAddress.Any, new LogForgeWebOptions()).ConfigureAwait(false);
+        }
+        catch (InvalidOperationException)
+        {
+            threw = true;
+        }
+        Assert(threw, "Non-loopback bind without ApiToken must throw.");
+
+        var opts = new LogForgeWebOptions { ApiToken = "super-secret-rc1-token" };
+        opts.CorsAllowedOrigins.Add("https://app.logforge.local");
+
+        await using var web = new LogForgeWebServer(store, filters);
+        await web.StartAsync(0, IPAddress.Loopback, opts).ConfigureAwait(false);
+
+        using var http = new HttpClient();
+        var unauth = await http.GetAsync($"{web.Url}/api/health").ConfigureAwait(false);
+        Assert(unauth.StatusCode == HttpStatusCode.Unauthorized, "Missing token should return 401.");
+
+        var req = new HttpRequestMessage(HttpMethod.Get, $"{web.Url}/api/health");
+        req.Headers.Add("Authorization", "Bearer super-secret-rc1-token");
+        req.Headers.Add("Origin", "https://app.logforge.local");
+        var authed = await http.SendAsync(req).ConfigureAwait(false);
+        Assert(authed.StatusCode == HttpStatusCode.OK, "Valid Bearer token should return 200.");
+        Assert(authed.Headers.TryGetValues("Access-Control-Allow-Origin", out var corsVals) &&
+               corsVals.Contains("https://app.logforge.local"), "CORS header missing.");
+
+        var preflight = new HttpRequestMessage(HttpMethod.Options, $"{web.Url}/api/ingest");
+        preflight.Headers.Add("Origin", "https://app.logforge.local");
+        var preRes = await http.SendAsync(preflight).ConfigureAwait(false);
+        Assert(preRes.StatusCode == HttpStatusCode.NoContent, "CORS OPTIONS preflight should return 204.");
+    }
+
+    private static async Task TestWebTlsAndPrometheusAsync()
+    {
+        using var rsa = RSA.Create(2048);
+        var certReq = new CertificateRequest("CN=localhost", rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+        using var cert = certReq.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(30));
+
+        await using var forge = await LogForgeEmbedded.StartAsync(o =>
+        {
+            o.WebPort = 0;
+            o.TcpPort = null;
+            o.UdpPort = null;
+            o.AttachStaticLogger = false;
+            o.WebOptions.TlsCertificate = cert;
+        }).ConfigureAwait(false);
+
+        forge.Store.Append(new LogEvent { Message = "tls-event", Level = LogSeverity.Warn });
+        Assert(forge.WebUrl!.StartsWith("https://", StringComparison.Ordinal), $"Expected https URL, got {forge.WebUrl}");
+
+        using var handler = new HttpClientHandler
+        {
+            ServerCertificateCustomValidationCallback = (_, presented, _, _) =>
+                presented is not null && presented.Thumbprint == cert.Thumbprint
+        };
+        using var http = new HttpClient(handler);
+        var metrics = await http.GetStringAsync($"{forge.WebUrl}/metrics").ConfigureAwait(false);
+        Assert(metrics.Contains("logforge_events_ingested_total 1"), $"Unexpected /metrics output:\n{metrics}");
+        Assert(metrics.Contains("logforge_events_by_severity{severity=\"Warn\"} 1"), "Severity gauge missing in /metrics.");
+    }
+
+    private static async Task TestOtlpProtobufAndGrpcAsync()
+    {
+        await using var forge = await LogForgeEmbedded.StartAsync(o =>
+        {
+            o.WebPort = 0;
+            o.TcpPort = null;
+            o.UdpPort = null;
+            o.AttachStaticLogger = false;
+            o.WebOptions.OtlpGrpcPort = 0;
+        }).ConfigureAwait(false);
+
+        byte[] proto = BuildSampleOtlpProtobuf("ProtoSvc", "protobuf-log-msg");
+
+        using var http = new HttpClient();
+        var content = new ByteArrayContent(proto);
+        content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/x-protobuf");
+        var httpRes = await http.PostAsync($"{forge.WebUrl}/v1/logs", content).ConfigureAwait(false);
+        Assert(httpRes.IsSuccessStatusCode, "OTLP Protobuf HTTP POST failed.");
+
+        // Real HTTP/2 gRPC Export against bound OtlpGrpcPort
+        Assert(forge.OtlpGrpcPort is > 0, "Expected OtlpGrpcPort > 0.");
+        byte[] grpcFrame = new byte[5 + proto.Length];
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(grpcFrame.AsSpan(1, 4), (uint)proto.Length);
+        proto.CopyTo(grpcFrame.AsSpan(5));
+
+        using var h2Client = new HttpClient(new SocketsHttpHandler { EnableMultipleHttp2Connections = true })
+        {
+            DefaultRequestVersion = HttpVersion.Version20,
+            DefaultVersionPolicy = HttpVersionPolicy.RequestVersionExact
+        };
+        var grpcContent = new ByteArrayContent(grpcFrame);
+        grpcContent.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/grpc");
+        var grpcRes = await h2Client.PostAsync($"http://127.0.0.1:{forge.OtlpGrpcPort}/opentelemetry.proto.collector.logs.v1.LogsService/Export", grpcContent).ConfigureAwait(false);
+        Assert(grpcRes.IsSuccessStatusCode, $"OTLP gRPC HTTP/2 failed: {grpcRes.StatusCode}");
+
+        var snap = forge.Store.GetSnapshot();
+        Assert(snap.Count == 2 && snap[0].Message == "protobuf-log-msg" && snap[0].Application == "ProtoSvc",
+            "OTLP Protobuf HTTP & gRPC events not parsed accurately.");
+    }
+
+    private static byte[] BuildSampleOtlpProtobuf(string serviceName, string bodyMsg)
+    {
+        static byte[] TagLen(int field, byte[] inner)
+        {
+            var outList = new List<byte>();
+            WriteVarint(outList, (ulong)((field << 3) | 2));
+            WriteVarint(outList, (ulong)inner.Length);
+            outList.AddRange(inner);
+            return outList.ToArray();
+        }
+        static void WriteVarint(List<byte> dst, ulong v)
+        {
+            while (v >= 0x80)
+            {
+                dst.Add((byte)((v & 0x7F) | 0x80));
+                v >>= 7;
+            }
+            dst.Add((byte)v);
+        }
+        static byte[] KvStr(string k, string v)
+        {
+            var any = TagLen(1, Encoding.UTF8.GetBytes(v));
+            var kv = new List<byte>();
+            kv.AddRange(TagLen(1, Encoding.UTF8.GetBytes(k)));
+            kv.AddRange(TagLen(2, any));
+            return kv.ToArray();
+        }
+
+        var logRec = new List<byte>();
+        WriteVarint(logRec, (2 << 3) | 0); WriteVarint(logRec, 17); // severity_number = Error
+        logRec.AddRange(TagLen(5, TagLen(1, Encoding.UTF8.GetBytes(bodyMsg)))); // body
+        var scope = TagLen(1, Encoding.UTF8.GetBytes("ProtoLogger"));
+        var scopeLogs = new List<byte>();
+        scopeLogs.AddRange(TagLen(1, scope));
+        scopeLogs.AddRange(TagLen(2, logRec.ToArray()));
+        var resource = TagLen(1, KvStr("service.name", serviceName));
+        var rl = new List<byte>();
+        rl.AddRange(TagLen(1, resource));
+        rl.AddRange(TagLen(2, scopeLogs.ToArray()));
+        return TagLen(1, rl.ToArray());
     }
 }

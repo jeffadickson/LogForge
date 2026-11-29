@@ -1,12 +1,17 @@
-//! Thread-safe bounded ring buffer with monotonic SequenceId and live subscriber channels.
+//! Thread-safe bounded ring buffer with monotonic SequenceId, optional disk WAL,
+//! operational backpressure counters, and live subscriber channels.
 
 use std::collections::VecDeque;
+use std::io;
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Mutex, RwLock};
+use std::time::Instant;
 
 use crate::model::{default_machine_name, now_utc_iso_and_ms, LogEvent};
 use crate::protocol::parse_payload;
 use crate::query::{matches_filter, LogFilter};
+use crate::wal::{DiskWal, WalOptions};
 
 struct StoreInner {
     buffer: VecDeque<LogEvent>,
@@ -18,6 +23,14 @@ struct StoreInner {
 pub struct LogEventStore {
     inner: RwLock<StoreInner>,
     subscribers: Mutex<Vec<SyncSender<LogEvent>>>,
+    wal: Option<DiskWal>,
+    started_at: Instant,
+    dropped_oversized: AtomicU64,
+    dropped_connections: AtomicU64,
+    dropped_parse_errors: AtomicU64,
+    active_tcp_connections: AtomicI64,
+    active_http_connections: AtomicI64,
+    active_sse_connections: AtomicI64,
 }
 
 impl LogEventStore {
@@ -31,7 +44,132 @@ impl LogEventStore {
                 total_ingested: 0,
             }),
             subscribers: Mutex::new(Vec::new()),
+            wal: None,
+            started_at: Instant::now(),
+            dropped_oversized: AtomicU64::new(0),
+            dropped_connections: AtomicU64::new(0),
+            dropped_parse_errors: AtomicU64::new(0),
+            active_tcp_connections: AtomicI64::new(0),
+            active_http_connections: AtomicI64::new(0),
+            active_sse_connections: AtomicI64::new(0),
         }
+    }
+
+    pub fn with_wal(capacity: usize, wal_options: WalOptions) -> io::Result<Self> {
+        let cap = capacity.max(1);
+        let wal = DiskWal::open(wal_options)?;
+        let replayed = wal.replay_all();
+        let mut inner = StoreInner {
+            buffer: VecDeque::with_capacity(cap.min(4096)),
+            capacity: cap,
+            next_seq: 1,
+            total_ingested: 0,
+        };
+        for mut e in replayed {
+            let seq = if e.sequence_id > 0 { e.sequence_id } else { inner.next_seq };
+            inner.next_seq = inner.next_seq.max(seq + 1);
+            e.sequence_id = seq;
+            if e.timestamp_utc.trim().is_empty() {
+                let (ts, ms) = now_utc_iso_and_ms();
+                e.timestamp_utc = ts;
+                e.timestamp_epoch_ms = ms;
+            }
+            if e.machine.trim().is_empty() {
+                e.machine = default_machine_name();
+            }
+            if e.logger.trim().is_empty() {
+                e.logger = "App".to_string();
+            }
+            if inner.buffer.len() >= inner.capacity {
+                inner.buffer.pop_front();
+            }
+            inner.buffer.push_back(e);
+            inner.total_ingested += 1;
+        }
+        Ok(Self {
+            inner: RwLock::new(inner),
+            subscribers: Mutex::new(Vec::new()),
+            wal: Some(wal),
+            started_at: Instant::now(),
+            dropped_oversized: AtomicU64::new(0),
+            dropped_connections: AtomicU64::new(0),
+            dropped_parse_errors: AtomicU64::new(0),
+            active_tcp_connections: AtomicI64::new(0),
+            active_http_connections: AtomicI64::new(0),
+            active_sse_connections: AtomicI64::new(0),
+        })
+    }
+
+    pub fn uptime_seconds(&self) -> f64 {
+        self.started_at.elapsed().as_secs_f64()
+    }
+
+    pub fn dropped_oversized(&self) -> u64 {
+        self.dropped_oversized.load(Ordering::Relaxed)
+    }
+
+    pub fn dropped_connections(&self) -> u64 {
+        self.dropped_connections.load(Ordering::Relaxed)
+    }
+
+    pub fn dropped_parse_errors(&self) -> u64 {
+        self.dropped_parse_errors.load(Ordering::Relaxed)
+    }
+
+    pub fn active_tcp_connections(&self) -> i64 {
+        self.active_tcp_connections.load(Ordering::Relaxed).max(0)
+    }
+
+    pub fn active_http_connections(&self) -> i64 {
+        self.active_http_connections.load(Ordering::Relaxed).max(0)
+    }
+
+    pub fn active_sse_connections(&self) -> i64 {
+        self.active_sse_connections.load(Ordering::Relaxed).max(0)
+    }
+
+    pub fn wal_bytes_written(&self) -> u64 {
+        self.wal.as_ref().map(|w| w.bytes_written()).unwrap_or(0)
+    }
+
+    pub fn wal_corrupt_lines_skipped(&self) -> u64 {
+        self.wal.as_ref().map(|w| w.corrupt_lines_skipped()).unwrap_or(0)
+    }
+
+    pub fn inc_dropped_oversized(&self) {
+        self.dropped_oversized.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_dropped_connections(&self) {
+        self.dropped_connections.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_dropped_parse_errors(&self) {
+        self.dropped_parse_errors.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_active_tcp(&self) -> i64 {
+        self.active_tcp_connections.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    pub fn dec_active_tcp(&self) {
+        self.active_tcp_connections.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_active_http(&self) {
+        self.active_http_connections.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn dec_active_http(&self) {
+        self.active_http_connections.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_active_sse(&self) {
+        self.active_sse_connections.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn dec_active_sse(&self) {
+        self.active_sse_connections.fetch_sub(1, Ordering::Relaxed);
     }
 
     pub fn capacity(&self) -> usize {
@@ -76,6 +214,10 @@ impl LogEventStore {
             e
         };
 
+        if let Some(ref wal) = self.wal {
+            wal.append_batch(std::slice::from_ref(&assigned));
+        }
+
         self.notify_subscribers(&[assigned.clone()]);
         assigned
     }
@@ -111,6 +253,10 @@ impl LogEventStore {
             }
             out
         };
+
+        if let Some(ref wal) = self.wal {
+            wal.append_batch(&added);
+        }
 
         self.notify_subscribers(&added);
         added
@@ -194,6 +340,9 @@ impl LogEventStore {
 
     pub fn clear(&self) {
         self.inner.write().unwrap().buffer.clear();
+        if let Some(ref wal) = self.wal {
+            wal.clear();
+        }
     }
 
     pub fn export_ndjson(&self, filter: Option<&LogFilter>) -> String {

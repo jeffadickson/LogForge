@@ -108,6 +108,7 @@ public static class LogEventSerializer
         if (root.ValueKind != JsonValueKind.Object)
             return false;
 
+        long seqId = TryGetLong(root, out var sVal, "sequenceId", "sequence_id") && sVal > 0 ? sVal : 0;
         DateTimeOffset ts = DateTimeOffset.UtcNow;
         if (TryGetString(root, out var tsStr, "timestampUtc", "timestamp", "ts", "@t", "time") &&
             DateTimeOffset.TryParse(tsStr, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var parsedTs))
@@ -172,6 +173,7 @@ public static class LogEventSerializer
 
         evt = NormalizeWithPromotedFields(new LogEvent
         {
+            SequenceId = seqId,
             TimestampUtc = ts,
             Level = level,
             Logger = logger,
@@ -304,6 +306,17 @@ public static class LogEventSerializer
         foreach (var name in names)
         {
             if (TryGetPropertyIgnoreCase(obj, name, out var prop) && prop.ValueKind == JsonValueKind.Number && prop.TryGetInt32(out value))
+                return true;
+        }
+        value = 0;
+        return false;
+    }
+
+    private static bool TryGetLong(JsonElement obj, out long value, params string[] names)
+    {
+        foreach (var name in names)
+        {
+            if (TryGetPropertyIgnoreCase(obj, name, out var prop) && prop.ValueKind == JsonValueKind.Number && prop.TryGetInt64(out value))
                 return true;
         }
         value = 0;

@@ -7,26 +7,41 @@ using LogForge.Core.Storage;
 namespace LogForge.Core.Ingestion;
 
 /// <summary>
-/// Concurrent TCP listener accepting NDJSON lines and Apache Chainsaw log4j:event XML frames.
+/// Concurrent TCP listener accepting bounded NDJSON lines and Apache Chainsaw log4j:event XML frames,
+/// enforcing maximum line size and concurrent connection limits.
 /// </summary>
 public sealed class TcpNdjsonListener : IAsyncDisposable
 {
+    public const int DefaultMaxLineBytes = 1_048_576; // 1 MiB
+    public const int DefaultMaxConcurrentConnections = 128;
+
     private readonly LogEventStore _store;
     private readonly IPAddress _bindAddress;
     private readonly int _requestedPort;
+    private readonly int _maxLineBytes;
+    private readonly int _maxConnections;
     private TcpListener? _listener;
     private CancellationTokenSource? _cts;
     private Task? _acceptLoop;
+    private int _activeConnections;
 
-    public TcpNdjsonListener(LogEventStore store, int port = 4560, IPAddress? bindAddress = null)
+    public TcpNdjsonListener(
+        LogEventStore store,
+        int port = 4560,
+        IPAddress? bindAddress = null,
+        int maxLineBytes = DefaultMaxLineBytes,
+        int maxConcurrentConnections = DefaultMaxConcurrentConnections)
     {
         _store = store ?? throw new ArgumentNullException(nameof(store));
         _requestedPort = port;
         _bindAddress = bindAddress ?? IPAddress.Loopback;
+        _maxLineBytes = Math.Max(256, maxLineBytes);
+        _maxConnections = Math.Max(1, maxConcurrentConnections);
     }
 
     public int BoundPort { get; private set; }
     public bool IsRunning => _listener is not null;
+    public int ActiveConnections => Volatile.Read(ref _activeConnections);
 
     public void Start()
     {
@@ -63,33 +78,66 @@ public sealed class TcpNdjsonListener : IAsyncDisposable
                 continue;
             }
 
+            if (Interlocked.Increment(ref _activeConnections) > _maxConnections)
+            {
+                Interlocked.Decrement(ref _activeConnections);
+                _store.IncrementDroppedConnection();
+                try { client.Dispose(); } catch { }
+                continue;
+            }
+
+            _store.IncrementActiveTcp();
             _ = Task.Run(() => HandleClientAsync(client, ct), ct);
         }
     }
 
     private async Task HandleClientAsync(TcpClient client, CancellationToken ct)
     {
-        using (client)
+        try
         {
-            try
+            using (client)
             {
                 await using var stream = client.GetStream();
-                using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, bufferSize: 16384, leaveOpen: true);
+                var lineReader = new BoundedStreamLineReader(stream, _maxLineBytes);
                 var xmlBuffer = new StringBuilder();
                 bool insideXmlEvent = false;
 
                 while (!ct.IsCancellationRequested)
                 {
-                    var line = await reader.ReadLineAsync(ct).ConfigureAwait(false);
-                    if (line is null)
+                    var (eof, oversized, line) = await lineReader.ReadLineAsync(ct).ConfigureAwait(false);
+                    if (eof && line is null && !oversized)
                         break;
+
+                    if (oversized)
+                    {
+                        _store.IncrementDroppedOversized();
+                        xmlBuffer.Clear();
+                        insideXmlEvent = false;
+                        if (eof) break;
+                        continue;
+                    }
+
+                    if (line is null)
+                        continue;
 
                     var trimmed = line.Trim();
                     if (trimmed.Length == 0)
+                    {
+                        if (eof) break;
                         continue;
+                    }
 
                     if (insideXmlEvent || trimmed.StartsWith("<log4j:event", StringComparison.OrdinalIgnoreCase))
                     {
+                        if (xmlBuffer.Length + line.Length + 2 > _maxLineBytes)
+                        {
+                            _store.IncrementDroppedOversized();
+                            xmlBuffer.Clear();
+                            insideXmlEvent = false;
+                            if (eof) break;
+                            continue;
+                        }
+
                         xmlBuffer.AppendLine(line);
                         insideXmlEvent = true;
                         if (trimmed.Contains("</log4j:event>", StringComparison.OrdinalIgnoreCase))
@@ -99,27 +147,130 @@ public sealed class TcpNdjsonListener : IAsyncDisposable
                             insideXmlEvent = false;
                             if (LogEventSerializer.TryParsePayload(xml, out var xmlEvents))
                                 _store.AppendRange(xmlEvents);
+                            else
+                                _store.IncrementDroppedParseError();
                         }
+                        if (eof) break;
                         continue;
                     }
 
                     if (LogEventSerializer.TryParsePayload(trimmed, out var events))
-                    {
                         _store.AppendRange(events);
+                    else
+                        _store.IncrementDroppedParseError();
+
+                    if (eof) break;
+                }
+
+                if (xmlBuffer.Length > 0)
+                {
+                    if (LogEventSerializer.TryParsePayload(xmlBuffer.ToString(), out var trailing))
+                        _store.AppendRange(trailing);
+                    else
+                        _store.IncrementDroppedParseError();
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (IOException)
+        {
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _activeConnections);
+            _store.DecrementActiveTcp();
+        }
+    }
+
+    private sealed class BoundedStreamLineReader
+    {
+        private readonly Stream _stream;
+        private readonly int _maxBytes;
+        private readonly byte[] _rxBuf = new byte[16384];
+        private readonly List<byte> _acc = new(4096);
+        private int _pos;
+        private int _len;
+
+        public BoundedStreamLineReader(Stream stream, int maxBytes)
+        {
+            _stream = stream;
+            _maxBytes = maxBytes;
+        }
+
+        public async Task<(bool Eof, bool Oversized, string? Line)> ReadLineAsync(CancellationToken ct)
+        {
+            _acc.Clear();
+            bool oversized = false;
+
+            while (true)
+            {
+                if (_pos >= _len)
+                {
+                    _pos = 0;
+                    _len = await _stream.ReadAsync(_rxBuf, ct).ConfigureAwait(false);
+                    if (_len == 0)
+                    {
+                        if (oversized)
+                            return (true, true, null);
+                        if (_acc.Count == 0)
+                            return (true, false, null);
+                        return (true, false, DecodeTrimCr(_acc));
                     }
                 }
 
-                if (xmlBuffer.Length > 0 && LogEventSerializer.TryParsePayload(xmlBuffer.ToString(), out var trailing))
+                int nlIndex = Array.IndexOf(_rxBuf, (byte)'\n', _pos, _len - _pos);
+                if (nlIndex >= 0)
                 {
-                    _store.AppendRange(trailing);
+                    int segLen = nlIndex - _pos;
+                    if (!oversized)
+                    {
+                        if (_acc.Count + segLen > _maxBytes)
+                        {
+                            oversized = true;
+                            _acc.Clear();
+                        }
+                        else if (segLen > 0)
+                        {
+                            _acc.AddRange(_rxBuf.AsSpan(_pos, segLen));
+                        }
+                    }
+                    _pos = nlIndex + 1;
+                    return oversized
+                        ? (false, true, null)
+                        : (false, false, DecodeTrimCr(_acc));
                 }
+
+                int remaining = _len - _pos;
+                if (!oversized)
+                {
+                    if (_acc.Count + remaining > _maxBytes)
+                    {
+                        oversized = true;
+                        _acc.Clear();
+                    }
+                    else
+                    {
+                        _acc.AddRange(_rxBuf.AsSpan(_pos, remaining));
+                    }
+                }
+                _pos = _len;
             }
-            catch (OperationCanceledException)
-            {
-            }
-            catch (IOException)
-            {
-            }
+        }
+
+        private static string DecodeTrimCr(List<byte> bytes)
+        {
+            int count = bytes.Count;
+            if (count > 0 && bytes[count - 1] == (byte)'\r')
+                count--;
+            if (count == 0)
+                return string.Empty;
+            var span = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(bytes)[..count];
+            // Strip UTF-8 BOM if present
+            if (span.Length >= 3 && span[0] == 0xEF && span[1] == 0xBB && span[2] == 0xBF)
+                span = span[3..];
+            return Encoding.UTF8.GetString(span);
         }
     }
 

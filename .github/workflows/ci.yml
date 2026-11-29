@@ -1,0 +1,78 @@
+name: LogForge CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  dotnet-and-e2e:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup .NET SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            10.0.x
+            11.0.x
+          dotnet-quality: preview
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build & Test .NET 11 Solution
+        run: |
+          dotnet build LogForge.slnx -c Release
+          dotnet run --project tests/LogForge.Tests -c Release --no-build
+
+      - name: Optional SharpUnits HAS_SHARPUNITS Check (if external checkout exists)
+        if: ${{ env.SHARPUNITS_PROJECT_PATH != '' }}
+        run: |
+          dotnet build src/LogForge.SharpUnits/LogForge.SharpUnits.csproj -c Release -p:SharpUnitsProjectPath=${{ env.SHARPUNITS_PROJECT_PATH }}
+
+      - name: Rust SDK + Flagship Viewer Tests & Release Build
+        run: |
+          cargo test --offline --manifest-path sdks/rust/logforge/Cargo.toml
+          cargo check --offline --features disable_all --manifest-path sdks/rust/logforge/Cargo.toml
+          cargo build --offline --example demo --manifest-path sdks/rust/logforge/Cargo.toml
+          cargo test --offline --manifest-path rust/logforge-viewer/Cargo.toml
+          cargo build --offline --release --manifest-path rust/logforge-viewer/Cargo.toml
+          cargo build --offline --release --bin logforge_fuzz --manifest-path rust/logforge-viewer/Cargo.toml
+
+      - name: Python SDK Unit Tests
+        run: python -m unittest discover -s sdks/python -v
+
+      - name: C++20 SDK Build & Tests (MSVC via CMake)
+        run: |
+          cmake -S sdks/cpp -B build_cpp
+          cmake --build build_cpp --config Release
+          .\build_cpp\Release\test_logforge.exe
+
+      - name: Dual-Backend Cross-Language E2E
+        run: |
+          $env:LOGFORGE_CPP_TEST_BIN = "$PWD\build_cpp\Release\test_logforge.exe"
+          python tests/cross_language_e2e.py
+
+      - name: Quick 10s Fuzz Smoke Check (.NET + Rust)
+        run: |
+          cargo run --offline --release --bin logforge_fuzz --manifest-path rust/logforge-viewer/Cargo.toml -- 10
+          dotnet run --project tests/LogForge.Tests -c Release --no-build -- --fuzz-seconds 10
+
+  rust-unix-check:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+      - name: Rust Test (POSIX termios & TIOCGWINSZ compilation)
+        run: |
+          cargo test --offline --manifest-path sdks/rust/logforge/Cargo.toml
+          cargo test --offline --manifest-path rust/logforge-viewer/Cargo.toml

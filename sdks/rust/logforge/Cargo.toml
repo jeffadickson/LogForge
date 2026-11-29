@@ -1,8 +1,13 @@
 [package]
 name = "logforge"
-version = "0.1.0"
+version = "1.0.0-rc.1"
 edition = "2021"
-description = "Zero-dependency static-only structured logger SDK for LogForge"
+license = "MIT"
+repository = "https://github.com/jeffadickson/LogForge"
+homepage = "https://github.com/jeffadickson/LogForge"
+keywords = ["logging", "structured-logging", "sharpunits", "telemetry", "zero-deps"]
+categories = ["development-tools::debugging"]
+description = "Zero-dependency static-only structured logger SDK for LogForge with Tier-1 compile-time stripping, atomic zero-eval disabled fast paths, and SharpUnits support"
 
 [features]
 default = []

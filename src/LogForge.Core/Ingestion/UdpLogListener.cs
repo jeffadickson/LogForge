@@ -50,6 +50,10 @@ public sealed class UdpLogListener : IAsyncDisposable
                 {
                     _store.AppendRange(events);
                 }
+                else if (!string.IsNullOrWhiteSpace(payload))
+                {
+                    _store.IncrementDroppedParseError();
+                }
             }
             catch (OperationCanceledException)
             {

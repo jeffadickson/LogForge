@@ -6,5 +6,13 @@
     <Deterministic>true</Deterministic>
     <RestoreIgnoreFailedSources>true</RestoreIgnoreFailedSources>
     <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+    <IsPackable>false</IsPackable>
+    <Version>1.0.0-rc1</Version>
+    <Authors>Jeff Dickson</Authors>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <RepositoryUrl>https://github.com/jeffadickson/LogForge</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PackageProjectUrl>https://github.com/jeffadickson/LogForge</PackageProjectUrl>
+    <PackageTags>logging;structured-logging;chainsaw;otlp;sharpunits;prometheus;tui;wpf</PackageTags>
   </PropertyGroup>
 </Project>

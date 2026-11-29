@@ -1,16 +1,34 @@
-//! TCP NDJSON/Chainsaw-XML listener, UDP listener, and rotating NDJSON file tailer.
+//! Bounded TCP NDJSON/Chainsaw-XML listener, UDP listener, and rotating NDJSON file tailer.
 
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crate::protocol::parse_payload;
 use crate::store::LogEventStore;
+
+pub const DEFAULT_MAX_LINE_BYTES: usize = 1_048_576; // 1 MiB
+pub const DEFAULT_MAX_CONNECTIONS: usize = 128;
+
+#[derive(Debug, Clone, Copy)]
+pub struct TcpIngestOptions {
+    pub max_line_bytes: usize,
+    pub max_connections: usize,
+}
+
+impl Default for TcpIngestOptions {
+    fn default() -> Self {
+        Self {
+            max_line_bytes: DEFAULT_MAX_LINE_BYTES,
+            max_connections: DEFAULT_MAX_CONNECTIONS,
+        }
+    }
+}
 
 pub struct TcpNdjsonListener {
     bound_port: u16,
@@ -20,6 +38,15 @@ pub struct TcpNdjsonListener {
 
 impl TcpNdjsonListener {
     pub fn start(store: Arc<LogEventStore>, bind_ip: &str, port: u16) -> io::Result<Self> {
+        Self::start_with_options(store, bind_ip, port, TcpIngestOptions::default())
+    }
+
+    pub fn start_with_options(
+        store: Arc<LogEventStore>,
+        bind_ip: &str,
+        port: u16,
+        options: TcpIngestOptions,
+    ) -> io::Result<Self> {
         let addr: SocketAddr = format!("{bind_ip}:{port}")
             .parse()
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
@@ -28,6 +55,9 @@ impl TcpNdjsonListener {
         let bound_port = listener.local_addr()?.port();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_c = Arc::clone(&stop);
+        let active_conns = Arc::new(AtomicUsize::new(0));
+        let max_line = options.max_line_bytes.max(256);
+        let max_conns = options.max_connections.max(1);
 
         let handle = thread::Builder::new()
             .name("logforge-rs-tcp".to_string())
@@ -35,9 +65,19 @@ impl TcpNdjsonListener {
                 while !stop_c.load(Ordering::Relaxed) {
                     match listener.accept() {
                         Ok((stream, _)) => {
+                            let prev = active_conns.fetch_add(1, Ordering::AcqRel);
+                            if prev >= max_conns {
+                                active_conns.fetch_sub(1, Ordering::AcqRel);
+                                store.inc_dropped_connections();
+                                drop(stream);
+                                continue;
+                            }
                             let s_clone = Arc::clone(&store);
                             let st_clone = Arc::clone(&stop_c);
-                            thread::spawn(move || handle_tcp_client(stream, s_clone, st_clone));
+                            let conns_clone = Arc::clone(&active_conns);
+                            thread::spawn(move || {
+                                handle_tcp_client(stream, s_clone, st_clone, conns_clone, max_line);
+                            });
                         }
                         Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
                             thread::sleep(Duration::from_millis(20));
@@ -68,30 +108,142 @@ impl Drop for TcpNdjsonListener {
     }
 }
 
-fn handle_tcp_client(stream: TcpStream, store: Arc<LogEventStore>, stop: Arc<AtomicBool>) {
-    let _ = stream.set_nonblocking(false);
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
-    let mut reader = BufReader::new(stream);
-    let mut xml_buf = String::new();
-    let mut inside_xml = false;
-    let mut line = String::new();
+struct ActiveTcpGuard<'a> {
+    store: &'a LogEventStore,
+    local_count: &'a AtomicUsize,
+}
+
+impl<'a> Drop for ActiveTcpGuard<'a> {
+    fn drop(&mut self) {
+        self.local_count.fetch_sub(1, Ordering::AcqRel);
+        self.store.dec_active_tcp();
+    }
+}
+
+enum BoundedLine {
+    Data(String),
+    Oversized,
+    Eof,
+}
+
+fn read_bounded_line(
+    reader: &mut BufReader<TcpStream>,
+    max_bytes: usize,
+    stop: &AtomicBool,
+) -> io::Result<BoundedLine> {
+    let mut buf = Vec::with_capacity(1024);
+    let mut oversized = false;
 
     while !stop.load(Ordering::Relaxed) {
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) => break,
-            Ok(_) => {
+        let avail = match reader.fill_buf() {
+            Ok(b) => b,
+            Err(ref e)
+                if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut =>
+            {
+                if buf.is_empty() && !oversized {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "idle read timeout"));
+                }
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+
+        if avail.is_empty() {
+            if oversized {
+                return Ok(BoundedLine::Oversized);
+            }
+            if buf.is_empty() {
+                return Ok(BoundedLine::Eof);
+            }
+            if buf.last() == Some(&b'\r') {
+                buf.pop();
+            }
+            return Ok(BoundedLine::Data(String::from_utf8_lossy(&buf).into_owned()));
+        }
+
+        if let Some(nl_pos) = avail.iter().position(|&b| b == b'\n') {
+            if !oversized {
+                if buf.len() + nl_pos > max_bytes {
+                    oversized = true;
+                    buf.clear();
+                } else {
+                    buf.extend_from_slice(&avail[..nl_pos]);
+                }
+            }
+            reader.consume(nl_pos + 1);
+            if oversized {
+                return Ok(BoundedLine::Oversized);
+            }
+            if buf.last() == Some(&b'\r') {
+                buf.pop();
+            }
+            return Ok(BoundedLine::Data(String::from_utf8_lossy(&buf).into_owned()));
+        }
+
+        let len = avail.len();
+        if !oversized {
+            if buf.len() + len > max_bytes {
+                oversized = true;
+                buf.clear();
+            } else {
+                buf.extend_from_slice(avail);
+            }
+        }
+        reader.consume(len);
+    }
+
+    Ok(BoundedLine::Eof)
+}
+
+fn handle_tcp_client(
+    stream: TcpStream,
+    store: Arc<LogEventStore>,
+    stop: Arc<AtomicBool>,
+    local_conns: Arc<AtomicUsize>,
+    max_line_bytes: usize,
+) {
+    store.inc_active_tcp();
+    let _guard = ActiveTcpGuard {
+        store: &store,
+        local_count: &local_conns,
+    };
+
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+    let mut reader = BufReader::with_capacity(16384, stream);
+    let mut xml_buf = String::new();
+    let mut inside_xml = false;
+
+    while !stop.load(Ordering::Relaxed) {
+        match read_bounded_line(&mut reader, max_line_bytes, &stop) {
+            Ok(BoundedLine::Eof) => break,
+            Ok(BoundedLine::Oversized) => {
+                store.inc_dropped_oversized();
+                xml_buf.clear();
+                inside_xml = false;
+                continue;
+            }
+            Ok(BoundedLine::Data(line)) => {
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
                     continue;
                 }
                 if inside_xml || trimmed.to_ascii_lowercase().starts_with("<log4j:event") {
+                    if xml_buf.len() + line.len() + 1 > max_line_bytes {
+                        store.inc_dropped_oversized();
+                        xml_buf.clear();
+                        inside_xml = false;
+                        continue;
+                    }
                     xml_buf.push_str(&line);
+                    xml_buf.push('\n');
                     inside_xml = true;
                     if trimmed.to_ascii_lowercase().contains("</log4j:event>") {
                         let events = parse_payload(&xml_buf);
                         if !events.is_empty() {
                             store.append_batch(events);
+                        } else {
+                            store.inc_dropped_parse_errors();
                         }
                         xml_buf.clear();
                         inside_xml = false;
@@ -101,6 +253,8 @@ fn handle_tcp_client(stream: TcpStream, store: Arc<LogEventStore>, stop: Arc<Ato
                 let events = parse_payload(trimmed);
                 if !events.is_empty() {
                     store.append_batch(events);
+                } else {
+                    store.inc_dropped_parse_errors();
                 }
             }
             Err(ref e)
@@ -116,6 +270,8 @@ fn handle_tcp_client(stream: TcpStream, store: Arc<LogEventStore>, stop: Arc<Ato
         let events = parse_payload(&xml_buf);
         if !events.is_empty() {
             store.append_batch(events);
+        } else {
+            store.inc_dropped_parse_errors();
         }
     }
 }
@@ -148,7 +304,11 @@ impl UdpLogListener {
                                 let events = parse_payload(text);
                                 if !events.is_empty() {
                                     store.append_batch(events);
+                                } else if !text.trim().is_empty() {
+                                    store.inc_dropped_parse_errors();
                                 }
+                            } else {
+                                store.inc_dropped_parse_errors();
                             }
                         }
                         Err(ref e)
@@ -260,8 +420,31 @@ impl IngestService {
         udp_port: Option<u16>,
         tail_files: &[PathBuf],
     ) -> io::Result<Self> {
+        Self::start_with_options(
+            store,
+            bind_ip,
+            tcp_port,
+            udp_port,
+            tail_files,
+            TcpIngestOptions::default(),
+        )
+    }
+
+    pub fn start_with_options(
+        store: Arc<LogEventStore>,
+        bind_ip: &str,
+        tcp_port: Option<u16>,
+        udp_port: Option<u16>,
+        tail_files: &[PathBuf],
+        tcp_options: TcpIngestOptions,
+    ) -> io::Result<Self> {
         let tcp = match tcp_port {
-            Some(p) => Some(TcpNdjsonListener::start(Arc::clone(&store), bind_ip, p)?),
+            Some(p) => Some(TcpNdjsonListener::start_with_options(
+                Arc::clone(&store),
+                bind_ip,
+                p,
+                tcp_options,
+            )?),
             None => None,
         };
         let udp = match udp_port {

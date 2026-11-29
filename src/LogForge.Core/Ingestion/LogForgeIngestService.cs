@@ -9,6 +9,8 @@ public sealed class LogForgeIngestOptions
     public int? UdpPort { get; set; } = 4561;
     public IPAddress BindAddress { get; set; } = IPAddress.Loopback;
     public List<string> TailFiles { get; } = new();
+    public int MaxTcpLineBytes { get; set; } = TcpNdjsonListener.DefaultMaxLineBytes;
+    public int MaxTcpConnections { get; set; } = TcpNdjsonListener.DefaultMaxConcurrentConnections;
 }
 
 /// <summary>
@@ -35,7 +37,12 @@ public sealed class LogForgeIngestService : IAsyncDisposable
 
         if (options.TcpPort.HasValue)
         {
-            TcpListener = new TcpNdjsonListener(_store, options.TcpPort.Value, options.BindAddress);
+            TcpListener = new TcpNdjsonListener(
+                _store,
+                options.TcpPort.Value,
+                options.BindAddress,
+                options.MaxTcpLineBytes,
+                options.MaxTcpConnections);
             TcpListener.Start();
             _disposables.Add(TcpListener);
         }

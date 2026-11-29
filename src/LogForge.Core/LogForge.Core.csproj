@@ -3,5 +3,7 @@
     <TargetFramework>net11.0</TargetFramework>
     <RootNamespace>LogForge.Core</RootNamespace>
     <AssemblyName>LogForge.Core</AssemblyName>
+    <IsPackable>true</IsPackable>
+    <Description>Zero-dependency LogForge .NET 11 core storage (ring buffer + disk WAL), query engine with SharpUnits unit conversion, Chainsaw XML/NDJSON parsers, and artifact security policy.</Description>
   </PropertyGroup>
 </Project>

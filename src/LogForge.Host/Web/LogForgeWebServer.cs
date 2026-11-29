@@ -1,5 +1,8 @@
+using System.Globalization;
 using System.Net;
 using System.Reflection;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
 using LogForge.Core.Artifacts;
@@ -13,13 +16,29 @@ using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 
 namespace LogForge.Host.Web;
 
+public sealed class LogForgeWebOptions
+{
+    public string? ApiToken { get; set; }
+    public List<string> CorsAllowedOrigins { get; } = new();
+    public bool AllowInsecureRemote { get; set; }
+    public X509Certificate2? TlsCertificate { get; set; }
+    public string? TlsCertPath { get; set; }
+    public string? TlsCertPassword { get; set; }
+    public int? OtlpGrpcPort { get; set; }
+    public long MaxRequestBodyBytes { get; set; } = 16 * 1024 * 1024;
+    public int MaxConcurrentHttpConnections { get; set; } = 256;
+    public ArtifactPolicy? ArtifactPolicy { get; set; }
+}
+
 /// <summary>
-/// Embedded Kestrel HTTP + SSE server serving the LogForge Chainsaw Web SPA and REST/SSE/OTLP endpoints.
+/// Hardened embedded Kestrel HTTP + HTTPS + HTTP/2 gRPC + SSE server serving the LogForge Web SPA,
+/// Prometheus /metrics, OTLP JSON & Protobuf ingestion, and scoped artifact endpoints.
 /// </summary>
 public sealed class LogForgeWebServer : IAsyncDisposable
 {
@@ -27,6 +46,8 @@ public sealed class LogForgeWebServer : IAsyncDisposable
     private readonly SavedFilterStore _filterStore;
     private readonly Func<(int? TcpPort, int? UdpPort)>? _ingestPortProvider;
     private WebApplication? _app;
+    private LogForgeWebOptions _options = new();
+    private byte[]? _tokenDigest;
 
     public LogForgeWebServer(
         LogEventStore store,
@@ -40,29 +61,86 @@ public sealed class LogForgeWebServer : IAsyncDisposable
 
     public string Url { get; private set; } = string.Empty;
     public int BoundPort { get; private set; }
+    public int? BoundOtlpGrpcPort { get; private set; }
+    public bool TlsEnabled { get; private set; }
 
-    public async Task StartAsync(int port = 5177, IPAddress? bindAddress = null, CancellationToken ct = default)
+    public Task StartAsync(int port = 5177, IPAddress? bindAddress = null, CancellationToken ct = default) =>
+        StartAsync(port, bindAddress, null, ct);
+
+    public async Task StartAsync(
+        int port,
+        IPAddress? bindAddress,
+        LogForgeWebOptions? webOptions,
+        CancellationToken ct = default)
     {
         if (_app is not null) return;
 
+        _options = webOptions ?? new LogForgeWebOptions();
         var ip = bindAddress ?? IPAddress.Loopback;
+
+        if (!IPAddress.IsLoopback(ip) &&
+            string.IsNullOrWhiteSpace(_options.ApiToken) &&
+            !_options.AllowInsecureRemote)
+        {
+            throw new InvalidOperationException(
+                $"Refusing to bind LogForge web server to non-loopback address {ip} without ApiToken (set ApiToken or AllowInsecureRemote=true).");
+        }
+
+        _tokenDigest = string.IsNullOrWhiteSpace(_options.ApiToken)
+            ? null
+            : SHA256.HashData(Encoding.UTF8.GetBytes(_options.ApiToken));
+
+        X509Certificate2? cert = _options.TlsCertificate;
+        if (cert is not null && OperatingSystem.IsWindows())
+        {
+            // Windows SChannel cannot use in-memory ephemeral CNG keys created by CertificateRequest.CreateSelfSigned directly.
+            cert = X509CertificateLoader.LoadPkcs12(cert.Export(X509ContentType.Pfx), null, X509KeyStorageFlags.UserKeySet);
+        }
+        else if (cert is null && !string.IsNullOrWhiteSpace(_options.TlsCertPath))
+        {
+            var flags = OperatingSystem.IsWindows() ? X509KeyStorageFlags.UserKeySet : X509KeyStorageFlags.EphemeralKeySet;
+            cert = X509CertificateLoader.LoadPkcs12FromFile(
+                _options.TlsCertPath,
+                _options.TlsCertPassword,
+                flags);
+        }
+        TlsEnabled = cert is not null;
+
         var builder = WebApplication.CreateSlimBuilder();
         builder.Logging.ClearProviders();
         builder.WebHost.ConfigureKestrel(k =>
         {
-            k.Listen(ip, port);
+            k.Limits.MaxRequestBodySize = _options.MaxRequestBodyBytes;
+            k.Limits.MaxConcurrentConnections = _options.MaxConcurrentHttpConnections;
+            k.Listen(ip, port, lo =>
+            {
+                if (cert is not null)
+                    lo.UseHttps(cert);
+            });
+
+            if (_options.OtlpGrpcPort.HasValue)
+            {
+                k.Listen(ip, _options.OtlpGrpcPort.Value, lo =>
+                {
+                    lo.Protocols = HttpProtocols.Http2;
+                    if (cert is not null)
+                        lo.UseHttps(cert);
+                });
+            }
         });
 
         var app = builder.Build();
+        ConfigureMiddleware(app);
         MapEndpoints(app);
         await app.StartAsync(ct).ConfigureAwait(false);
 
-        var addresses = app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>();
-        var first = addresses?.Addresses.FirstOrDefault() ?? $"http://{ip}:{port}";
+        var addresses = app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()?.Addresses.ToList() ?? [];
+        var scheme = TlsEnabled ? "https" : "http";
+        var first = addresses.FirstOrDefault() ?? $"{scheme}://{ip}:{port}";
         if (Uri.TryCreate(first, UriKind.Absolute, out var uri))
         {
             BoundPort = uri.Port;
-            Url = $"http://{ip}:{BoundPort}";
+            Url = $"{scheme}://{ip}:{BoundPort}";
         }
         else
         {
@@ -70,7 +148,94 @@ public sealed class LogForgeWebServer : IAsyncDisposable
             Url = first;
         }
 
+        if (_options.OtlpGrpcPort.HasValue && addresses.Count > 1 && Uri.TryCreate(addresses[1], UriKind.Absolute, out var grpcUri))
+        {
+            BoundOtlpGrpcPort = grpcUri.Port;
+        }
+        else if (_options.OtlpGrpcPort.HasValue && _options.OtlpGrpcPort.Value > 0)
+        {
+            BoundOtlpGrpcPort = _options.OtlpGrpcPort.Value;
+        }
+
         _app = app;
+    }
+
+    private void ConfigureMiddleware(WebApplication app)
+    {
+        app.Use(async (ctx, next) =>
+        {
+            _store.IncrementActiveHttp();
+            try
+            {
+                var origin = ctx.Request.Headers.Origin.ToString();
+                if (!string.IsNullOrWhiteSpace(origin) && IsOriginAllowed(origin))
+                {
+                    ctx.Response.Headers.AccessControlAllowOrigin = _options.CorsAllowedOrigins.Contains("*") ? "*" : origin;
+                    ctx.Response.Headers.AccessControlAllowHeaders = "Authorization, Content-Type, X-LogForge-Token";
+                    ctx.Response.Headers.AccessControlAllowMethods = "GET, POST, DELETE, OPTIONS";
+                    ctx.Response.Headers.Vary = "Origin";
+                }
+
+                if (HttpMethods.IsOptions(ctx.Request.Method))
+                {
+                    ctx.Response.StatusCode = StatusCodes.Status204NoContent;
+                    return;
+                }
+
+                var path = ctx.Request.Path.Value ?? "/";
+                bool isProtected =
+                    path.StartsWith("/api/", StringComparison.OrdinalIgnoreCase) ||
+                    path.Equals("/v1/logs", StringComparison.OrdinalIgnoreCase) ||
+                    path.Equals("/metrics", StringComparison.OrdinalIgnoreCase) ||
+                    path.StartsWith("/opentelemetry.proto.", StringComparison.OrdinalIgnoreCase);
+
+                if (_tokenDigest is not null && isProtected && !IsAuthorized(ctx.Request))
+                {
+                    ctx.Response.StatusCode = StatusCodes.Status401Unauthorized;
+                    ctx.Response.ContentType = "application/json; charset=utf-8";
+                    await ctx.Response.WriteAsync("{\"error\":\"Unauthorized: valid Bearer or X-LogForge-Token required.\"}", ctx.RequestAborted).ConfigureAwait(false);
+                    return;
+                }
+
+                await next().ConfigureAwait(false);
+            }
+            finally
+            {
+                _store.DecrementActiveHttp();
+            }
+        });
+    }
+
+    private bool IsOriginAllowed(string origin)
+    {
+        if (_options.CorsAllowedOrigins.Count == 0)
+            return false;
+        foreach (var allowed in _options.CorsAllowedOrigins)
+        {
+            if (allowed == "*" || string.Equals(allowed.TrimEnd('/'), origin.TrimEnd('/'), StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return false;
+    }
+
+    private bool IsAuthorized(HttpRequest req)
+    {
+        if (_tokenDigest is null) return true;
+
+        string? supplied = null;
+        var auth = req.Headers.Authorization.ToString();
+        if (auth.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
+            supplied = auth["Bearer ".Length..].Trim();
+        else if (req.Headers.TryGetValue("X-LogForge-Token", out var xTok))
+            supplied = xTok.ToString().Trim();
+        else if (req.Query.TryGetValue("token", out var qTok))
+            supplied = qTok.ToString().Trim();
+
+        if (string.IsNullOrEmpty(supplied))
+            return false;
+
+        var candidate = SHA256.HashData(Encoding.UTF8.GetBytes(supplied));
+        return CryptographicOperations.FixedTimeEquals(_tokenDigest, candidate);
     }
 
     private void MapEndpoints(WebApplication app)
@@ -97,10 +262,62 @@ public sealed class LogForgeWebServer : IAsyncDisposable
                 errorCount = metrics.LevelCounts.GetValueOrDefault("Error") + metrics.LevelCounts.GetValueOrDefault("Fatal"),
                 warnCount = metrics.LevelCounts.GetValueOrDefault("Warn"),
                 p95ElapsedMs = metrics.P95ElapsedMs,
+                droppedOversized = _store.DroppedOversizedCount,
+                droppedConnections = _store.DroppedConnectionCount,
+                droppedParseErrors = _store.DroppedParseErrorCount,
+                activeTcp = _store.ActiveTcpConnections,
+                activeHttp = _store.ActiveHttpConnections,
+                activeSse = _store.ActiveSseConnections,
+                walBytesWritten = _store.WalBytesWritten,
+                walCorruptLinesSkipped = _store.WalCorruptLinesSkipped,
+                uptimeSeconds = Math.Round((DateTimeOffset.UtcNow - _store.StartTimeUtc).TotalSeconds, 2),
+                authRequired = _tokenDigest is not null,
+                tlsEnabled = TlsEnabled,
+                otlpGrpcPort = BoundOtlpGrpcPort,
                 tcpPort = ports.TcpPort,
                 udpPort = ports.UdpPort,
                 webUrl = Url
             }, LogEventSerializer.JsonOptions);
+        });
+
+        app.MapGet("/metrics", () =>
+        {
+            var snap = _store.GetSnapshot();
+            var metrics = LogGrouping.ComputeMetrics(snap);
+            var sb = new StringBuilder();
+            sb.AppendLine("# HELP logforge_events_ingested_total Total log events ingested since collector start.");
+            sb.AppendLine("# TYPE logforge_events_ingested_total counter");
+            sb.AppendLine($"logforge_events_ingested_total {_store.TotalIngested}");
+            sb.AppendLine("# HELP logforge_events_stored Current events held in the bounded ring buffer.");
+            sb.AppendLine("# TYPE logforge_events_stored gauge");
+            sb.AppendLine($"logforge_events_stored {_store.Count}");
+            sb.AppendLine("# HELP logforge_store_capacity Maximum ring buffer event capacity.");
+            sb.AppendLine("# TYPE logforge_store_capacity gauge");
+            sb.AppendLine($"logforge_store_capacity {_store.Capacity}");
+            sb.AppendLine("# HELP logforge_events_dropped_total Dropped events/connections grouped by reason.");
+            sb.AppendLine("# TYPE logforge_events_dropped_total counter");
+            sb.AppendLine($"logforge_events_dropped_total{{reason=\"oversized\"}} {_store.DroppedOversizedCount}");
+            sb.AppendLine($"logforge_events_dropped_total{{reason=\"connection_limit\"}} {_store.DroppedConnectionCount}");
+            sb.AppendLine($"logforge_events_dropped_total{{reason=\"parse_error\"}} {_store.DroppedParseErrorCount}");
+            sb.AppendLine("# HELP logforge_events_by_severity Current stored events by severity.");
+            sb.AppendLine("# TYPE logforge_events_by_severity gauge");
+            foreach (var sev in new[] { "Trace", "Debug", "Info", "Warn", "Error", "Fatal" })
+            {
+                int c = metrics.LevelCounts.GetValueOrDefault(sev);
+                sb.AppendLine($"logforge_events_by_severity{{severity=\"{sev}\"}} {c}");
+            }
+            sb.AppendLine("# HELP logforge_active_connections Active connections by protocol.");
+            sb.AppendLine("# TYPE logforge_active_connections gauge");
+            sb.AppendLine($"logforge_active_connections{{protocol=\"tcp\"}} {_store.ActiveTcpConnections}");
+            sb.AppendLine($"logforge_active_connections{{protocol=\"http\"}} {_store.ActiveHttpConnections}");
+            sb.AppendLine($"logforge_active_connections{{protocol=\"sse\"}} {_store.ActiveSseConnections}");
+            sb.AppendLine("# HELP logforge_wal_bytes_written_total Total bytes appended to disk WAL.");
+            sb.AppendLine("# TYPE logforge_wal_bytes_written_total counter");
+            sb.AppendLine($"logforge_wal_bytes_written_total {_store.WalBytesWritten}");
+            sb.AppendLine("# HELP logforge_uptime_seconds Process uptime in seconds.");
+            sb.AppendLine("# TYPE logforge_uptime_seconds gauge");
+            sb.AppendLine(string.Create(CultureInfo.InvariantCulture, $"logforge_uptime_seconds {(DateTimeOffset.UtcNow - _store.StartTimeUtc).TotalSeconds:F3}"));
+            return Results.Text(sb.ToString(), "text/plain; version=0.0.4; charset=utf-8");
         });
 
         app.MapGet("/api/metrics", (HttpRequest req) =>
@@ -115,7 +332,7 @@ public sealed class LogForgeWebServer : IAsyncDisposable
         {
             var filter = ParseFilterFromQuery(req.Query);
             long afterSeq = long.TryParse(req.Query["afterSeq"], out var a) ? a : 0;
-            int limit = int.TryParse(req.Query["limit"], out var l) && l > 0 ? Math.Min(l, 50_000) : 5000;
+            int limit = int.TryParse(req.Query["limit"], out var l) && l > 0 ? Math.Min(l, 100_000) : 50000;
 
             var source = afterSeq > 0
                 ? _store.GetEventsAfter(afterSeq)
@@ -152,40 +369,48 @@ public sealed class LogForgeWebServer : IAsyncDisposable
 
         app.MapGet("/api/stream", async (HttpContext ctx) =>
         {
-            ctx.Response.Headers.CacheControl = "no-cache";
-            ctx.Response.ContentType = "text/event-stream; charset=utf-8";
-            await ctx.Response.WriteAsync(": connected\n\n", ctx.RequestAborted).ConfigureAwait(false);
-            await ctx.Response.Body.FlushAsync(ctx.RequestAborted).ConfigureAwait(false);
-
-            long lastSeq = long.TryParse(ctx.Request.Query["afterSeq"], out var a) ? a : 0;
-            if (lastSeq > 0)
+            _store.IncrementActiveSse();
+            try
             {
-                var backlog = _store.GetEventsAfter(lastSeq);
-                foreach (var evt in backlog)
+                ctx.Response.Headers.CacheControl = "no-cache";
+                ctx.Response.ContentType = "text/event-stream; charset=utf-8";
+                await ctx.Response.WriteAsync(": connected\n\n", ctx.RequestAborted).ConfigureAwait(false);
+                await ctx.Response.Body.FlushAsync(ctx.RequestAborted).ConfigureAwait(false);
+
+                long lastSeq = long.TryParse(ctx.Request.Query["afterSeq"], out var a) ? a : 0;
+                if (lastSeq > 0)
                 {
+                    var backlog = _store.GetEventsAfter(lastSeq);
+                    foreach (var evt in backlog)
+                    {
+                        await WriteSseEventAsync(ctx.Response, evt, ctx.RequestAborted).ConfigureAwait(false);
+                        lastSeq = Math.Max(lastSeq, evt.SequenceId);
+                    }
+                }
+
+                await using var enumerator = _store.Subscribe(cancellationToken: ctx.RequestAborted).GetAsyncEnumerator(ctx.RequestAborted);
+                while (!ctx.RequestAborted.IsCancellationRequested)
+                {
+                    bool moved;
+                    try
+                    {
+                        moved = await enumerator.MoveNextAsync().ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        break;
+                    }
+
+                    if (!moved) break;
+                    var evt = enumerator.Current;
+                    if (evt.SequenceId <= lastSeq) continue;
+                    lastSeq = evt.SequenceId;
                     await WriteSseEventAsync(ctx.Response, evt, ctx.RequestAborted).ConfigureAwait(false);
-                    lastSeq = Math.Max(lastSeq, evt.SequenceId);
                 }
             }
-
-            await using var enumerator = _store.Subscribe(cancellationToken: ctx.RequestAborted).GetAsyncEnumerator(ctx.RequestAborted);
-            while (!ctx.RequestAborted.IsCancellationRequested)
+            finally
             {
-                bool moved;
-                try
-                {
-                    moved = await enumerator.MoveNextAsync().ConfigureAwait(false);
-                }
-                catch (OperationCanceledException)
-                {
-                    break;
-                }
-
-                if (!moved) break;
-                var evt = enumerator.Current;
-                if (evt.SequenceId <= lastSeq) continue;
-                lastSeq = evt.SequenceId;
-                await WriteSseEventAsync(ctx.Response, evt, ctx.RequestAborted).ConfigureAwait(false);
+                _store.DecrementActiveSse();
             }
         });
 
@@ -210,29 +435,80 @@ public sealed class LogForgeWebServer : IAsyncDisposable
 
         app.MapPost("/api/ingest", async (HttpRequest req) =>
         {
-            using var reader = new StreamReader(req.Body, Encoding.UTF8);
-            var body = await reader.ReadToEndAsync(req.HttpContext.RequestAborted).ConfigureAwait(false);
+            var (tooLarge, bytes) = await ReadBoundedBytesAsync(req, _options.MaxRequestBodyBytes).ConfigureAwait(false);
+            if (tooLarge)
+            {
+                _store.IncrementDroppedOversized();
+                return Results.StatusCode(StatusCodes.Status413PayloadTooLarge);
+            }
+
+            var body = Encoding.UTF8.GetString(bytes);
             if (LogEventSerializer.TryParsePayload(body, out var events))
             {
                 var added = _store.AppendRange(events);
                 return Results.Json(new { ingested = added.Count, latestSeq = _store.LatestSequenceId }, LogEventSerializer.JsonOptions);
             }
+            _store.IncrementDroppedParseError();
             return Results.BadRequest(new { error = "Could not parse payload as NDJSON, JSON array, or Chainsaw XML." });
         });
 
         app.MapPost("/v1/logs", async (HttpRequest req) =>
         {
-            using var reader = new StreamReader(req.Body, Encoding.UTF8);
-            var body = await reader.ReadToEndAsync(req.HttpContext.RequestAborted).ConfigureAwait(false);
+            var (tooLarge, bytes) = await ReadBoundedBytesAsync(req, _options.MaxRequestBodyBytes).ConfigureAwait(false);
+            if (tooLarge)
+            {
+                _store.IncrementDroppedOversized();
+                return Results.StatusCode(StatusCodes.Status413PayloadTooLarge);
+            }
+
             try
             {
-                var events = OtlpLogParser.ParseOtlpJson(body);
+                var ctHeader = req.ContentType ?? string.Empty;
+                IReadOnlyList<LogEvent> events = ctHeader.Contains("protobuf", StringComparison.OrdinalIgnoreCase) ||
+                                                 ctHeader.Contains("octet-stream", StringComparison.OrdinalIgnoreCase)
+                    ? OtlpProtobufParser.ParseExportLogsRequest(bytes)
+                    : OtlpLogParser.ParseOtlpJson(Encoding.UTF8.GetString(bytes));
+
                 var added = _store.AppendRange(events);
                 return Results.Json(new { ingested = added.Count, latestSeq = _store.LatestSequenceId }, LogEventSerializer.JsonOptions);
             }
             catch (Exception ex)
             {
+                _store.IncrementDroppedParseError();
                 return Results.BadRequest(new { error = ex.Message });
+            }
+        });
+
+        app.MapPost("/opentelemetry.proto.collector.logs.v1.LogsService/Export", async (HttpContext ctx) =>
+        {
+            var (tooLarge, bytes) = await ReadBoundedBytesAsync(ctx.Request, _options.MaxRequestBodyBytes).ConfigureAwait(false);
+            if (tooLarge)
+            {
+                _store.IncrementDroppedOversized();
+                ctx.Response.StatusCode = StatusCodes.Status413PayloadTooLarge;
+                return;
+            }
+
+            try
+            {
+                if (!OtlpProtobufParser.TryUnwrapGrpcFrame(bytes, out var protoMsg))
+                {
+                    ctx.Response.StatusCode = StatusCodes.Status400BadRequest;
+                    return;
+                }
+                var events = OtlpProtobufParser.ParseExportLogsRequest(protoMsg);
+                _store.AppendRange(events);
+                ctx.Response.ContentType = "application/grpc";
+                await ctx.Response.Body.WriteAsync(OtlpProtobufParser.BuildEmptyGrpcResponse(), ctx.RequestAborted).ConfigureAwait(false);
+                if (ctx.Response.SupportsTrailers())
+                    ctx.Response.AppendTrailer("grpc-status", "0");
+            }
+            catch
+            {
+                _store.IncrementDroppedParseError();
+                ctx.Response.ContentType = "application/grpc";
+                if (ctx.Response.SupportsTrailers())
+                    ctx.Response.AppendTrailer("grpc-status", "3"); // INVALID_ARGUMENT
             }
         });
 
@@ -245,11 +521,15 @@ public sealed class LogForgeWebServer : IAsyncDisposable
                 return Results.NotFound(new { error = "Artifact index out of range." });
 
             var artifact = evt.Artifacts[index];
-            if (string.IsNullOrWhiteSpace(artifact.Path) || !File.Exists(artifact.Path))
-                return Results.NotFound(new { error = "Artifact file does not exist on disk." });
+            var policy = _options.ArtifactPolicy ?? new ArtifactPolicy();
+            var status = policy.ValidateLocalFile(artifact.Path, out var resolvedPath, out var error);
+            if (status == ArtifactValidationStatus.NotFound)
+                return Results.NotFound(new { error });
+            if (status != ArtifactValidationStatus.Ok)
+                return Results.Json(new { error }, statusCode: StatusCodes.Status403Forbidden);
 
-            var contentType = artifact.MimeType ?? LogArtifact.InferMimeType(artifact.Kind, artifact.Path);
-            return Results.File(Path.GetFullPath(artifact.Path), contentType);
+            var contentType = artifact.MimeType ?? LogArtifact.InferMimeType(artifact.Kind, resolvedPath);
+            return Results.File(resolvedPath, contentType);
         });
 
         app.MapPost("/api/artifacts/open", (long seq, int index) =>
@@ -260,7 +540,17 @@ public sealed class LogForgeWebServer : IAsyncDisposable
             if (index < 0 || index >= evt.Artifacts.Count)
                 return Results.NotFound(new { error = "Artifact index out of range." });
 
-            var result = ArtifactOpener.Open(evt.Artifacts[index]);
+            var policy = _options.ArtifactPolicy ?? new ArtifactPolicy();
+            var art = evt.Artifacts[index];
+            if (art.Kind != LogArtifact.KindUrl &&
+                !(Uri.TryCreate(art.Path, UriKind.Absolute, out var uri) && (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps)))
+            {
+                var status = policy.ValidateLocalFile(art.Path, out _, out var err);
+                if (status != ArtifactValidationStatus.Ok && status != ArtifactValidationStatus.NotFound)
+                    return Results.Json(new ArtifactOpenResult(false, "", err), statusCode: StatusCodes.Status403Forbidden);
+            }
+
+            var result = ArtifactOpener.Open(art, policy);
             return Results.Json(result, LogEventSerializer.JsonOptions);
         });
 
@@ -283,6 +573,26 @@ public sealed class LogForgeWebServer : IAsyncDisposable
             ctx.Response.Headers.ContentDisposition = "attachment; filename=\"logforge-export.ndjson\"";
             await _store.ExportNdjsonAsync(ctx.Response.Body, filter, ctx.RequestAborted).ConfigureAwait(false);
         });
+    }
+
+    private static async Task<(bool TooLarge, byte[] Bytes)> ReadBoundedBytesAsync(HttpRequest req, long maxBytes)
+    {
+        if (req.ContentLength.HasValue && req.ContentLength.Value > maxBytes)
+            return (true, Array.Empty<byte>());
+
+        using var ms = new MemoryStream();
+        var buf = new byte[16384];
+        long total = 0;
+        while (true)
+        {
+            int n = await req.Body.ReadAsync(buf, req.HttpContext.RequestAborted).ConfigureAwait(false);
+            if (n <= 0) break;
+            total += n;
+            if (total > maxBytes)
+                return (true, Array.Empty<byte>());
+            ms.Write(buf, 0, n);
+        }
+        return (false, ms.ToArray());
     }
 
     private static async Task WriteSseEventAsync(HttpResponse response, LogEvent evt, CancellationToken ct)

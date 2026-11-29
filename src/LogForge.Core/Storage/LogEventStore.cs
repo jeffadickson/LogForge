@@ -8,28 +8,74 @@ namespace LogForge.Core.Storage;
 
 /// <summary>
 /// Thread-safe bounded ring buffer with monotonic SequenceId assignment,
-/// pause-safe snapshot queries, and live Channel subscriptions.
+/// optional disk-backed segmented WAL, pause-safe snapshots, backpressure metrics, and live subscriptions.
 /// </summary>
-public sealed class LogEventStore
+public sealed class LogEventStore : IDisposable
 {
     private readonly Lock _gate = new();
     private readonly LogEvent[] _buffer;
     private readonly List<Channel<LogEvent>> _subscribers = new();
+    private readonly DiskWalStore? _wal;
     private int _startIndex;
     private int _count;
     private long _nextSequenceId = 1;
     private long _totalIngested;
+    private long _droppedOversized;
+    private long _droppedConnections;
+    private long _droppedParseErrors;
+    private int _activeTcpConnections;
+    private int _activeHttpConnections;
+    private int _activeSseConnections;
 
-    public LogEventStore(int capacity = 100_000)
+    public LogEventStore(int capacity = 100_000, DiskWalOptions? walOptions = null)
     {
         if (capacity <= 0)
             throw new ArgumentOutOfRangeException(nameof(capacity), "Capacity must be positive.");
 
         Capacity = capacity;
         _buffer = new LogEvent[capacity];
+        StartTimeUtc = DateTimeOffset.UtcNow;
+
+        if (walOptions is not null)
+        {
+            _wal = new DiskWalStore(walOptions);
+            var replayed = _wal.ReplayAll();
+            foreach (var evt in replayed)
+            {
+                var seq = evt.SequenceId > 0 ? evt.SequenceId : _nextSequenceId;
+                _nextSequenceId = Math.Max(_nextSequenceId, seq + 1);
+                var assigned = evt with
+                {
+                    SequenceId = seq,
+                    TimestampUtc = evt.TimestampUtc == default ? DateTimeOffset.UtcNow : evt.TimestampUtc.ToUniversalTime(),
+                    Machine = string.IsNullOrWhiteSpace(evt.Machine) ? Environment.MachineName : evt.Machine,
+                    Logger = string.IsNullOrWhiteSpace(evt.Logger) ? "App" : evt.Logger
+                };
+                AppendLocked(assigned);
+            }
+        }
     }
 
     public int Capacity { get; }
+    public DateTimeOffset StartTimeUtc { get; }
+    public long DroppedOversizedCount => Interlocked.Read(ref _droppedOversized);
+    public long DroppedConnectionCount => Interlocked.Read(ref _droppedConnections);
+    public long DroppedParseErrorCount => Interlocked.Read(ref _droppedParseErrors);
+    public int ActiveTcpConnections => Volatile.Read(ref _activeTcpConnections);
+    public int ActiveHttpConnections => Volatile.Read(ref _activeHttpConnections);
+    public int ActiveSseConnections => Volatile.Read(ref _activeSseConnections);
+    public long WalBytesWritten => _wal?.BytesWritten ?? 0;
+    public long WalCorruptLinesSkipped => _wal?.CorruptLinesSkipped ?? 0;
+
+    public void IncrementDroppedOversized() => Interlocked.Increment(ref _droppedOversized);
+    public void IncrementDroppedConnection() => Interlocked.Increment(ref _droppedConnections);
+    public void IncrementDroppedParseError() => Interlocked.Increment(ref _droppedParseErrors);
+    public int IncrementActiveTcp() => Interlocked.Increment(ref _activeTcpConnections);
+    public int DecrementActiveTcp() => Interlocked.Decrement(ref _activeTcpConnections);
+    public int IncrementActiveHttp() => Interlocked.Increment(ref _activeHttpConnections);
+    public int DecrementActiveHttp() => Interlocked.Decrement(ref _activeHttpConnections);
+    public int IncrementActiveSse() => Interlocked.Increment(ref _activeSseConnections);
+    public int DecrementActiveSse() => Interlocked.Decrement(ref _activeSseConnections);
 
     public int Count
     {
@@ -85,6 +131,8 @@ public sealed class LogEventStore
                 snapshotSubscribers = new List<Channel<LogEvent>>(_subscribers);
         }
 
+        _wal?.AppendBatch([assigned]);
+
         if (snapshotSubscribers is not null)
         {
             foreach (var channel in snapshotSubscribers)
@@ -121,6 +169,9 @@ public sealed class LogEventStore
             if (added.Count > 0 && _subscribers.Count > 0)
                 snapshotSubscribers = new List<Channel<LogEvent>>(_subscribers);
         }
+
+        if (added.Count > 0)
+            _wal?.AppendBatch(added);
 
         if (snapshotSubscribers is not null)
         {
@@ -234,6 +285,7 @@ public sealed class LogEventStore
             _startIndex = 0;
             _count = 0;
         }
+        _wal?.Clear();
     }
 
     public async IAsyncEnumerable<LogEvent> Subscribe(
@@ -300,4 +352,6 @@ public sealed class LogEventStore
         }
         return imported;
     }
+
+    public void Dispose() => _wal?.Dispose();
 }

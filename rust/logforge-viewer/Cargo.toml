@@ -1,8 +1,13 @@
 [package]
 name = "logforge_viewer"
-version = "0.1.0"
+version = "1.0.0-rc.1"
 edition = "2021"
-description = "Flagship zero-dependency Rust standalone & embeddable LogForge viewer (Web UI, Pretty Truecolor TUI, TCP/UDP/OTLP/Chainsaw XML ingest)"
+license = "MIT"
+repository = "https://github.com/jeffadickson/LogForge"
+homepage = "https://github.com/jeffadickson/LogForge"
+keywords = ["logging", "chainsaw", "tui", "otlp", "prometheus"]
+categories = ["command-line-utilities", "development-tools::debugging"]
+description = "Flagship zero-dependency Rust standalone & embeddable LogForge viewer (Web SPA, Pretty Truecolor TUI, WAL, Thompson NFA Regex, OTLP JSON/Protobuf, Prometheus /metrics)"
 
 [lib]
 name = "logforge_viewer"

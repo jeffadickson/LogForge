@@ -1,20 +1,21 @@
-//! Zero-dependency pure-Rust HTTP/1.1 + SSE server serving the Flagship LogForge Web SPA.
+//! Zero-dependency pure-Rust HTTP/1.1 + Keep-Alive + Chunked + SSE server
+//! serving the Flagship LogForge Web SPA, Prometheus /metrics, Auth/CORS, and OTLP JSON/Protobuf.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use crate::artifacts::open_artifact;
+use crate::artifacts::{open_artifact_with_policy, ArtifactPolicy, ArtifactValidationError};
 use crate::demo::emit_demo_burst;
 use crate::json::{parse_json, JsonValue};
 use crate::model::{now_utc_iso_and_ms, LogArtifact, LogSeverity};
+use crate::otlp_proto::parse_otlp_protobuf;
 use crate::protocol::{parse_otlp_json, parse_payload};
 use crate::query::{
     build_machine_run_tree, compute_metrics, filter_events, summarize_groups, GroupByMode,
@@ -23,6 +24,29 @@ use crate::query::{
 use crate::store::LogEventStore;
 
 const INDEX_HTML: &str = include_str!("ui/index.html");
+
+#[derive(Debug, Clone)]
+pub struct WebServerOptions {
+    pub api_token: Option<String>,
+    pub cors_allowed_origins: Vec<String>,
+    pub allow_insecure_remote: bool,
+    pub max_body_bytes: usize,
+    pub max_connections: usize,
+    pub artifact_policy: ArtifactPolicy,
+}
+
+impl Default for WebServerOptions {
+    fn default() -> Self {
+        Self {
+            api_token: None,
+            cors_allowed_origins: Vec::new(),
+            allow_insecure_remote: false,
+            max_body_bytes: 16 * 1024 * 1024,
+            max_connections: 256,
+            artifact_policy: ArtifactPolicy::default(),
+        }
+    }
+}
 
 pub struct WebServer {
     url: String,
@@ -40,9 +64,48 @@ impl WebServer {
         tcp_port: Option<u16>,
         udp_port: Option<u16>,
     ) -> io::Result<Self> {
+        Self::start_with_options(
+            store,
+            filter_store,
+            bind_ip,
+            port,
+            tcp_port,
+            udp_port,
+            WebServerOptions::default(),
+        )
+    }
+
+    pub fn start_with_options(
+        store: Arc<LogEventStore>,
+        filter_store: Arc<SavedFilterStore>,
+        bind_ip: &str,
+        port: u16,
+        tcp_port: Option<u16>,
+        udp_port: Option<u16>,
+        options: WebServerOptions,
+    ) -> io::Result<Self> {
         let addr: SocketAddr = format!("{bind_ip}:{port}")
             .parse()
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+
+        let is_loopback = match addr.ip() {
+            IpAddr::V4(v4) => v4.is_loopback(),
+            IpAddr::V6(v6) => v6.is_loopback(),
+        };
+        let has_token = options
+            .api_token
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+        if !is_loopback && !has_token && !options.allow_insecure_remote {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "Refusing to bind LogForge Rust web server to non-loopback address {bind_ip} without api_token (or allow_insecure_remote=true)."
+                ),
+            ));
+        }
+
         let listener = TcpListener::bind(addr)?;
         listener.set_nonblocking(true)?;
         let bound_port = listener.local_addr()?.port();
@@ -50,6 +113,9 @@ impl WebServer {
         let url_c = url.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_c = Arc::clone(&stop);
+        let opts = Arc::new(options);
+        let active_conns = Arc::new(AtomicUsize::new(0));
+        let max_conns = opts.max_connections.max(1);
 
         let handle = thread::Builder::new()
             .name("logforge-rs-web".to_string())
@@ -57,12 +123,21 @@ impl WebServer {
                 while !stop_c.load(Ordering::Relaxed) {
                     match listener.accept() {
                         Ok((stream, _)) => {
+                            let prev = active_conns.fetch_add(1, Ordering::AcqRel);
+                            if prev >= max_conns {
+                                active_conns.fetch_sub(1, Ordering::AcqRel);
+                                store.inc_dropped_connections();
+                                drop(stream);
+                                continue;
+                            }
                             let s = Arc::clone(&store);
                             let fs = Arc::clone(&filter_store);
                             let st = Arc::clone(&stop_c);
                             let u = url_c.clone();
+                            let o = Arc::clone(&opts);
+                            let c = Arc::clone(&active_conns);
                             thread::spawn(move || {
-                                handle_http_conn(stream, s, fs, st, tcp_port, udp_port, &u);
+                                handle_http_conn(stream, s, fs, st, tcp_port, udp_port, &u, &o, &c);
                             });
                         }
                         Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -99,6 +174,72 @@ impl Drop for WebServer {
     }
 }
 
+struct HttpConnGuard<'a> {
+    store: &'a LogEventStore,
+    conns: &'a AtomicUsize,
+}
+
+impl<'a> Drop for HttpConnGuard<'a> {
+    fn drop(&mut self) {
+        self.conns.fetch_sub(1, Ordering::AcqRel);
+        self.store.dec_active_http();
+    }
+}
+
+enum BodyReadResult {
+    Ok(Vec<u8>),
+    TooLarge,
+    IoErr,
+}
+
+fn read_chunked_body(
+    reader: &mut BufReader<TcpStream>,
+    max_body_bytes: usize,
+) -> BodyReadResult {
+    let mut body = Vec::new();
+    loop {
+        let mut size_line = String::new();
+        match reader.read_line(&mut size_line) {
+            Ok(0) | Err(_) => return BodyReadResult::IoErr,
+            Ok(_) => {}
+        }
+        let hex_part = size_line
+            .trim()
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let chunk_len = match usize::from_str_radix(hex_part, 16) {
+            Ok(v) => v,
+            Err(_) => return BodyReadResult::IoErr,
+        };
+        if chunk_len == 0 {
+            // Drain optional trailing headers until empty line
+            loop {
+                let mut tr = String::new();
+                match reader.read_line(&mut tr) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) if tr.trim().is_empty() => break,
+                    Ok(_) => {}
+                }
+            }
+            return BodyReadResult::Ok(body);
+        }
+        if body.len().saturating_add(chunk_len) > max_body_bytes {
+            return BodyReadResult::TooLarge;
+        }
+        let start = body.len();
+        body.resize(start + chunk_len, 0);
+        if reader.read_exact(&mut body[start..]).is_err() {
+            return BodyReadResult::IoErr;
+        }
+        let mut crlf = [0u8; 2];
+        if reader.read_exact(&mut crlf).is_err() {
+            return BodyReadResult::IoErr;
+        }
+    }
+}
+
 fn handle_http_conn(
     stream: TcpStream,
     store: Arc<LogEventStore>,
@@ -107,251 +248,488 @@ fn handle_http_conn(
     tcp_port: Option<u16>,
     udp_port: Option<u16>,
     web_url: &str,
+    options: &WebServerOptions,
+    conns: &AtomicUsize,
 ) {
-    let _ = stream.set_nonblocking(false);
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-    let mut reader = BufReader::new(stream);
-
-    let mut request_line = String::new();
-    if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
-        return;
-    }
-    let parts: Vec<&str> = request_line.trim().split_whitespace().collect();
-    if parts.len() < 2 {
-        return;
-    }
-    let method = parts[0];
-    let raw_target = parts[1];
-
-    let mut content_length: usize = 0;
-    loop {
-        let mut hline = String::new();
-        if reader.read_line(&mut hline).unwrap_or(0) == 0 {
-            break;
-        }
-        let trimmed = hline.trim();
-        if trimmed.is_empty() {
-            break;
-        }
-        if let Some((k, v)) = trimmed.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("Content-Length") {
-                content_length = v.trim().parse().unwrap_or(0);
-            }
-        }
-    }
-
-    let mut body = vec![0u8; content_length.min(16 * 1024 * 1024)];
-    if !body.is_empty() && reader.read_exact(&mut body).is_err() {
-        return;
-    }
-    let body_str = String::from_utf8_lossy(&body).to_string();
-
-    let (path, query_str) = match raw_target.split_once('?') {
-        Some((p, q)) => (p, q),
-        None => (raw_target, ""),
+    store.inc_active_http();
+    let _guard = HttpConnGuard {
+        store: &store,
+        conns,
     };
-    let query = parse_query_params(query_str);
-    let mut writer = reader.into_inner();
 
-    if method == "GET" && path == "/api/stream" {
-        serve_sse(&mut writer, &store, &query, &stop);
-        return;
-    }
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+    let mut writer = match stream.try_clone() {
+        Ok(w) => w,
+        Err(_) => return,
+    };
+    let mut reader = BufReader::with_capacity(16384, stream);
 
-    match (method, path) {
-        ("GET", "/") => {
-            write_response(&mut writer, 200, "OK", "text/html; charset=utf-8", INDEX_HTML.as_bytes());
+    while !stop.load(Ordering::Relaxed) {
+        let mut request_line = String::new();
+        match reader.read_line(&mut request_line) {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
         }
-        ("GET", "/api/health") => {
-            let snap = store.snapshot();
-            let metrics = compute_metrics(&snap);
-            let err_c = metrics.level_counts.get("Error").copied().unwrap_or(0)
-                + metrics.level_counts.get("Fatal").copied().unwrap_or(0);
-            let warn_c = metrics.level_counts.get("Warn").copied().unwrap_or(0);
+        let parts: Vec<&str> = request_line.trim().split_whitespace().collect();
+        if parts.len() < 2 {
+            return;
+        }
+        let method = parts[0].to_string();
+        let raw_target = parts[1].to_string();
+        let version = parts.get(2).copied().unwrap_or("HTTP/1.1");
 
-            let mut obj = BTreeMap::new();
-            obj.insert("status".into(), JsonValue::Str("ok".into()));
-            obj.insert("engine".into(), JsonValue::Str("Rust".into()));
-            obj.insert("count".into(), JsonValue::Int(store.count() as i64));
-            obj.insert("capacity".into(), JsonValue::Int(store.capacity() as i64));
-            obj.insert("totalIngested".into(), JsonValue::Int(store.total_ingested() as i64));
-            obj.insert("latestSeq".into(), JsonValue::Int(store.latest_sequence_id() as i64));
-            obj.insert("errorCount".into(), JsonValue::Int(err_c as i64));
-            obj.insert("warnCount".into(), JsonValue::Int(warn_c as i64));
-            obj.insert("p95ElapsedMs".into(), JsonValue::Float(metrics.p95_elapsed_ms));
-            obj.insert(
-                "tcpPort".into(),
-                tcp_port.map(|p| JsonValue::Int(p as i64)).unwrap_or(JsonValue::Null),
-            );
-            obj.insert(
-                "udpPort".into(),
-                udp_port.map(|p| JsonValue::Int(p as i64)).unwrap_or(JsonValue::Null),
-            );
-            obj.insert("webUrl".into(), JsonValue::Str(web_url.to_string()));
-            write_json(&mut writer, 200, "OK", &JsonValue::Object(obj));
-        }
-        ("GET", "/api/metrics") => {
-            let filter = build_filter(&query);
-            let filtered = filter_events(&store.snapshot(), &filter);
-            let metrics = compute_metrics(&filtered);
-            write_json(&mut writer, 200, "OK", &metrics.to_json_value());
-        }
-        ("GET", "/api/events") => {
-            let filter = build_filter(&query);
-            let after_seq = query.get("afterSeq").and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-            let limit = query
-                .get("limit")
-                .and_then(|s| s.parse::<usize>().ok())
-                .filter(|&n| n > 0)
-                .map(|n| n.min(50_000))
-                .unwrap_or(5000);
+        let mut content_length: usize = 0;
+        let mut is_chunked = false;
+        let mut content_type = String::new();
+        let mut origin: Option<String> = None;
+        let mut auth_header: Option<String> = None;
+        let mut x_token_header: Option<String> = None;
+        let mut conn_hdr: Option<String> = None;
 
-            let source = if after_seq > 0 {
-                store.events_after(after_seq, None)
-            } else {
-                store.snapshot()
-            };
-            let filtered = filter_events(&source, &filter);
-            let filtered_count = filtered.len();
-            let start = filtered_count.saturating_sub(limit);
-            let sliced = &filtered[start..];
-
-            let mut obj = BTreeMap::new();
-            obj.insert("latestSeq".into(), JsonValue::Int(store.latest_sequence_id() as i64));
-            obj.insert("totalCount".into(), JsonValue::Int(store.count() as i64));
-            obj.insert("filteredCount".into(), JsonValue::Int(filtered_count as i64));
-            obj.insert(
-                "events".into(),
-                JsonValue::Array(sliced.iter().map(|e| e.to_json_value()).collect()),
-            );
-            write_json(&mut writer, 200, "OK", &JsonValue::Object(obj));
-        }
-        ("GET", "/api/groups") => {
-            let filter = build_filter(&query);
-            let events = filter_events(&store.snapshot(), &filter);
-            let tree = build_machine_run_tree(&events);
-            let stages = summarize_groups(&events, GroupByMode::Stage);
-            let metrics = compute_metrics(&events);
-
-            let mut obj = BTreeMap::new();
-            obj.insert(
-                "machines".into(),
-                JsonValue::Array(tree.iter().map(|m| m.to_json_value()).collect()),
-            );
-            obj.insert(
-                "stages".into(),
-                JsonValue::Array(stages.iter().map(|s| s.to_json_value()).collect()),
-            );
-            obj.insert(
-                "loggers".into(),
-                metrics.to_json_value().get_ci("topLoggers").cloned().unwrap_or(JsonValue::Array(vec![])),
-            );
-            write_json(&mut writer, 200, "OK", &JsonValue::Object(obj));
-        }
-        ("GET", "/api/filters") => {
-            let all = filter_store.get_all();
-            let arr = JsonValue::Array(all.iter().map(|f| f.to_json_value()).collect());
-            write_json(&mut writer, 200, "OK", &arr);
-        }
-        ("POST", "/api/filters") => {
-            match parse_json(&body_str).ok().and_then(|v| SavedFilter::from_json_value(&v)) {
-                Some(sf) => {
-                    let json_val = sf.to_json_value();
-                    filter_store.save(sf);
-                    write_json(&mut writer, 200, "OK", &json_val);
+        loop {
+            let mut hline = String::new();
+            if reader.read_line(&mut hline).unwrap_or(0) == 0 {
+                break;
+            }
+            let trimmed = hline.trim();
+            if trimmed.is_empty() {
+                break;
+            }
+            if let Some((k, v)) = trimmed.split_once(':') {
+                let kl = k.trim();
+                let vl = v.trim();
+                if kl.eq_ignore_ascii_case("Content-Length") {
+                    content_length = vl.parse().unwrap_or(0);
+                } else if kl.eq_ignore_ascii_case("Transfer-Encoding")
+                    && vl.to_ascii_lowercase().contains("chunked")
+                {
+                    is_chunked = true;
+                } else if kl.eq_ignore_ascii_case("Content-Type") {
+                    content_type = vl.to_string();
+                } else if kl.eq_ignore_ascii_case("Origin") {
+                    origin = Some(vl.to_string());
+                } else if kl.eq_ignore_ascii_case("Authorization") {
+                    auth_header = Some(vl.to_string());
+                } else if kl.eq_ignore_ascii_case("X-LogForge-Token") {
+                    x_token_header = Some(vl.to_string());
+                } else if kl.eq_ignore_ascii_case("Connection") {
+                    conn_hdr = Some(vl.to_string());
                 }
-                None => write_error(&mut writer, 400, "Bad Request", "Filter name is required."),
             }
         }
-        ("DELETE", p) if p.starts_with("/api/filters/") => {
-            let encoded = &p["/api/filters/".len()..];
-            let name = url_decode(encoded);
-            if filter_store.delete(&name) {
-                let mut obj = BTreeMap::new();
-                obj.insert("deleted".into(), JsonValue::Bool(true));
-                write_json(&mut writer, 200, "OK", &JsonValue::Object(obj));
-            } else {
-                write_error(&mut writer, 404, "Not Found", "Filter not found.");
+
+        let want_close = match conn_hdr.as_deref() {
+            Some(c) if c.eq_ignore_ascii_case("close") => true,
+            Some(c) if c.eq_ignore_ascii_case("keep-alive") => false,
+            _ => version.eq_ignore_ascii_case("HTTP/1.0"),
+        };
+
+        let cors_hdr = build_cors_headers(origin.as_deref(), &options.cors_allowed_origins);
+
+        if is_chunked && content_length > 0 {
+            // Read body only if present
+        }
+        let body_bytes = if is_chunked {
+            match read_chunked_body(&mut reader, options.max_body_bytes) {
+                BodyReadResult::Ok(b) => b,
+                BodyReadResult::TooLarge => {
+                    store.inc_dropped_oversized();
+                    write_error_ext(
+                        &mut writer,
+                        413,
+                        "Payload Too Large",
+                        "Request body exceeds max_body_bytes.",
+                        &cors_hdr,
+                        true,
+                    );
+                    return;
+                }
+                BodyReadResult::IoErr => return,
+            }
+        } else if content_length > options.max_body_bytes {
+            store.inc_dropped_oversized();
+            write_error_ext(
+                &mut writer,
+                413,
+                "Payload Too Large",
+                "Request Content-Length exceeds max_body_bytes.",
+                &cors_hdr,
+                true,
+            );
+            return;
+        } else if content_length > 0 {
+            let mut b = vec![0u8; content_length];
+            if reader.read_exact(&mut b).is_err() {
+                return;
+            }
+            b
+        } else {
+            Vec::new()
+        };
+
+        let (path, query_str) = match raw_target.split_once('?') {
+            Some((p, q)) => (p, q),
+            None => (raw_target.as_str(), ""),
+        };
+        let query = parse_query_params(query_str);
+
+        if method == "OPTIONS" {
+            write_response_ext(&mut writer, 204, "No Content", "text/plain", b"", &cors_hdr, want_close);
+            if want_close {
+                return;
+            }
+            continue;
+        }
+
+        let is_protected = path.starts_with("/api/") || path == "/v1/logs" || path == "/metrics";
+        if let Some(ref expected) = options.api_token {
+            if !expected.trim().is_empty() && is_protected {
+                let candidate = extract_token(
+                    auth_header.as_deref(),
+                    x_token_header.as_deref(),
+                    query.get("token").map(|s| s.as_str()),
+                );
+                let ok = candidate
+                    .map(|c| constant_time_eq(expected.as_bytes(), c.as_bytes()))
+                    .unwrap_or(false);
+                if !ok {
+                    write_error_ext(
+                        &mut writer,
+                        401,
+                        "Unauthorized",
+                        "Unauthorized: valid Bearer or X-LogForge-Token required.",
+                        &cors_hdr,
+                        true,
+                    );
+                    return;
+                }
             }
         }
-        ("POST", "/api/ingest") => {
-            let events = parse_payload(&body_str);
-            if events.is_empty() {
-                write_error(&mut writer, 400, "Bad Request", "No valid events found in payload.");
-            } else {
-                let added = store.append_batch(events);
+
+        if method == "GET" && path == "/api/stream" {
+            serve_sse(&mut writer, &store, &query, &stop, &cors_hdr);
+            return;
+        }
+
+        let body_str = String::from_utf8_lossy(&body_bytes);
+
+        match (method.as_str(), path) {
+            ("GET", "/") => {
+                write_response_ext(
+                    &mut writer,
+                    200,
+                    "OK",
+                    "text/html; charset=utf-8",
+                    INDEX_HTML.as_bytes(),
+                    &cors_hdr,
+                    want_close,
+                );
+            }
+            ("GET", "/api/health") => {
+                let snap = store.snapshot();
+                let metrics = compute_metrics(&snap);
+                let err_c = metrics.level_counts.get("Error").copied().unwrap_or(0)
+                    + metrics.level_counts.get("Fatal").copied().unwrap_or(0);
+                let warn_c = metrics.level_counts.get("Warn").copied().unwrap_or(0);
+
                 let mut obj = BTreeMap::new();
-                obj.insert("ingested".into(), JsonValue::Int(added.len() as i64));
+                obj.insert("status".into(), JsonValue::Str("ok".into()));
+                obj.insert("engine".into(), JsonValue::Str("Rust".into()));
+                obj.insert("count".into(), JsonValue::Int(store.count() as i64));
+                obj.insert("capacity".into(), JsonValue::Int(store.capacity() as i64));
+                obj.insert("totalIngested".into(), JsonValue::Int(store.total_ingested() as i64));
                 obj.insert("latestSeq".into(), JsonValue::Int(store.latest_sequence_id() as i64));
-                write_json(&mut writer, 200, "OK", &JsonValue::Object(obj));
+                obj.insert("errorCount".into(), JsonValue::Int(err_c as i64));
+                obj.insert("warnCount".into(), JsonValue::Int(warn_c as i64));
+                obj.insert("p95ElapsedMs".into(), JsonValue::Float(metrics.p95_elapsed_ms));
+                obj.insert("droppedOversized".into(), JsonValue::Int(store.dropped_oversized() as i64));
+                obj.insert("droppedConnections".into(), JsonValue::Int(store.dropped_connections() as i64));
+                obj.insert("droppedParseErrors".into(), JsonValue::Int(store.dropped_parse_errors() as i64));
+                obj.insert("activeTcp".into(), JsonValue::Int(store.active_tcp_connections()));
+                obj.insert("activeHttp".into(), JsonValue::Int(store.active_http_connections()));
+                obj.insert("activeSse".into(), JsonValue::Int(store.active_sse_connections()));
+                obj.insert("walBytesWritten".into(), JsonValue::Int(store.wal_bytes_written() as i64));
+                obj.insert("walCorruptLinesSkipped".into(), JsonValue::Int(store.wal_corrupt_lines_skipped() as i64));
+                obj.insert("uptimeSeconds".into(), JsonValue::Float((store.uptime_seconds() * 100.0).round() / 100.0));
+                obj.insert(
+                    "authRequired".into(),
+                    JsonValue::Bool(options.api_token.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false)),
+                );
+                obj.insert("tlsEnabled".into(), JsonValue::Bool(false));
+                obj.insert(
+                    "tcpPort".into(),
+                    tcp_port.map(|p| JsonValue::Int(p as i64)).unwrap_or(JsonValue::Null),
+                );
+                obj.insert(
+                    "udpPort".into(),
+                    udp_port.map(|p| JsonValue::Int(p as i64)).unwrap_or(JsonValue::Null),
+                );
+                obj.insert("webUrl".into(), JsonValue::Str(web_url.to_string()));
+                write_json_ext(&mut writer, 200, "OK", &JsonValue::Object(obj), &cors_hdr, want_close);
             }
-        }
-        ("POST", "/v1/logs") => match parse_otlp_json(&body_str) {
-            Ok(events) => {
-                let added = store.append_batch(events);
+            ("GET", "/metrics") => {
+                let prom = format_prometheus_metrics(&store);
+                write_response_ext(
+                    &mut writer,
+                    200,
+                    "OK",
+                    "text/plain; version=0.0.4; charset=utf-8",
+                    prom.as_bytes(),
+                    &cors_hdr,
+                    want_close,
+                );
+            }
+            ("GET", "/api/metrics") => {
+                let filter = build_filter(&query);
+                let filtered = filter_events(&store.snapshot(), &filter);
+                let metrics = compute_metrics(&filtered);
+                write_json_ext(&mut writer, 200, "OK", &metrics.to_json_value(), &cors_hdr, want_close);
+            }
+            ("GET", "/api/events") => {
+                let filter = build_filter(&query);
+                let after_seq = query.get("afterSeq").and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+                let limit = query
+                    .get("limit")
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .filter(|&n| n > 0)
+                    .map(|n| n.min(100_000))
+                    .unwrap_or(50_000);
+
+                let source = if after_seq > 0 {
+                    store.events_after(after_seq, None)
+                } else {
+                    store.snapshot()
+                };
+                let filtered = filter_events(&source, &filter);
+                let filtered_count = filtered.len();
+                let start = filtered_count.saturating_sub(limit);
+                let sliced = &filtered[start..];
+
                 let mut obj = BTreeMap::new();
-                obj.insert("ingested".into(), JsonValue::Int(added.len() as i64));
                 obj.insert("latestSeq".into(), JsonValue::Int(store.latest_sequence_id() as i64));
-                write_json(&mut writer, 200, "OK", &JsonValue::Object(obj));
+                obj.insert("totalCount".into(), JsonValue::Int(store.count() as i64));
+                obj.insert("filteredCount".into(), JsonValue::Int(filtered_count as i64));
+                obj.insert(
+                    "events".into(),
+                    JsonValue::Array(sliced.iter().map(|e| e.to_json_value()).collect()),
+                );
+                write_json_ext(&mut writer, 200, "OK", &JsonValue::Object(obj), &cors_hdr, want_close);
             }
-            Err(e) => write_error(&mut writer, 400, "Bad Request", &e),
-        },
-        ("GET", "/api/artifacts/file") => {
-            let seq = query.get("seq").and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-            let idx = query.get("index").and_then(|s| s.parse::<usize>().ok());
-            match (store.get_by_sequence_id(seq), idx) {
-                (Some(evt), Some(i)) if i < evt.artifacts.len() => {
-                    let art = &evt.artifacts[i];
-                    let p = Path::new(&art.path);
-                    if !p.is_file() {
-                        write_error(&mut writer, 404, "Not Found", "Artifact file missing on disk.");
-                    } else if let Ok(bytes) = fs::read(p) {
-                        let mime = art
-                            .mime_type
-                            .as_deref()
-                            .unwrap_or_else(|| LogArtifact::infer_mime_type(&art.kind, &art.path));
-                        write_response(&mut writer, 200, "OK", mime, &bytes);
-                    } else {
-                        write_error(&mut writer, 500, "Internal Server Error", "Failed to read artifact.");
+            ("GET", "/api/groups") => {
+                let filter = build_filter(&query);
+                let events = filter_events(&store.snapshot(), &filter);
+                let tree = build_machine_run_tree(&events);
+                let stages = summarize_groups(&events, GroupByMode::Stage);
+                let metrics = compute_metrics(&events);
+
+                let mut obj = BTreeMap::new();
+                obj.insert(
+                    "machines".into(),
+                    JsonValue::Array(tree.iter().map(|m| m.to_json_value()).collect()),
+                );
+                obj.insert(
+                    "stages".into(),
+                    JsonValue::Array(stages.iter().map(|s| s.to_json_value()).collect()),
+                );
+                obj.insert(
+                    "loggers".into(),
+                    metrics.to_json_value().get_ci("topLoggers").cloned().unwrap_or(JsonValue::Array(vec![])),
+                );
+                write_json_ext(&mut writer, 200, "OK", &JsonValue::Object(obj), &cors_hdr, want_close);
+            }
+            ("GET", "/api/filters") => {
+                let all = filter_store.get_all();
+                let arr = JsonValue::Array(all.iter().map(|f| f.to_json_value()).collect());
+                write_json_ext(&mut writer, 200, "OK", &arr, &cors_hdr, want_close);
+            }
+            ("POST", "/api/filters") => {
+                match parse_json(&body_str).ok().and_then(|v| SavedFilter::from_json_value(&v)) {
+                    Some(sf) => {
+                        let json_val = sf.to_json_value();
+                        filter_store.save(sf);
+                        write_json_ext(&mut writer, 200, "OK", &json_val, &cors_hdr, want_close);
+                    }
+                    None => write_error_ext(&mut writer, 400, "Bad Request", "Filter name is required.", &cors_hdr, want_close),
+                }
+            }
+            ("DELETE", p) if p.starts_with("/api/filters/") => {
+                let encoded = &p["/api/filters/".len()..];
+                let name = url_decode(encoded);
+                if filter_store.delete(&name) {
+                    let mut obj = BTreeMap::new();
+                    obj.insert("deleted".into(), JsonValue::Bool(true));
+                    write_json_ext(&mut writer, 200, "OK", &JsonValue::Object(obj), &cors_hdr, want_close);
+                } else {
+                    write_error_ext(&mut writer, 404, "Not Found", "Filter not found.", &cors_hdr, want_close);
+                }
+            }
+            ("POST", "/api/ingest") => {
+                let events = parse_payload(&body_str);
+                if events.is_empty() {
+                    store.inc_dropped_parse_errors();
+                    write_error_ext(&mut writer, 400, "Bad Request", "No valid events found in payload.", &cors_hdr, want_close);
+                } else {
+                    let added = store.append_batch(events);
+                    let mut obj = BTreeMap::new();
+                    obj.insert("ingested".into(), JsonValue::Int(added.len() as i64));
+                    obj.insert("latestSeq".into(), JsonValue::Int(store.latest_sequence_id() as i64));
+                    write_json_ext(&mut writer, 200, "OK", &JsonValue::Object(obj), &cors_hdr, want_close);
+                }
+            }
+            ("POST", "/v1/logs") => {
+                let ct_lower = content_type.to_ascii_lowercase();
+                let parsed = if ct_lower.contains("protobuf") || ct_lower.contains("octet-stream") {
+                    parse_otlp_protobuf(&body_bytes)
+                } else {
+                    parse_otlp_json(&body_str)
+                };
+                match parsed {
+                    Ok(events) => {
+                        let added = store.append_batch(events);
+                        let mut obj = BTreeMap::new();
+                        obj.insert("ingested".into(), JsonValue::Int(added.len() as i64));
+                        obj.insert("latestSeq".into(), JsonValue::Int(store.latest_sequence_id() as i64));
+                        write_json_ext(&mut writer, 200, "OK", &JsonValue::Object(obj), &cors_hdr, want_close);
+                    }
+                    Err(e) => {
+                        store.inc_dropped_parse_errors();
+                        write_error_ext(&mut writer, 400, "Bad Request", &e, &cors_hdr, want_close);
                     }
                 }
-                _ => write_error(&mut writer, 404, "Not Found", "Artifact not found."),
             }
-        }
-        ("POST", "/api/artifacts/open") => {
-            let seq = query.get("seq").and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-            let idx = query.get("index").and_then(|s| s.parse::<usize>().ok());
-            match (store.get_by_sequence_id(seq), idx) {
-                (Some(evt), Some(i)) if i < evt.artifacts.len() => {
-                    let res = open_artifact(&evt.artifacts[i]);
-                    write_json(&mut writer, 200, "OK", &res.to_json_value());
+            ("GET", "/api/artifacts/file") => {
+                let seq = query.get("seq").and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+                let idx = query.get("index").and_then(|s| s.parse::<usize>().ok());
+                match (store.get_by_sequence_id(seq), idx) {
+                    (Some(evt), Some(i)) if i < evt.artifacts.len() => {
+                        let art = &evt.artifacts[i];
+                        match options.artifact_policy.validate_local_file(&art.path) {
+                            Ok(canon) => {
+                                if let Ok(bytes) = fs::read(&canon) {
+                                    let mime = art
+                                        .mime_type
+                                        .as_deref()
+                                        .unwrap_or_else(|| LogArtifact::infer_mime_type(&art.kind, &art.path));
+                                    write_response_ext(&mut writer, 200, "OK", mime, &bytes, &cors_hdr, want_close);
+                                } else {
+                                    write_error_ext(&mut writer, 500, "Internal Server Error", "Failed to read artifact.", &cors_hdr, want_close);
+                                }
+                            }
+                            Err((ArtifactValidationError::NotFound, msg)) => {
+                                write_error_ext(&mut writer, 404, "Not Found", &msg, &cors_hdr, want_close);
+                            }
+                            Err((_, msg)) => {
+                                write_error_ext(&mut writer, 403, "Forbidden", &msg, &cors_hdr, want_close);
+                            }
+                        }
+                    }
+                    _ => write_error_ext(&mut writer, 404, "Not Found", "Artifact not found.", &cors_hdr, want_close),
                 }
-                _ => write_error(&mut writer, 404, "Not Found", "Artifact not found."),
             }
+            ("POST", "/api/artifacts/open") => {
+                let seq = query.get("seq").and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+                let idx = query.get("index").and_then(|s| s.parse::<usize>().ok());
+                match (store.get_by_sequence_id(seq), idx) {
+                    (Some(evt), Some(i)) if i < evt.artifacts.len() => {
+                        let art = &evt.artifacts[i];
+                        let is_url = art.kind == LogArtifact::KIND_URL
+                            || art.path.starts_with("http://")
+                            || art.path.starts_with("https://");
+                        if !is_url {
+                            if let Err((kind, msg)) = options.artifact_policy.validate_local_file(&art.path) {
+                                if kind != ArtifactValidationError::NotFound {
+                                    write_error_ext(&mut writer, 403, "Forbidden", &msg, &cors_hdr, want_close);
+                                    if want_close {
+                                        return;
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+                        let res = open_artifact_with_policy(art, &options.artifact_policy);
+                        write_json_ext(&mut writer, 200, "OK", &res.to_json_value(), &cors_hdr, want_close);
+                    }
+                    _ => write_error_ext(&mut writer, 404, "Not Found", "Artifact not found.", &cors_hdr, want_close),
+                }
+            }
+            ("POST", "/api/demo") => {
+                let added = emit_demo_burst(&store, None);
+                let mut obj = BTreeMap::new();
+                obj.insert("emitted".into(), JsonValue::Int(added.len() as i64));
+                obj.insert("latestSeq".into(), JsonValue::Int(store.latest_sequence_id() as i64));
+                write_json_ext(&mut writer, 200, "OK", &JsonValue::Object(obj), &cors_hdr, want_close);
+            }
+            ("POST", "/api/clear") => {
+                store.clear();
+                let mut obj = BTreeMap::new();
+                obj.insert("cleared".into(), JsonValue::Bool(true));
+                obj.insert("latestSeq".into(), JsonValue::Int(store.latest_sequence_id() as i64));
+                write_json_ext(&mut writer, 200, "OK", &JsonValue::Object(obj), &cors_hdr, want_close);
+            }
+            ("GET", "/api/export") => {
+                let filter = build_filter(&query);
+                let ndjson = store.export_ndjson(Some(&filter));
+                let conn_str = if want_close { "close" } else { "keep-alive" };
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson; charset=utf-8\r\nContent-Disposition: attachment; filename=\"logforge-export.ndjson\"\r\n{cors_hdr}Connection: {conn_str}\r\nContent-Length: {}\r\n\r\n",
+                    ndjson.len()
+                );
+                let _ = writer.write_all(header.as_bytes());
+                let _ = writer.write_all(ndjson.as_bytes());
+                let _ = writer.flush();
+            }
+            _ => write_error_ext(&mut writer, 404, "Not Found", "Unknown endpoint.", &cors_hdr, want_close),
         }
-        ("POST", "/api/demo") => {
-            let added = emit_demo_burst(&store, None);
-            let mut obj = BTreeMap::new();
-            obj.insert("emitted".into(), JsonValue::Int(added.len() as i64));
-            obj.insert("latestSeq".into(), JsonValue::Int(store.latest_sequence_id() as i64));
-            write_json(&mut writer, 200, "OK", &JsonValue::Object(obj));
+
+        if want_close {
+            return;
         }
-        ("POST", "/api/clear") => {
-            store.clear();
-            let mut obj = BTreeMap::new();
-            obj.insert("cleared".into(), JsonValue::Bool(true));
-            obj.insert("latestSeq".into(), JsonValue::Int(store.latest_sequence_id() as i64));
-            write_json(&mut writer, 200, "OK", &JsonValue::Object(obj));
-        }
-        ("GET", "/api/export") => {
-            let filter = build_filter(&query);
-            let ndjson = store.export_ndjson(Some(&filter));
-            let headers = "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson; charset=utf-8\r\nContent-Disposition: attachment; filename=\"logforge-export.ndjson\"\r\nConnection: close\r\nContent-Length: ";
-            let _ = writer.write_all(format!("{headers}{}\r\n\r\n", ndjson.len()).as_bytes());
-            let _ = writer.write_all(ndjson.as_bytes());
-            let _ = writer.flush();
-        }
-        _ => write_error(&mut writer, 404, "Not Found", "Unknown endpoint."),
+    }
+}
+
+fn format_prometheus_metrics(store: &LogEventStore) -> String {
+    let snap = store.snapshot();
+    let metrics = compute_metrics(&snap);
+    let mut s = String::with_capacity(1024);
+    s.push_str("# HELP logforge_events_ingested_total Total log events ingested since collector start.\n");
+    s.push_str("# TYPE logforge_events_ingested_total counter\n");
+    s.push_str(&format!("logforge_events_ingested_total {}\n", store.total_ingested()));
+    s.push_str("# HELP logforge_events_stored Current events held in the bounded ring buffer.\n");
+    s.push_str("# TYPE logforge_events_stored gauge\n");
+    s.push_str(&format!("logforge_events_stored {}\n", store.count()));
+    s.push_str("# HELP logforge_store_capacity Maximum ring buffer event capacity.\n");
+    s.push_str("# TYPE logforge_store_capacity gauge\n");
+    s.push_str(&format!("logforge_store_capacity {}\n", store.capacity()));
+    s.push_str("# HELP logforge_events_dropped_total Dropped events/connections grouped by reason.\n");
+    s.push_str("# TYPE logforge_events_dropped_total counter\n");
+    s.push_str(&format!("logforge_events_dropped_total{{reason=\"oversized\"}} {}\n", store.dropped_oversized()));
+    s.push_str(&format!("logforge_events_dropped_total{{reason=\"connection_limit\"}} {}\n", store.dropped_connections()));
+    s.push_str(&format!("logforge_events_dropped_total{{reason=\"parse_error\"}} {}\n", store.dropped_parse_errors()));
+    s.push_str("# HELP logforge_events_by_severity Current stored events by severity.\n");
+    s.push_str("# TYPE logforge_events_by_severity gauge\n");
+    for sev in ["Trace", "Debug", "Info", "Warn", "Error", "Fatal"] {
+        let c = metrics.level_counts.get(sev).copied().unwrap_or(0);
+        s.push_str(&format!("logforge_events_by_severity{{severity=\"{sev}\"}} {c}\n"));
+    }
+    s.push_str("# HELP logforge_active_connections Active connections by protocol.\n");
+    s.push_str("# TYPE logforge_active_connections gauge\n");
+    s.push_str(&format!("logforge_active_connections{{protocol=\"tcp\"}} {}\n", store.active_tcp_connections()));
+    s.push_str(&format!("logforge_active_connections{{protocol=\"http\"}} {}\n", store.active_http_connections()));
+    s.push_str(&format!("logforge_active_connections{{protocol=\"sse\"}} {}\n", store.active_sse_connections()));
+    s.push_str("# HELP logforge_wal_bytes_written_total Total bytes appended to disk WAL.\n");
+    s.push_str("# TYPE logforge_wal_bytes_written_total counter\n");
+    s.push_str(&format!("logforge_wal_bytes_written_total {}\n", store.wal_bytes_written()));
+    s.push_str("# HELP logforge_uptime_seconds Process uptime in seconds.\n");
+    s.push_str("# TYPE logforge_uptime_seconds gauge\n");
+    s.push_str(&format!("logforge_uptime_seconds {:.3}\n", store.uptime_seconds()));
+    s
+}
+
+struct SseGuard<'a>(&'a LogEventStore);
+impl<'a> Drop for SseGuard<'a> {
+    fn drop(&mut self) {
+        self.0.dec_active_sse();
     }
 }
 
@@ -360,8 +738,14 @@ fn serve_sse(
     store: &LogEventStore,
     query: &BTreeMap<String, String>,
     stop: &Arc<AtomicBool>,
+    cors_hdr: &str,
 ) {
-    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n: connected\n\n";
+    store.inc_active_sse();
+    let _guard = SseGuard(store);
+
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\n{cors_hdr}Connection: keep-alive\r\n\r\n: connected\n\n"
+    );
     if writer.write_all(head.as_bytes()).is_err() || writer.flush().is_err() {
         return;
     }
@@ -401,24 +785,113 @@ fn serve_sse(
     }
 }
 
-fn write_json(writer: &mut TcpStream, code: u16, reason: &str, val: &JsonValue) {
-    let s = val.to_json_string();
-    write_response(writer, code, reason, "application/json; charset=utf-8", s.as_bytes());
+fn build_cors_headers(origin: Option<&str>, allowed: &[String]) -> String {
+    let orig = match origin {
+        Some(o) if !allowed.is_empty() => o,
+        _ => return String::new(),
+    };
+    let mut matched = false;
+    let mut wildcard = false;
+    for a in allowed {
+        if a == "*" {
+            matched = true;
+            wildcard = true;
+            break;
+        }
+        if a.trim_end_matches('/').eq_ignore_ascii_case(orig.trim_end_matches('/')) {
+            matched = true;
+            break;
+        }
+    }
+    if !matched {
+        return String::new();
+    }
+    let val = if wildcard { "*" } else { orig };
+    format!(
+        "Access-Control-Allow-Origin: {val}\r\nAccess-Control-Allow-Headers: Authorization, Content-Type, X-LogForge-Token\r\nAccess-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nVary: Origin\r\n"
+    )
 }
 
-fn write_error(writer: &mut TcpStream, code: u16, reason: &str, message: &str) {
+fn extract_token<'a>(
+    auth_header: Option<&'a str>,
+    x_token: Option<&'a str>,
+    q_token: Option<&'a str>,
+) -> Option<&'a str> {
+    if let Some(a) = auth_header {
+        if a.len() >= 7 && a[..7].eq_ignore_ascii_case("Bearer ") {
+            return Some(a[7..].trim());
+        }
+    }
+    if let Some(x) = x_token {
+        if !x.trim().is_empty() {
+            return Some(x.trim());
+        }
+    }
+    q_token.map(|q| q.trim()).filter(|q| !q.is_empty())
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let max_len = a.len().max(b.len());
+    let mut diff = a.len() ^ b.len();
+    for i in 0..max_len {
+        let ba = *a.get(i).unwrap_or(&0);
+        let bb = *b.get(i).unwrap_or(&0);
+        diff |= (ba ^ bb) as usize;
+    }
+    diff == 0
+}
+
+fn write_json_ext(
+    writer: &mut TcpStream,
+    code: u16,
+    reason: &str,
+    val: &JsonValue,
+    cors_hdr: &str,
+    close: bool,
+) {
+    let s = val.to_json_string();
+    write_response_ext(
+        writer,
+        code,
+        reason,
+        "application/json; charset=utf-8",
+        s.as_bytes(),
+        cors_hdr,
+        close,
+    );
+}
+
+fn write_error_ext(
+    writer: &mut TcpStream,
+    code: u16,
+    reason: &str,
+    message: &str,
+    cors_hdr: &str,
+    close: bool,
+) {
     let mut obj = BTreeMap::new();
     obj.insert("error".into(), JsonValue::Str(message.to_string()));
-    write_json(writer, code, reason, &JsonValue::Object(obj));
+    write_json_ext(writer, code, reason, &JsonValue::Object(obj), cors_hdr, close);
 }
 
-fn write_response(writer: &mut TcpStream, code: u16, reason: &str, content_type: &str, body: &[u8]) {
+fn write_response_ext(
+    writer: &mut TcpStream,
+    code: u16,
+    reason: &str,
+    content_type: &str,
+    body: &[u8],
+    cors_hdr: &str,
+    close: bool,
+) {
+    let conn = if close { "close" } else { "keep-alive" };
     let header = format!(
-        "HTTP/1.1 {code} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {code} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{cors_hdr}Connection: {conn}\r\n\r\n",
         body.len()
     );
     let _ = writer.write_all(header.as_bytes());
-    let _ = writer.write_all(body);
+    if !body.is_empty() {
+        let _ = writer.write_all(body);
+    }
     let _ = writer.flush();
 }
 

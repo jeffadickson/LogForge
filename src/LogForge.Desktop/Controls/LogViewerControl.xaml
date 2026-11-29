@@ -43,7 +43,9 @@
                 <Border x:Name="StatusBadge" Background="#064E3B" CornerRadius="10" Padding="8,2" VerticalAlignment="Center" Margin="0,0,8,0">
                     <TextBlock x:Name="StatusBadgeText" Text="LIVE" FontSize="11" FontWeight="Bold" Foreground="#6EE7B7"/>
                 </Border>
-                <TextBlock x:Name="CountsText" Text="0 events" Foreground="#94A3B8" VerticalAlignment="Center" Margin="4,0,12,0" FontFamily="Consolas"/>
+                <TextBlock x:Name="CountsText" Text="0 events" Foreground="#94A3B8" VerticalAlignment="Center" Margin="4,0,10,0" FontFamily="Consolas"/>
+                <TextBlock x:Name="ErrorRateText" Text="0% err" Foreground="#FCA5A5" VerticalAlignment="Center" Margin="4,0,10,0" FontFamily="Consolas" FontSize="11"/>
+                <TextBlock x:Name="P95Text" Text="P95 -" Foreground="#7DD3FC" VerticalAlignment="Center" Margin="4,0,12,0" FontFamily="Consolas" FontSize="11"/>
 
                 <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
                     <ToggleButton x:Name="FollowToggle" Content="Follow: ON" IsChecked="True" Checked="OnFollowChanged" Unchecked="OnFollowChanged"/>
@@ -79,7 +81,7 @@
 
                 <TextBox x:Name="QueryBox" Grid.Column="1" Margin="8,0" Padding="6,4" Background="#090E1A" Foreground="#E2E8F0"
                          BorderBrush="#263248" FontFamily="Consolas" TextChanged="OnQueryTextChanged"
-                         ToolTip="e.g. ClipNumber=42 ElapsedMs&gt;500 has:screenshot level&gt;=warn"/>
+                         ToolTip="Syntax: ClipNumber=42 ElapsedMs&gt;500 OR level&gt;=warn regex:/timeout/i SupplyVoltage&gt;3000mV has:quantity kind:si.voltage -Logger~Health"/>
 
                 <ComboBox x:Name="GroupCombo" Grid.Column="2" Width="140" Margin="4,0" SelectionChanged="OnGroupComboChanged">
                     <ComboBoxItem Content="Group: Flat" Tag="None" IsSelected="True"/>
@@ -118,15 +120,26 @@
 
             <GridSplitter Grid.Column="1" Width="4" HorizontalAlignment="Stretch" Background="#1E293B"/>
 
-            <!-- Events Grid + Inspector -->
+            <!-- Events Grid + Sparkline + Inspector -->
             <Grid Grid.Column="2">
                 <Grid.RowDefinitions>
+                    <RowDefinition Height="36"/>
                     <RowDefinition Height="*" MinHeight="140"/>
                     <RowDefinition Height="4"/>
-                    <RowDefinition Height="240" MinHeight="120"/>
+                    <RowDefinition Height="260" MinHeight="140"/>
                 </Grid.RowDefinitions>
 
-                <DataGrid x:Name="EventsGrid" Grid.Row="0" AutoGenerateColumns="False" IsReadOnly="True"
+                <!-- Live Activity Sparkline Bar -->
+                <Border Grid.Row="0" Background="#0F172A" BorderBrush="#1E293B" BorderThickness="0,0,0,1" Padding="10,4">
+                    <DockPanel>
+                        <TextBlock DockPanel.Dock="Left" Text="ACTIVITY" FontSize="10" FontWeight="Bold" Foreground="#64748B" VerticalAlignment="Center" Margin="0,0,10,0"/>
+                        <TextBlock DockPanel.Dock="Right" Text="Tip: OR | regex:/.../i | SupplyVoltage&gt;3000mV | has:quantity | kind:si.voltage"
+                                   FontSize="10.5" FontFamily="Consolas" Foreground="#64748B" VerticalAlignment="Center" Margin="10,0,0,0"/>
+                        <Canvas x:Name="SparklineCanvas" Height="26" SizeChanged="OnSparklineSizeChanged" ClipToBounds="True"/>
+                    </DockPanel>
+                </Border>
+
+                <DataGrid x:Name="EventsGrid" Grid.Row="1" AutoGenerateColumns="False" IsReadOnly="True"
                           Background="#0B1120" Foreground="#E2E8F0" RowBackground="#0B1120" AlternatingRowBackground="#0F172A"
                           GridLinesVisibility="Horizontal" HorizontalGridLinesBrush="#1E293B"
                           HeadersVisibility="Column" SelectionMode="Single"
@@ -164,49 +177,65 @@
                     </DataGrid.Columns>
                 </DataGrid>
 
-                <GridSplitter Grid.Row="1" Height="4" HorizontalAlignment="Stretch" Background="#1E293B"/>
+                <GridSplitter Grid.Row="2" Height="4" HorizontalAlignment="Stretch" Background="#1E293B"/>
 
-                <!-- Inspector -->
-                <Grid Grid.Row="2" Background="#111827" Margin="0">
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="1.2*"/>
-                        <ColumnDefinition Width="1*"/>
-                        <ColumnDefinition Width="330"/>
-                    </Grid.ColumnDefinitions>
-
-                    <DockPanel Grid.Column="0" Margin="8">
-                        <TextBlock DockPanel.Dock="Top" Text="MESSAGE &amp; EXCEPTION" FontSize="11" FontWeight="Bold" Foreground="#94A3B8" Margin="0,0,0,4"/>
-                        <TextBox x:Name="InspectorMessage" IsReadOnly="True" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto"
-                                 Background="#090E1A" Foreground="#E2E8F0" BorderBrush="#1E293B" FontFamily="Consolas" Padding="6"/>
-                    </DockPanel>
-
-                    <DockPanel Grid.Column="1" Margin="8">
-                        <TextBlock DockPanel.Dock="Top" Text="STRUCTURED PROPERTIES" FontSize="11" FontWeight="Bold" Foreground="#94A3B8" Margin="0,0,0,4"/>
-                        <DataGrid x:Name="PropsGrid" AutoGenerateColumns="False" IsReadOnly="True"
-                                  Background="#090E1A" Foreground="#E2E8F0" RowBackground="#090E1A" AlternatingRowBackground="#0F172A"
-                                  HeadersVisibility="Column" GridLinesVisibility="Horizontal" HorizontalGridLinesBrush="#1E293B">
-                            <DataGrid.Columns>
-                                <DataGridTextColumn Header="Key" Binding="{Binding Key}" Width="130"/>
-                                <DataGridTextColumn Header="Value" Binding="{Binding Value}" Width="*"/>
-                            </DataGrid.Columns>
-                        </DataGrid>
-                    </DockPanel>
-
-                    <DockPanel Grid.Column="2" Margin="8">
-                        <TextBlock DockPanel.Dock="Top" Text="SCREENSHOTS &amp; TRACES" FontSize="11" FontWeight="Bold" Foreground="#94A3B8" Margin="0,0,0,4"/>
-                        <StackPanel DockPanel.Dock="Bottom" Orientation="Horizontal" Margin="0,6,0,0">
-                            <Button x:Name="BtnOpenScreenshot" Content="Open Screenshot" Click="OnOpenScreenshotClick" IsEnabled="False"/>
-                            <Button x:Name="BtnOpenTrace" Content="Open Playwright Trace" Click="OnOpenTraceClick" IsEnabled="False"/>
-                        </StackPanel>
-                        <Border Background="#090E1A" BorderBrush="#1E293B" BorderThickness="1" CornerRadius="4">
-                            <Grid>
-                                <Image x:Name="ScreenshotPreview" Stretch="Uniform" Margin="4"/>
-                                <TextBlock x:Name="NoPreviewText" Text="No screenshot attached" Foreground="#64748B"
-                                           HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                            </Grid>
-                        </Border>
-                    </DockPanel>
-                </Grid>
+                <!-- Tabbed Inspector -->
+                <TabControl x:Name="InspectorTabs" Grid.Row="3" Background="#111827" BorderBrush="#1E293B" Foreground="#E2E8F0">
+                    <TabItem Header="Overview">
+                        <Grid Background="#111827">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="1.2*"/>
+                                <ColumnDefinition Width="1*"/>
+                            </Grid.ColumnDefinitions>
+                            <DockPanel Grid.Column="0" Margin="8">
+                                <TextBlock DockPanel.Dock="Top" Text="MESSAGE &amp; EXCEPTION" FontSize="11" FontWeight="Bold" Foreground="#94A3B8" Margin="0,0,0,4"/>
+                                <TextBox x:Name="InspectorMessage" IsReadOnly="True" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto"
+                                         Background="#090E1A" Foreground="#E2E8F0" BorderBrush="#1E293B" FontFamily="Consolas" Padding="6"/>
+                            </DockPanel>
+                            <DockPanel Grid.Column="1" Margin="8">
+                                <TextBlock DockPanel.Dock="Top" Text="QUANTITIES &amp; SUMMARY" FontSize="11" FontWeight="Bold" Foreground="#94A3B8" Margin="0,0,0,4"/>
+                                <TextBox x:Name="InspectorSummaryBox" IsReadOnly="True" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto"
+                                         Background="#090E1A" Foreground="#7DD3FC" BorderBrush="#1E293B" FontFamily="Consolas" Padding="6"/>
+                            </DockPanel>
+                        </Grid>
+                    </TabItem>
+                    <TabItem Header="Properties">
+                        <DockPanel Background="#111827" Margin="8">
+                            <DataGrid x:Name="PropsGrid" AutoGenerateColumns="False" IsReadOnly="True"
+                                      Background="#090E1A" Foreground="#E2E8F0" RowBackground="#090E1A" AlternatingRowBackground="#0F172A"
+                                      HeadersVisibility="Column" GridLinesVisibility="Horizontal" HorizontalGridLinesBrush="#1E293B">
+                                <DataGrid.Columns>
+                                    <DataGridTextColumn Header="Key" Binding="{Binding Key}" Width="160"/>
+                                    <DataGridTextColumn Header="Value" Binding="{Binding Value}" Width="*"/>
+                                </DataGrid.Columns>
+                            </DataGrid>
+                        </DockPanel>
+                    </TabItem>
+                    <TabItem Header="Artifacts">
+                        <DockPanel Background="#111827" Margin="8">
+                            <StackPanel DockPanel.Dock="Bottom" Orientation="Horizontal" Margin="0,6,0,0">
+                                <Button x:Name="BtnOpenScreenshot" Content="Open Screenshot" Click="OnOpenScreenshotClick" IsEnabled="False"/>
+                                <Button x:Name="BtnOpenTrace" Content="Open Playwright Trace" Click="OnOpenTraceClick" IsEnabled="False"/>
+                            </StackPanel>
+                            <Border Background="#090E1A" BorderBrush="#1E293B" BorderThickness="1" CornerRadius="4">
+                                <Grid>
+                                    <Image x:Name="ScreenshotPreview" Stretch="Uniform" Margin="4"/>
+                                    <TextBlock x:Name="NoPreviewText" Text="No screenshot attached" Foreground="#64748B"
+                                               HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                </Grid>
+                            </Border>
+                        </DockPanel>
+                    </TabItem>
+                    <TabItem Header="Raw JSON">
+                        <DockPanel Background="#111827" Margin="8">
+                            <StackPanel DockPanel.Dock="Top" Orientation="Horizontal" Margin="0,0,0,6">
+                                <Button Content="Copy JSON" Click="OnCopyJsonClick"/>
+                            </StackPanel>
+                            <TextBox x:Name="RawJsonBox" IsReadOnly="True" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto"
+                                     Background="#090E1A" Foreground="#E2E8F0" BorderBrush="#1E293B" FontFamily="Consolas" Padding="6"/>
+                        </DockPanel>
+                    </TabItem>
+                </TabControl>
             </Grid>
         </Grid>
 

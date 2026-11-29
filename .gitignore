@@ -1,4 +1,6 @@
 bin/
+!rust/logforge-viewer/src/bin/
+!rust/logforge-viewer/src/bin/**
 obj/
 .vs/
 *.user

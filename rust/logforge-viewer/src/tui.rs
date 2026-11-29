@@ -619,8 +619,8 @@ pub fn run_tui(
     stdout.flush()
 }
 
-#[derive(Debug, Clone, Copy)]
-enum KeyEvt {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyEvt {
     Char(char),
     Up,
     Down,
@@ -632,6 +632,47 @@ enum KeyEvt {
     Esc,
     Backspace,
     Tab,
+}
+
+/// Cross-platform ANSI/VT escape byte decoder used by POSIX terminal input (and unit tests).
+pub fn parse_ansi_key_bytes(buf: &[u8]) -> Option<KeyEvt> {
+    if buf.is_empty() {
+        return None;
+    }
+    match buf[0] {
+        0x0D | 0x0A => Some(KeyEvt::Enter),
+        0x09 => Some(KeyEvt::Tab),
+        0x7F | 0x08 => Some(KeyEvt::Backspace),
+        0x1B => {
+            if buf.len() == 1 {
+                return Some(KeyEvt::Esc);
+            }
+            if buf.len() >= 3 && buf[1] == b'[' {
+                match buf[2] {
+                    b'A' => return Some(KeyEvt::Up),
+                    b'B' => return Some(KeyEvt::Down),
+                    b'H' => return Some(KeyEvt::Home),
+                    b'F' => return Some(KeyEvt::End),
+                    b'5' if buf.get(3) == Some(&b'~') => return Some(KeyEvt::PageUp),
+                    b'6' if buf.get(3) == Some(&b'~') => return Some(KeyEvt::PageDown),
+                    b'1' | b'7' if buf.get(3) == Some(&b'~') => return Some(KeyEvt::Home),
+                    b'4' | b'8' if buf.get(3) == Some(&b'~') => return Some(KeyEvt::End),
+                    _ => {}
+                }
+            } else if buf.len() >= 3 && buf[1] == b'O' {
+                match buf[2] {
+                    b'A' => return Some(KeyEvt::Up),
+                    b'B' => return Some(KeyEvt::Down),
+                    b'H' => return Some(KeyEvt::Home),
+                    b'F' => return Some(KeyEvt::End),
+                    _ => {}
+                }
+            }
+            Some(KeyEvt::Esc)
+        }
+        b if (0x20..=0x7E).contains(&b) => Some(KeyEvt::Char(b as char)),
+        _ => std::str::from_utf8(buf).ok().and_then(|s| s.chars().next()).map(KeyEvt::Char),
+    }
 }
 
 fn handle_key(
@@ -1017,18 +1058,136 @@ mod win_con {
 
 #[cfg(not(windows))]
 mod win_con {
-    use super::KeyEvt;
-    pub struct ConsoleModeGuard;
+    use super::{parse_ansi_key_bytes, KeyEvt};
+
+    const STDIN_FILENO: i32 = 0;
+    const STDOUT_FILENO: i32 = 1;
+    const TCSANOW: i32 = 0;
+    const POLLIN: i16 = 0x0001;
+
+    #[cfg(target_os = "macos")]
+    const TIOCGWINSZ: u64 = 0x40087468;
+    #[cfg(all(unix, not(target_os = "macos")))]
+    const TIOCGWINSZ: u64 = 0x5413;
+
+    #[cfg(target_os = "macos")]
+    type TcFlag = u64;
+    #[cfg(all(unix, not(target_os = "macos")))]
+    type TcFlag = u32;
+
+    #[cfg(target_os = "macos")]
+    const NCCS: usize = 20;
+    #[cfg(all(unix, not(target_os = "macos")))]
+    const NCCS: usize = 32;
+
+    #[cfg(target_os = "macos")]
+    const ICANON: TcFlag = 0x0000_0100;
+    #[cfg(all(unix, not(target_os = "macos")))]
+    const ICANON: TcFlag = 0x0000_0002;
+
+    #[cfg(target_os = "macos")]
+    const ECHO: TcFlag = 0x0000_0008;
+    #[cfg(all(unix, not(target_os = "macos")))]
+    const ECHO: TcFlag = 0x0000_0008;
+
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    struct Termios {
+        c_iflag: TcFlag,
+        c_oflag: TcFlag,
+        c_cflag: TcFlag,
+        c_lflag: TcFlag,
+        #[cfg(not(target_os = "macos"))]
+        c_line: u8,
+        c_cc: [u8; NCCS],
+        c_ispeed: TcFlag,
+        c_ospeed: TcFlag,
+    }
+
+    #[repr(C)]
+    #[derive(Copy, Clone, Default)]
+    struct WinSize {
+        ws_row: u16,
+        ws_col: u16,
+        ws_xpixel: u16,
+        ws_ypixel: u16,
+    }
+
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    struct PollFd {
+        fd: i32,
+        events: i16,
+        revents: i16,
+    }
+
+    extern "C" {
+        fn tcgetattr(fd: i32, termios_p: *mut Termios) -> i32;
+        fn tcsetattr(fd: i32, optional_actions: i32, termios_p: *const Termios) -> i32;
+        fn ioctl(fd: i32, request: u64, ...) -> i32;
+        fn poll(fds: *mut PollFd, nfds: usize, timeout: i32) -> i32;
+        fn read(fd: i32, buf: *mut u8, count: usize) -> isize;
+    }
+
+    pub struct ConsoleModeGuard {
+        orig: Option<Termios>,
+    }
+
     impl ConsoleModeGuard {
         pub fn enter() -> Self {
-            Self
+            unsafe {
+                let mut orig: Termios = std::mem::zeroed();
+                if tcgetattr(STDIN_FILENO, &mut orig) == 0 {
+                    let mut raw = orig;
+                    raw.c_lflag &= !(ICANON | ECHO);
+                    raw.c_cc[6] = 0; // VMIN
+                    raw.c_cc[5] = 0; // VTIME
+                    let _ = tcsetattr(STDIN_FILENO, TCSANOW, &raw);
+                    Self { orig: Some(orig) }
+                } else {
+                    Self { orig: None }
+                }
+            }
         }
     }
+
+    impl Drop for ConsoleModeGuard {
+        fn drop(&mut self) {
+            if let Some(ref orig) = self.orig {
+                unsafe {
+                    let _ = tcsetattr(STDIN_FILENO, TCSANOW, orig);
+                }
+            }
+        }
+    }
+
     pub fn console_size() -> (usize, usize) {
+        unsafe {
+            let mut ws = WinSize::default();
+            if ioctl(STDOUT_FILENO, TIOCGWINSZ, &mut ws) == 0 && ws.ws_col > 0 && ws.ws_row > 0 {
+                return ((ws.ws_col as usize).max(60), (ws.ws_row as usize).max(16));
+            }
+        }
         (120, 32)
     }
+
     pub fn poll_key_event() -> Option<KeyEvt> {
-        None
+        unsafe {
+            let mut pfd = PollFd {
+                fd: STDIN_FILENO,
+                events: POLLIN,
+                revents: 0,
+            };
+            if poll(&mut pfd, 1, 0) <= 0 || (pfd.revents & POLLIN) == 0 {
+                return None;
+            }
+            let mut buf = [0u8; 8];
+            let n = read(STDIN_FILENO, buf.as_mut_ptr(), buf.len());
+            if n <= 0 {
+                return None;
+            }
+            parse_ansi_key_bytes(&buf[..n as usize])
+        }
     }
 }
 

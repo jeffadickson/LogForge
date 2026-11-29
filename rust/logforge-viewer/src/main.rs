@@ -8,7 +8,9 @@ use std::thread;
 use std::time::Duration;
 
 use logforge::{lf_info, lf_warn, Log, LogConfig, LogValue};
+use logforge_viewer::artifacts::ArtifactPolicy;
 use logforge_viewer::demo::{create_valid_playwright_trace_zip, create_valid_png};
+use logforge_viewer::web::WebServerOptions;
 use logforge_viewer::{EmbeddedOptions, LogForgeEmbedded, TuiOptions};
 
 fn main() {
@@ -42,9 +44,12 @@ fn print_usage() {
     println!(
         "logforge-rs — Flagship Rust Structured Logging Collector & Viewer\n\n\
          Commands:\n  \
-         web [--port 5178] [--tcp-port 4560] [--udp-port 4561] [--file <path>] [--demo] [--open]\n      \
-         Start standalone Flagship Web viewer + TCP/UDP/HTTP/OTLP collector.\n\n  \
-         tui [--tcp-port 4560] [--udp-port 4561] [--web-port 0] [--file <path>] [--demo]\n      \
+         web [--port 5178] [--tcp-port 4560] [--udp-port 4561] [--bind 127.0.0.1]\n      \
+         [--api-token <secret>] [--cors-origin <origin>] [--allow-insecure-remote]\n      \
+         [--artifact-root <dir>] [--strict-artifacts] [--data-dir <walDir>]\n      \
+         [--max-line-bytes 1048576] [--max-connections 128] [--file <path>] [--demo] [--open]\n      \
+         Start standalone Flagship Web viewer + hardened TCP/UDP/HTTP/OTLP/Prometheus endpoints.\n\n  \
+         tui [--tcp-port 4560] [--udp-port 4561] [--web-port 0] [--data-dir <walDir>] [--file <path>] [--demo]\n      \
          Start interactive Truecolor ANSI terminal viewer.\n\n  \
          demo [--tcp 127.0.0.1:4560] [--count 6]\n      \
          Stream Rust StaticLogger demo events + PNG & Playwright trace to a collector.\n\n  \
@@ -57,18 +62,48 @@ fn run_web(args: &[String]) -> i32 {
     let port = parse_u16(args, "--port", 5178);
     let tcp_port = parse_u16(args, "--tcp-port", 4560);
     let udp_port = parse_u16(args, "--udp-port", 4561);
+    let bind_ip = parse_str(args, "--bind").unwrap_or_else(|| "127.0.0.1".into());
+    let api_token = parse_str(args, "--api-token")
+        .or_else(|| std::env::var("LOGFORGE_API_TOKEN").ok());
+    let cors_allowed_origins = get_all(args, "--cors-origin");
+    let allow_insecure_remote = has_flag(args, "--allow-insecure-remote");
+    let artifact_roots: Vec<PathBuf> = get_all(args, "--artifact-root")
+        .into_iter()
+        .map(PathBuf::from)
+        .collect();
+    let strict_artifacts = has_flag(args, "--strict-artifacts");
+    let data_dir = parse_str(args, "--data-dir").map(PathBuf::from);
+    let max_tcp_line_bytes = parse_usize(args, "--max-line-bytes", 1_048_576);
+    let max_tcp_connections = parse_usize(args, "--max-connections", 128);
     let demo = has_flag(args, "--demo");
     let open = has_flag(args, "--open");
     let files = get_all(args, "--file").into_iter().map(PathBuf::from).collect();
 
-    let forge = match LogForgeEmbedded::start(EmbeddedOptions {
+    let mut artifact_policy = ArtifactPolicy::default();
+    artifact_policy.allowed_roots = artifact_roots;
+    artifact_policy.require_allowed_roots = strict_artifacts;
+
+    let mut opts = EmbeddedOptions {
+        bind_ip,
         web_port: Some(port),
         tcp_port: if tcp_port > 0 { Some(tcp_port) } else { None },
         udp_port: if udp_port > 0 { Some(udp_port) } else { None },
+        data_dir,
+        max_tcp_line_bytes,
+        max_tcp_connections,
         tail_files: files,
         emit_demo_data: demo,
         ..EmbeddedOptions::default()
-    }) {
+    };
+    opts.web_options = WebServerOptions {
+        api_token,
+        cors_allowed_origins,
+        allow_insecure_remote,
+        artifact_policy,
+        ..WebServerOptions::default()
+    };
+
+    let forge = match LogForgeEmbedded::start(opts) {
         Ok(f) => f,
         Err(e) => {
             eprintln!("Failed to start LogForge Rust collector: {e}");
@@ -79,7 +114,7 @@ fn run_web(args: &[String]) -> i32 {
     let url = forge.web_url().unwrap_or("");
     println!("LogForge Rust Web UI: {url}");
     println!(
-        "Ingest TCP: {} | UDP: {} | OTLP: {url}/v1/logs",
+        "Ingest TCP: {} | UDP: {} | OTLP: {url}/v1/logs | Prometheus: {url}/metrics",
         forge.tcp_port().map(|p| p.to_string()).unwrap_or_else(|| "disabled".into()),
         forge.udp_port().map(|p| p.to_string()).unwrap_or_else(|| "disabled".into())
     );
@@ -104,6 +139,7 @@ fn run_tui_cmd(args: &[String]) -> i32 {
     let tcp_port = parse_u16(args, "--tcp-port", 4560);
     let udp_port = parse_u16(args, "--udp-port", 4561);
     let web_port = parse_u16(args, "--web-port", 0);
+    let data_dir = parse_str(args, "--data-dir").map(PathBuf::from);
     let demo = has_flag(args, "--demo");
     let files = get_all(args, "--file").into_iter().map(PathBuf::from).collect();
 
@@ -111,6 +147,7 @@ fn run_tui_cmd(args: &[String]) -> i32 {
         web_port: if web_port > 0 { Some(web_port) } else { None },
         tcp_port: if tcp_port > 0 { Some(tcp_port) } else { None },
         udp_port: if udp_port > 0 { Some(udp_port) } else { None },
+        data_dir,
         tail_files: files,
         emit_demo_data: demo,
         ..EmbeddedOptions::default()
@@ -227,6 +264,13 @@ fn parse_u16(args: &[String], flag: &str, default: u16) -> u16 {
     args.windows(2)
         .find(|w| w[0].eq_ignore_ascii_case(flag))
         .and_then(|w| w[1].parse::<u16>().ok())
+        .unwrap_or(default)
+}
+
+fn parse_usize(args: &[String], flag: &str, default: usize) -> usize {
+    args.windows(2)
+        .find(|w| w[0].eq_ignore_ascii_case(flag))
+        .and_then(|w| w[1].parse::<usize>().ok())
         .unwrap_or(default)
 }
 

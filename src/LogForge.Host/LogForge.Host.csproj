@@ -3,6 +3,8 @@
     <TargetFramework>net11.0</TargetFramework>
     <RootNamespace>LogForge.Host</RootNamespace>
     <AssemblyName>LogForge.Host</AssemblyName>
+    <IsPackable>true</IsPackable>
+    <Description>Embeddable LogForge .NET 11 collector host (Kestrel Web SPA + SSE, Auth/CORS/TLS, OTLP JSON/Protobuf/gRPC, Prometheus /metrics, ILogger/TraceSource bridges).</Description>
   </PropertyGroup>
 
   <ItemGroup>

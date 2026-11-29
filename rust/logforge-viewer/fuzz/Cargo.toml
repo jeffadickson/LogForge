@@ -1,0 +1,32 @@
+[package]
+name = "logforge_viewer-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+logforge_viewer = { path = ".." }
+
+[[bin]]
+name = "fuzz_json"
+path = "fuzz_targets/fuzz_json.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_protocol"
+path = "fuzz_targets/fuzz_protocol.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_otlp_proto"
+path = "fuzz_targets/fuzz_otlp_proto.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_query_regex"
+path = "fuzz_targets/fuzz_query_regex.rs"
+doc = false

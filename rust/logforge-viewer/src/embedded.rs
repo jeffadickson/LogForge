@@ -11,13 +11,14 @@ use std::sync::Arc;
 use logforge::{Log, LogRecord, LogValue};
 
 use crate::demo::emit_demo_burst;
-use crate::ingest::IngestService;
+use crate::ingest::{IngestService, TcpIngestOptions, DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_LINE_BYTES};
 use crate::json::JsonValue;
 use crate::model::{LogArtifact, LogEvent, LogSeverity};
 use crate::query::SavedFilterStore;
 use crate::store::LogEventStore;
 use crate::tui::{run_tui, TuiOptions};
-use crate::web::WebServer;
+use crate::wal::WalOptions;
+use crate::web::{WebServer, WebServerOptions};
 
 #[derive(Debug, Clone)]
 pub struct EmbeddedOptions {
@@ -27,6 +28,12 @@ pub struct EmbeddedOptions {
     pub tcp_port: Option<u16>,
     pub udp_port: Option<u16>,
     pub filter_store_path: Option<PathBuf>,
+    pub data_dir: Option<PathBuf>,
+    pub wal_max_segment_bytes: u64,
+    pub wal_max_segments: usize,
+    pub max_tcp_line_bytes: usize,
+    pub max_tcp_connections: usize,
+    pub web_options: WebServerOptions,
     pub tail_files: Vec<PathBuf>,
     pub attach_static_logger: bool,
     pub emit_demo_data: bool,
@@ -41,6 +48,12 @@ impl Default for EmbeddedOptions {
             tcp_port: Some(4560),
             udp_port: Some(4561),
             filter_store_path: None,
+            data_dir: None,
+            wal_max_segment_bytes: 10 * 1024 * 1024,
+            wal_max_segments: 10,
+            max_tcp_line_bytes: DEFAULT_MAX_LINE_BYTES,
+            max_tcp_connections: DEFAULT_MAX_CONNECTIONS,
+            web_options: WebServerOptions::default(),
             tail_files: Vec::new(),
             attach_static_logger: true,
             emit_demo_data: false,
@@ -58,25 +71,40 @@ pub struct LogForgeEmbedded {
 
 impl LogForgeEmbedded {
     pub fn start(opts: EmbeddedOptions) -> io::Result<Self> {
-        let store = Arc::new(LogEventStore::new(opts.store_capacity));
+        let store = match opts.data_dir {
+            Some(ref dir) => Arc::new(LogEventStore::with_wal(
+                opts.store_capacity,
+                WalOptions {
+                    data_dir: dir.clone(),
+                    max_segment_bytes: opts.wal_max_segment_bytes,
+                    max_segments: opts.wal_max_segments,
+                },
+            )?),
+            None => Arc::new(LogEventStore::new(opts.store_capacity)),
+        };
         let filter_store = Arc::new(SavedFilterStore::new(opts.filter_store_path));
 
-        let ingest = IngestService::start(
+        let ingest = IngestService::start_with_options(
             Arc::clone(&store),
             &opts.bind_ip,
             opts.tcp_port,
             opts.udp_port,
             &opts.tail_files,
+            TcpIngestOptions {
+                max_line_bytes: opts.max_tcp_line_bytes,
+                max_connections: opts.max_tcp_connections,
+            },
         )?;
 
         let web = match opts.web_port {
-            Some(p) => Some(WebServer::start(
+            Some(p) => Some(WebServer::start_with_options(
                 Arc::clone(&store),
                 Arc::clone(&filter_store),
                 &opts.bind_ip,
                 p,
                 ingest.tcp_port(),
                 ingest.udp_port(),
+                opts.web_options,
             )?),
             None => None,
         };

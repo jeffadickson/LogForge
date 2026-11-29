@@ -6,10 +6,13 @@ pub mod embedded;
 pub mod ingest;
 pub mod json;
 pub mod model;
+pub mod otlp_proto;
 pub mod protocol;
 pub mod query;
+pub mod regex;
 pub mod store;
 pub mod tui;
+pub mod wal;
 pub mod web;
 
 pub use embedded::{EmbeddedOptions, LogForgeEmbedded};
@@ -457,6 +460,295 @@ mod tests {
         assert_eq!(f2.lines.len(), 36);
         assert!(f2.lines[1].contains("SupplyVoltage>3000mV"));
         let _ = std::fs::remove_file(tmp);
+    }
+
+    #[test]
+    fn regex_nfa_features_and_redos_resistance() {
+        use crate::regex::Regex;
+
+        let rx1 = Regex::compile(r"\bclip-[a-z0-9]{2,4}\b", false).unwrap();
+        assert!(rx1.is_match("captured clip-a9f on cam1"));
+        assert!(!rx1.is_match("captured clip-TOOLONG on cam1"));
+        assert!(!rx1.is_match("myclip-a9f"));
+
+        let rx2 = Regex::compile(r"^ERR:(timeout|stall|drop)[0-9]+$", true).unwrap();
+        assert!(rx2.is_match("err:TIMEOUT42"));
+        assert!(!rx2.is_match("prefix err:TIMEOUT42"));
+
+        // Classic ReDoS trap (a+)+b runs in linear O(N * states) time without backtracking blowup
+        let start = std::time::Instant::now();
+        let rx_redos = Regex::compile("(a+)+b", false).unwrap();
+        let evil = format!("{}!", "a".repeat(2500));
+        assert!(!rx_redos.is_match(&evil));
+        assert!(start.elapsed() < Duration::from_millis(150));
+    }
+
+    #[test]
+    fn wal_disk_persistence_rotation_and_corrupt_recovery() {
+        let dir = std::env::temp_dir().join(format!(
+            "logforge_rs_wal_{}",
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let opts = crate::wal::WalOptions {
+            data_dir: dir.clone(),
+            max_segment_bytes: 1024,
+            max_segments: 3,
+        };
+        {
+            let store = LogEventStore::with_wal(100, opts.clone()).unwrap();
+            for i in 0..40 {
+                store.append(LogEvent {
+                    message: format!("rust-wal-msg-{i:02}-padding-for-segment-rollover"),
+                    ..LogEvent::default()
+                });
+            }
+            assert!(store.wal_bytes_written() > 1024);
+        }
+
+        let mut segs: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|x| x.path()))
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("ndjson"))
+            .collect();
+        segs.sort();
+        assert!(!segs.is_empty() && segs.len() <= 4);
+        {
+            let mut f = std::fs::OpenOptions::new().append(true).open(segs.last().unwrap()).unwrap();
+            writeln!(f, "{{corrupt_truncated_json").unwrap();
+        }
+
+        {
+            let reloaded = LogEventStore::with_wal(100, opts).unwrap();
+            assert!(reloaded.count() > 0);
+            assert_eq!(reloaded.wal_corrupt_lines_skipped(), 1);
+            let next = reloaded.append(LogEvent {
+                message: "after-reload".into(),
+                ..LogEvent::default()
+            });
+            assert!(next.sequence_id > 40);
+        }
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn otlp_protobuf_decoder_all_types() {
+        let proto = build_sample_otlp_protobuf("RustProtoSvc", "rust-pb-msg");
+        let events = crate::otlp_proto::parse_otlp_protobuf(&proto).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].message, "rust-pb-msg");
+        assert_eq!(events[0].application.as_deref(), Some("RustProtoSvc"));
+        assert_eq!(events[0].level, LogSeverity::Error);
+    }
+
+    #[test]
+    fn artifact_policy_scoping_and_extensions() {
+        use crate::artifacts::{ArtifactPolicy, ArtifactValidationError};
+        let root = std::env::temp_dir().join(format!(
+            "lf_rs_root_{}",
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let outside = std::env::temp_dir().join(format!(
+            "lf_rs_out_{}",
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let ok_png = root.join("ok.png");
+        let bad_exe = root.join("bad.exe");
+        let out_png = outside.join("out.png");
+        crate::demo::create_valid_png(&ok_png, 8, 8, 1, 2, 3).unwrap();
+        crate::demo::create_valid_png(&out_png, 8, 8, 1, 2, 3).unwrap();
+        std::fs::write(&bad_exe, b"MZ").unwrap();
+
+        let mut policy = ArtifactPolicy::default();
+        policy.allowed_roots = vec![root.clone()];
+        policy.require_allowed_roots = true;
+
+        assert!(policy.validate_local_file(&ok_png.display().to_string()).is_ok());
+        assert_eq!(
+            policy.validate_local_file(&bad_exe.display().to_string()).unwrap_err().0,
+            ArtifactValidationError::ExtensionBlocked
+        );
+        assert_eq!(
+            policy.validate_local_file(&out_png.display().to_string()).unwrap_err().0,
+            ArtifactValidationError::OutsideAllowedRoots
+        );
+
+        let _ = std::fs::remove_dir_all(root);
+        let _ = std::fs::remove_dir_all(outside);
+    }
+
+    #[test]
+    fn tcp_bounded_line_and_connection_limit() {
+        let store = std::sync::Arc::new(LogEventStore::new(100));
+        let tcp = crate::ingest::TcpNdjsonListener::start_with_options(
+            std::sync::Arc::clone(&store),
+            "127.0.0.1",
+            0,
+            crate::ingest::TcpIngestOptions {
+                max_line_bytes: 512,
+                max_connections: 1,
+            },
+        )
+        .unwrap();
+
+        let mut s1 = TcpStream::connect(format!("127.0.0.1:{}", tcp.bound_port())).unwrap();
+        let huge = format!("{}\n{{\"message\":\"after-oversized\",\"level\":\"Info\"}}\n", "X".repeat(2000));
+        s1.write_all(huge.as_bytes()).unwrap();
+        s1.flush().unwrap();
+
+        for _ in 0..40 {
+            if store.count() > 0 && store.dropped_oversized() > 0 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(store.dropped_oversized(), 1);
+        assert_eq!(store.snapshot()[0].message, "after-oversized");
+
+        let _s2 = TcpStream::connect(format!("127.0.0.1:{}", tcp.bound_port()));
+        for _ in 0..20 {
+            if store.dropped_connections() > 0 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(store.dropped_connections() >= 1);
+    }
+
+    #[test]
+    fn web_keepalive_chunked_auth_cors_metrics_and_remote_guard() {
+        // Remote bind guard
+        let err = crate::web::WebServer::start_with_options(
+            std::sync::Arc::new(LogEventStore::new(10)),
+            std::sync::Arc::new(SavedFilterStore::new(None)),
+            "0.0.0.0",
+            0,
+            None,
+            None,
+            crate::web::WebServerOptions::default(),
+        );
+        assert!(err.is_err());
+
+        let mut web_opts = crate::web::WebServerOptions::default();
+        web_opts.api_token = Some("rust-secret-rc1".into());
+        web_opts.cors_allowed_origins = vec!["https://console.logforge.local".into()];
+
+        let forge = LogForgeEmbedded::start(EmbeddedOptions {
+            web_port: Some(0),
+            tcp_port: None,
+            udp_port: None,
+            attach_static_logger: false,
+            web_options: web_opts,
+            ..EmbeddedOptions::default()
+        })
+        .unwrap();
+        let p = forge.web_port().unwrap();
+
+        // 401 without token
+        let (st_unauth, _) = http_get_raw(p, "/api/health");
+        assert!(st_unauth.contains("401"));
+
+        // Keep-alive: 2 requests over single TCP socket (chunked POST + /metrics GET)
+        let mut s = TcpStream::connect(format!("127.0.0.1:{p}")).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let chunk_payload = "{\"message\":\"chunked-rust\",\"level\":\"Warn\"}\n";
+        let req1 = format!(
+            "POST /api/ingest HTTP/1.1\r\nHost: 127.0.0.1:{p}\r\nAuthorization: Bearer rust-secret-rc1\r\nOrigin: https://console.logforge.local\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n{:X}\r\n{chunk_payload}\r\n0\r\n\r\n",
+            chunk_payload.len()
+        );
+        s.write_all(req1.as_bytes()).unwrap();
+        let mut reader = BufReader::new(s.try_clone().unwrap());
+        let (hdr1, body1) = read_one_http_response(&mut reader);
+        assert!(hdr1.contains("200 OK"), "hdr1={hdr1}");
+        assert!(hdr1.contains("Access-Control-Allow-Origin: https://console.logforge.local"));
+        assert!(String::from_utf8_lossy(&body1).contains("\"ingested\":1"));
+
+        let req2 = format!(
+            "GET /metrics HTTP/1.1\r\nHost: 127.0.0.1:{p}\r\nX-LogForge-Token: rust-secret-rc1\r\nConnection: close\r\n\r\n"
+        );
+        s.write_all(req2.as_bytes()).unwrap();
+        let (hdr2, body2) = read_one_http_response(&mut reader);
+        assert!(hdr2.contains("200 OK"));
+        let prom = String::from_utf8_lossy(&body2);
+        assert!(prom.contains("logforge_events_ingested_total 1"));
+        assert!(prom.contains("logforge_events_by_severity{severity=\"Warn\"} 1"));
+    }
+
+    #[test]
+    fn tui_ansi_key_decoder() {
+        use crate::tui::{parse_ansi_key_bytes, KeyEvt};
+        assert_eq!(parse_ansi_key_bytes(b"\x1b[A"), Some(KeyEvt::Up));
+        assert_eq!(parse_ansi_key_bytes(b"\x1b[B"), Some(KeyEvt::Down));
+        assert_eq!(parse_ansi_key_bytes(b"\x1b[5~"), Some(KeyEvt::PageUp));
+        assert_eq!(parse_ansi_key_bytes(b"\x1b[6~"), Some(KeyEvt::PageDown));
+        assert_eq!(parse_ansi_key_bytes(b"\x1b"), Some(KeyEvt::Esc));
+        assert_eq!(parse_ansi_key_bytes(b"\x7f"), Some(KeyEvt::Backspace));
+        assert_eq!(parse_ansi_key_bytes(b" "), Some(KeyEvt::Char(' ')));
+        assert_eq!(parse_ansi_key_bytes(b"/"), Some(KeyEvt::Char('/')));
+    }
+
+    fn read_one_http_response(reader: &mut BufReader<TcpStream>) -> (String, Vec<u8>) {
+        let mut hdr = String::new();
+        let mut content_len = 0usize;
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            if line == "\r\n" || line == "\n" || line.is_empty() {
+                break;
+            }
+            if let Some((k, v)) = line.split_once(':') {
+                if k.trim().eq_ignore_ascii_case("Content-Length") {
+                    content_len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            hdr.push_str(&line);
+        }
+        let mut body = vec![0u8; content_len];
+        if content_len > 0 {
+            reader.read_exact(&mut body).unwrap();
+        }
+        (hdr, body)
+    }
+
+    fn build_sample_otlp_protobuf(service_name: &str, body_msg: &str) -> Vec<u8> {
+        fn write_varint(dst: &mut Vec<u8>, mut v: u64) {
+            while v >= 0x80 {
+                dst.push(((v & 0x7F) | 0x80) as u8);
+                v >>= 7;
+            }
+            dst.push(v as u8);
+        }
+        fn tag_len(field: u32, inner: &[u8]) -> Vec<u8> {
+            let mut out = Vec::new();
+            write_varint(&mut out, ((field as u64) << 3) | 2);
+            write_varint(&mut out, inner.len() as u64);
+            out.extend_from_slice(inner);
+            out
+        }
+        fn kv_str(k: &str, v: &str) -> Vec<u8> {
+            let any = tag_len(1, v.as_bytes());
+            let mut kv = Vec::new();
+            kv.extend(tag_len(1, k.as_bytes()));
+            kv.extend(tag_len(2, &any));
+            kv
+        }
+
+        let mut rec = Vec::new();
+        write_varint(&mut rec, (2 << 3) | 0);
+        write_varint(&mut rec, 17); // ERROR
+        rec.extend(tag_len(5, &tag_len(1, body_msg.as_bytes())));
+        let scope = tag_len(1, b"RustProtoLogger");
+        let mut sl = Vec::new();
+        sl.extend(tag_len(1, &scope));
+        sl.extend(tag_len(2, &rec));
+        let res = tag_len(1, &kv_str("service.name", service_name));
+        let mut rl = Vec::new();
+        rl.extend(tag_len(1, &res));
+        rl.extend(tag_len(2, &sl));
+        tag_len(1, &rl)
     }
 
     fn http_req(port: u16, method: &str, path: &str, body: &str) -> (String, Vec<u8>) {

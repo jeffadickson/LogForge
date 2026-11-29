@@ -1,4 +1,6 @@
 using System.Diagnostics;
+using System.Net;
+using LogForge.Core.Artifacts;
 using LogForge.Core.Demo;
 using LogForge.Host;
 using LogForge.Host.Logging;
@@ -44,10 +46,14 @@ public static class Program
             LogForge CLI — Live Structured Logging Collector & Viewer (.NET 11)
 
             Commands:
-              web [--port 5177] [--tcp-port 4560] [--udp-port 4561] [--file <path>] [--demo] [--open]
-                  Start standalone web viewer with TCP/UDP/HTTP/OTLP ingestion.
+              web [--port 5177] [--tcp-port 4560] [--udp-port 4561] [--otlp-grpc-port 0]
+                  [--bind 127.0.0.1] [--api-token <secret>] [--cors-origin <origin>] [--allow-insecure-remote]
+                  [--tls-cert <pfx>] [--tls-password <pw>] [--artifact-root <dir>] [--strict-artifacts]
+                  [--data-dir <walDir>] [--max-line-bytes 1048576] [--max-connections 128]
+                  [--file <path>] [--demo] [--open]
+                  Start standalone web viewer with hardened TCP/UDP/HTTP/OTLP/Prometheus endpoints.
 
-              tui [--tcp-port 4560] [--udp-port 4561] [--web-port 0] [--file <path>] [--demo]
+              tui [--tcp-port 4560] [--udp-port 4561] [--web-port 0] [--data-dir <walDir>] [--file <path>] [--demo]
                   Start interactive ANSI terminal viewer.
 
               demo [--host 127.0.0.1] [--tcp-port 4560] [--http-url <url>] [--count 12]
@@ -63,6 +69,19 @@ public static class Program
         int port = ParseInt(args, "--port", 5177);
         int tcpPort = ParseInt(args, "--tcp-port", 4560);
         int udpPort = ParseInt(args, "--udp-port", 4561);
+        int grpcPort = ParseInt(args, "--otlp-grpc-port", 0);
+        string bindRaw = ParseString(args, "--bind", "127.0.0.1");
+        IPAddress bindIp = IPAddress.TryParse(bindRaw, out var parsedIp) ? parsedIp : IPAddress.Loopback;
+        string? apiToken = ParseStringOrNull(args, "--api-token") ?? Environment.GetEnvironmentVariable("LOGFORGE_API_TOKEN");
+        var corsOrigins = GetAll(args, "--cors-origin");
+        bool allowInsecureRemote = HasFlag(args, "--allow-insecure-remote");
+        string? tlsCert = ParseStringOrNull(args, "--tls-cert");
+        string? tlsPw = ParseStringOrNull(args, "--tls-password");
+        var artifactRoots = GetAll(args, "--artifact-root");
+        bool strictArtifacts = HasFlag(args, "--strict-artifacts");
+        string? dataDir = ParseStringOrNull(args, "--data-dir");
+        int maxLineBytes = ParseInt(args, "--max-line-bytes", 1_048_576);
+        int maxConns = ParseInt(args, "--max-connections", 128);
         bool demo = HasFlag(args, "--demo");
         bool open = HasFlag(args, "--open");
         var files = GetAll(args, "--file");
@@ -72,15 +91,31 @@ public static class Program
 
         await using var forge = await LogForgeEmbedded.StartAsync(o =>
         {
+            o.BindAddress = bindIp;
             o.WebPort = port;
             o.TcpPort = tcpPort > 0 ? tcpPort : null;
             o.UdpPort = udpPort > 0 ? udpPort : null;
+            o.DataDir = dataDir;
+            o.MaxTcpLineBytes = maxLineBytes;
+            o.MaxTcpConnections = maxConns;
             o.EmitDemoData = demo;
             o.TailFiles.AddRange(files);
+            o.WebOptions.ApiToken = apiToken;
+            o.WebOptions.CorsAllowedOrigins.AddRange(corsOrigins);
+            o.WebOptions.AllowInsecureRemote = allowInsecureRemote;
+            o.WebOptions.TlsCertPath = tlsCert;
+            o.WebOptions.TlsCertPassword = tlsPw;
+            o.WebOptions.OtlpGrpcPort = grpcPort > 0 ? grpcPort : null;
+            if (artifactRoots.Count > 0 || strictArtifacts)
+            {
+                var policy = new ArtifactPolicy { RequireAllowedRoots = strictArtifacts };
+                policy.AllowedRoots.AddRange(artifactRoots);
+                o.WebOptions.ArtifactPolicy = policy;
+            }
         }, cts.Token).ConfigureAwait(false);
 
         Console.WriteLine($"LogForge Web UI: {forge.WebUrl}");
-        Console.WriteLine($"Ingest TCP: {forge.TcpPort?.ToString() ?? "disabled"} | UDP: {forge.UdpPort?.ToString() ?? "disabled"} | OTLP: {forge.WebUrl}/v1/logs");
+        Console.WriteLine($"Ingest TCP: {forge.TcpPort?.ToString() ?? "disabled"} | UDP: {forge.UdpPort?.ToString() ?? "disabled"} | OTLP: {forge.WebUrl}/v1/logs | OTLP gRPC: {forge.OtlpGrpcPort?.ToString() ?? "disabled"} | Prometheus: {forge.WebUrl}/metrics");
         Console.WriteLine("Press Ctrl+C to stop.");
 
         if (open && !string.IsNullOrEmpty(forge.WebUrl))
@@ -102,6 +137,7 @@ public static class Program
         int tcpPort = ParseInt(args, "--tcp-port", 4560);
         int udpPort = ParseInt(args, "--udp-port", 4561);
         int webPort = ParseInt(args, "--web-port", 0);
+        string? dataDir = ParseStringOrNull(args, "--data-dir");
         bool demo = HasFlag(args, "--demo");
         var files = GetAll(args, "--file");
 
@@ -113,6 +149,7 @@ public static class Program
             o.WebPort = webPort > 0 ? webPort : null;
             o.TcpPort = tcpPort > 0 ? tcpPort : null;
             o.UdpPort = udpPort > 0 ? udpPort : null;
+            o.DataDir = dataDir;
             o.EmitDemoData = demo;
             o.TailFiles.AddRange(files);
         }, cts.Token).ConfigureAwait(false);

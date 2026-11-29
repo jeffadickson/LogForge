@@ -3,6 +3,8 @@
     <TargetFramework>net11.0</TargetFramework>
     <RootNamespace>LogForge.SharpUnits</RootNamespace>
     <AssemblyName>LogForge.SharpUnits</AssemblyName>
+    <IsPackable>true</IsPackable>
+    <Description>First-class SharpUnits SemanticQuantityRecord adapter for LogForge.</Description>
   </PropertyGroup>
 
   <PropertyGroup Condition="'$(SharpUnitsDllPath)' != '' and Exists('$(SharpUnitsDllPath)')">

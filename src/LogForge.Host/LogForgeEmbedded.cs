@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Net;
+using LogForge.Core.Artifacts;
 using LogForge.Core.Bridges;
 using LogForge.Core.Demo;
 using LogForge.Core.Ingestion;
@@ -19,6 +20,12 @@ public sealed class LogForgeEmbeddedOptions
     public int? UdpPort { get; set; } = 4561;
     public IPAddress BindAddress { get; set; } = IPAddress.Loopback;
     public string? FilterStorePath { get; set; }
+    public string? DataDir { get; set; }
+    public long WalMaxSegmentBytes { get; set; } = 10 * 1024 * 1024;
+    public int WalMaxSegments { get; set; } = 10;
+    public int MaxTcpLineBytes { get; set; } = TcpNdjsonListener.DefaultMaxLineBytes;
+    public int MaxTcpConnections { get; set; } = TcpNdjsonListener.DefaultMaxConcurrentConnections;
+    public LogForgeWebOptions WebOptions { get; } = new();
     public List<string> TailFiles { get; } = new();
     public bool AttachStaticLogger { get; set; } = true;
     public bool EmitDemoData { get; set; } = false;
@@ -52,6 +59,7 @@ public sealed class LogForgeEmbedded : IAsyncDisposable, IDisposable
     public SavedFilterStore FilterStore { get; }
     public string? WebUrl => _webServer?.Url;
     public int? WebPort => _webServer?.BoundPort;
+    public int? OtlpGrpcPort => _webServer?.BoundOtlpGrpcPort;
     public int? TcpPort => _ingest.TcpPort;
     public int? UdpPort => _ingest.UdpPort;
 
@@ -60,7 +68,16 @@ public sealed class LogForgeEmbedded : IAsyncDisposable, IDisposable
         var opts = new LogForgeEmbeddedOptions();
         configure?.Invoke(opts);
 
-        var store = new LogEventStore(opts.StoreCapacity);
+        var walOpts = string.IsNullOrWhiteSpace(opts.DataDir)
+            ? null
+            : new DiskWalOptions
+            {
+                DataDir = opts.DataDir,
+                MaxSegmentBytes = opts.WalMaxSegmentBytes,
+                MaxSegments = opts.WalMaxSegments
+            };
+
+        var store = new LogEventStore(opts.StoreCapacity, walOpts);
         var filterStore = new SavedFilterStore(opts.FilterStorePath);
 
         var ingest = new LogForgeIngestService(store);
@@ -68,7 +85,9 @@ public sealed class LogForgeEmbedded : IAsyncDisposable, IDisposable
         {
             TcpPort = opts.TcpPort,
             UdpPort = opts.UdpPort,
-            BindAddress = opts.BindAddress
+            BindAddress = opts.BindAddress,
+            MaxTcpLineBytes = opts.MaxTcpLineBytes,
+            MaxTcpConnections = opts.MaxTcpConnections
         };
         ingestOpts.TailFiles.AddRange(opts.TailFiles);
         ingest.Start(ingestOpts);
@@ -77,7 +96,7 @@ public sealed class LogForgeEmbedded : IAsyncDisposable, IDisposable
         if (opts.WebPort.HasValue)
         {
             web = new LogForgeWebServer(store, filterStore, () => (ingest.TcpPort, ingest.UdpPort));
-            await web.StartAsync(opts.WebPort.Value, opts.BindAddress, ct).ConfigureAwait(false);
+            await web.StartAsync(opts.WebPort.Value, opts.BindAddress, opts.WebOptions, ct).ConfigureAwait(false);
         }
 
         IDisposable? staticBridge = opts.AttachStaticLogger
@@ -114,6 +133,7 @@ public sealed class LogForgeEmbedded : IAsyncDisposable, IDisposable
         if (_webServer is not null)
             await _webServer.DisposeAsync().ConfigureAwait(false);
         await _ingest.DisposeAsync().ConfigureAwait(false);
+        Store.Dispose();
     }
 
     public void Dispose() => DisposeAsync().AsTask().GetAwaiter().GetResult();

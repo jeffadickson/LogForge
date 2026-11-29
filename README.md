@@ -56,26 +56,32 @@ All four static SDKs emit canonical `SharpUnits.SemanticQuantityRecord` (`versio
 
 ### Rust Flagship Viewer & Collector
 ```powershell
-# Standalone Web Viewer (TCP:4560, UDP:4561, HTTP/SSE:5178)
-cargo run --manifest-path rust/logforge-viewer/Cargo.toml -- web --port 5178 --demo
+# Standalone Hardened Web Viewer (TCP:4560, UDP:4561, HTTP/SSE + Prometheus /metrics + OTLP JSON/Protobuf:5178)
+cargo run --manifest-path rust/logforge-viewer/Cargo.toml -- web --port 5178 --data-dir ./wal-rs --demo
+
+# Remote bind with Bearer Auth, CORS & Artifact Scoping
+cargo run --manifest-path rust/logforge-viewer/Cargo.toml -- web --bind 0.0.0.0 --port 5178 --api-token secret --cors-origin https://console.local --artifact-root ./artifacts --strict-artifacts
 
 # Pretty Truecolor Interactive TUI
-cargo run --manifest-path rust/logforge-viewer/Cargo.toml -- tui --demo
+cargo run --manifest-path rust/logforge-viewer/Cargo.toml -- tui --data-dir ./wal-rs --demo
 
-# Embedded Rust Sample
-cargo run --manifest-path rust/logforge-viewer/Cargo.toml --example embedded_demo
+# Parallel Fuzz & Live Soak (Rust)
+cargo run --release --bin logforge_fuzz --manifest-path rust/logforge-viewer/Cargo.toml -- 60
 ```
 
 ### .NET 11 Viewer & Desktop GUI
 ```powershell
-# Standalone Web Viewer
-dotnet run --project src/LogForge.Cli -- web --port 5177 --tcp-port 4560 --udp-port 4561 --demo
+# Standalone Hardened Web Viewer (+ HTTP/2 OTLP gRPC :4317, TLS PFX & Disk WAL)
+dotnet run --project src/LogForge.Cli -- web --port 5177 --tcp-port 4560 --udp-port 4561 --otlp-grpc-port 4317 --data-dir ./wal-net --demo
 
 # Interactive TUI
-dotnet run --project src/LogForge.Cli -- tui --tcp-port 4560 --udp-port 4561 --demo
+dotnet run --project src/LogForge.Cli -- tui --tcp-port 4560 --udp-port 4561 --data-dir ./wal-net --demo
 
-# Native WPF Desktop GUI
+# Native WPF Desktop GUI (with Live Activity Sparkline, Tabbed Inspector & SharpUnits)
 dotnet run --project src/LogForge.Desktop -- --tcp-port 4560 --udp-port 4561 --web-port 5177 --demo
+
+# Parallel Fuzz & Live Soak (.NET 11)
+dotnet run --project tests/LogForge.Tests -c Release -- --fuzz-seconds 60
 ```
 
 ---

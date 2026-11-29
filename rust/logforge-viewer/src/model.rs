@@ -217,6 +217,12 @@ impl LogEvent {
         let _ = val.as_object()?;
         let mut evt = LogEvent::default();
 
+        if let Some(seq) = get_any(val, &["sequenceId", "sequence_id"]).and_then(|v| v.as_i64()) {
+            if seq > 0 {
+                evt.sequence_id = seq as u64;
+            }
+        }
+
         if let Some(ts_s) = get_str_any(val, &["timestampUtc", "timestamp", "ts", "@t", "time"]) {
             evt.timestamp_utc = ts_s.to_string();
             if let Some(ms) = parse_iso_to_epoch_ms(ts_s) {

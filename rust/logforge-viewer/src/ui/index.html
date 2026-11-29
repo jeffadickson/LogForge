@@ -178,8 +178,10 @@
     tbody tr.selected { background: var(--accent-dim); }
     tbody tr.group-row { background: var(--panel-alt); cursor: default; }
     tbody tr.group-row td { padding: 6px 10px; font-weight: 700; color: var(--accent); border-bottom: 1px solid var(--border); }
-    td { padding: 5px 10px; vertical-align: middle; white-space: nowrap; }
-    td.msg-cell { white-space: normal; word-break: break-word; max-width: 560px; }
+    tbody tr:not(.virt-spacer) { height: 27px; }
+    tbody tr.virt-spacer td { padding: 0; border: none; height: 0; }
+    td { padding: 4px 10px; vertical-align: middle; white-space: nowrap; }
+    td.msg-cell { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 560px; }
     .mono { font-family: var(--mono); }
     .sev-pill {
       display: inline-block; padding: 1px 6px; border-radius: 4px;
@@ -278,6 +280,7 @@
     <button id="btnDemo" class="primary">Emit Demo</button>
     <button id="btnExport">Export NDJSON</button>
     <button id="btnClear" class="danger">Clear</button>
+    <button id="btnToken" title="Set API Bearer Token">Token</button>
     <button id="btnTheme" title="Toggle Dark/Light theme">Theme</button>
     <button id="btnHelp" title="Keyboard shortcuts (?)">?</button>
   </header>
@@ -426,6 +429,7 @@
 <script>
 const state = {
   events: [],
+  flatItems: [],
   paused: false,
   buffered: [],
   follow: true,
@@ -441,8 +445,27 @@ const state = {
   groupBy: 'None',
   lastSeq: 0,
   savedFilters: [],
-  activeTab: 'overview'
+  activeTab: 'overview',
+  apiToken: new URLSearchParams(location.search).get('token') || localStorage.getItem('logforge_api_token') || ''
 };
+
+function authUrl(url) {
+  if (!state.apiToken) return url;
+  const sep = url.includes('?') ? '&' : '?';
+  return `${url}${sep}token=${encodeURIComponent(state.apiToken)}`;
+}
+
+async function apiFetch(url, opts = {}) {
+  const headers = new Headers(opts.headers || {});
+  if (state.apiToken) {
+    headers.set('Authorization', `Bearer ${state.apiToken}`);
+  }
+  const res = await fetch(url, { ...opts, headers });
+  if (res.status === 401) {
+    showToast('401 Unauthorized — click "Token" in header to configure Bearer token.');
+  }
+  return res;
+}
 
 const els = {
   body: document.getElementById('eventsBody'),
@@ -742,13 +765,16 @@ function updateStatsAndSparkline(filtered) {
   }).join('');
 }
 
+const ROW_HEIGHT = 27;
+const OVERSCAN = 20;
+
 function renderTable() {
   const filtered = state.events.filter(matchesClientFilter);
   updateStatsAndSparkline(filtered);
 
-  const rows = [];
+  const flat = [];
   if (state.groupBy === 'None') {
-    for (const evt of filtered) rows.push(renderEventRow(evt));
+    for (const evt of filtered) flat.push({ kind: 'evt', evt });
   } else {
     const groups = new Map();
     for (const evt of filtered) {
@@ -758,15 +784,45 @@ function renderTable() {
     }
     for (const [gk, items] of groups.entries()) {
       const errs = items.filter(x => x.level === 'Error' || x.level === 'Fatal').length;
-      rows.push(`<tr class="group-row"><td colspan="9">${esc(gk)} <span class="badge">${items.length}</span>${errs ? ` <span class="badge err">${errs} err</span>` : ''}</td></tr>`);
-      for (const evt of items) rows.push(renderEventRow(evt));
+      flat.push({ kind: 'group', gk, count: items.length, errs });
+      for (const evt of items) flat.push({ kind: 'evt', evt });
     }
   }
-
-  els.body.innerHTML = rows.join('');
+  state.flatItems = flat;
+  renderVirtualWindow();
   if (state.follow && !state.paused) {
     els.tableWrap.scrollTop = els.tableWrap.scrollHeight;
+    renderVirtualWindow();
   }
+}
+
+function renderVirtualWindow() {
+  const flat = state.flatItems;
+  const total = flat.length;
+  if (total === 0) {
+    els.body.innerHTML = '';
+    return;
+  }
+  const viewH = Math.max(ROW_HEIGHT * 10, els.tableWrap.clientHeight || 500);
+  const scrollTop = Math.max(0, els.tableWrap.scrollTop || 0);
+  const start = Math.max(0, Math.floor(scrollTop / ROW_HEIGHT) - OVERSCAN);
+  const visibleCount = Math.ceil(viewH / ROW_HEIGHT) + OVERSCAN * 2;
+  const end = Math.min(total, start + visibleCount);
+
+  const topPad = start * ROW_HEIGHT;
+  const botPad = (total - end) * ROW_HEIGHT;
+  const parts = [];
+  if (topPad > 0) parts.push(`<tr class="virt-spacer"><td colspan="9" style="height:${topPad}px"></td></tr>`);
+  for (let i = start; i < end; i++) {
+    const item = flat[i];
+    if (item.kind === 'group') {
+      parts.push(`<tr class="group-row"><td colspan="9">${esc(item.gk)} <span class="badge">${item.count}</span>${item.errs ? ` <span class="badge err">${item.errs} err</span>` : ''}</td></tr>`);
+    } else {
+      parts.push(renderEventRow(item.evt));
+    }
+  }
+  if (botPad > 0) parts.push(`<tr class="virt-spacer"><td colspan="9" style="height:${botPad}px"></td></tr>`);
+  els.body.innerHTML = parts.join('');
 }
 
 function renderEventRow(evt) {
@@ -860,7 +916,7 @@ function renderInspector() {
       return;
     }
     els.inspBody.innerHTML = `<div class="artifacts-grid">${arts.map((a, idx) => {
-      const fileUrl = `/api/artifacts/file?seq=${evt.sequenceId}&index=${idx}`;
+      const fileUrl = authUrl(`/api/artifacts/file?seq=${evt.sequenceId}&index=${idx}`);
       const isImg = a.kind === 'screenshot';
       const btnLabel = isImg ? 'Open Screenshot in OS' : (a.kind === 'playwright_trace' ? 'Open Playwright Trace' : 'Open Artifact');
       return `<div class="artifact-card">
@@ -909,7 +965,7 @@ window.copyText = txt => {
 };
 window.openModal = url => { els.modalImg.src = url; els.imgModal.style.display = 'flex'; };
 window.openArtifact = async (seq, index) => {
-  const res = await fetch(`/api/artifacts/open?seq=${seq}&index=${index}`, { method: 'POST' });
+  const res = await apiFetch(`/api/artifacts/open?seq=${seq}&index=${index}`, { method: 'POST' });
   const data = await res.json();
   showToast(data.message || (data.success ? 'Opened artifact' : 'Failed to open artifact'));
 };
@@ -1021,13 +1077,14 @@ function syncLevelButtons() {
 
 async function loadInitial() {
   const [healthRes, eventsRes, filtersRes] = await Promise.all([
-    fetch('/api/health'),
-    fetch('/api/events?limit=5000'),
-    fetch('/api/filters')
+    apiFetch('/api/health'),
+    apiFetch('/api/events?limit=50000'),
+    apiFetch('/api/filters')
   ]);
+  if (!healthRes.ok || !eventsRes.ok) return;
   const health = await healthRes.json();
   const evData = await eventsRes.json();
-  state.savedFilters = await filtersRes.json();
+  state.savedFilters = filtersRes.ok ? await filtersRes.json() : [];
 
   els.enginePill.textContent = health.engine || 'LogForge';
   els.portsPill.textContent = `TCP:${health.tcpPort ?? '-'} UDP:${health.udpPort ?? '-'}`;
@@ -1042,7 +1099,7 @@ async function loadInitial() {
 let sse = null;
 function connectSse() {
   if (sse) sse.close();
-  sse = new EventSource(`/api/stream?afterSeq=${state.lastSeq}`);
+  sse = new EventSource(authUrl(`/api/stream?afterSeq=${state.lastSeq}`));
   sse.onopen = () => { els.footerRight.textContent = 'SSE connected'; };
   sse.onerror = () => { els.footerRight.textContent = 'SSE reconnecting...'; };
   sse.onmessage = e => {
@@ -1074,7 +1131,14 @@ document.querySelectorAll('.tab-btn').forEach(btn => {
   };
 });
 
+let virtRaf = 0;
 els.tableWrap.addEventListener('scroll', () => {
+  if (!virtRaf) {
+    virtRaf = requestAnimationFrame(() => {
+      virtRaf = 0;
+      renderVirtualWindow();
+    });
+  }
   const atBottom = els.tableWrap.scrollHeight - els.tableWrap.scrollTop - els.tableWrap.clientHeight < 24;
   if (!atBottom && state.follow) {
     state.follow = false;
@@ -1087,7 +1151,10 @@ els.btnFollow.onclick = () => {
   state.follow = !state.follow;
   els.btnFollow.textContent = state.follow ? 'Follow: ON' : 'Follow: OFF';
   els.btnFollow.classList.toggle('active', state.follow);
-  if (state.follow) els.tableWrap.scrollTop = els.tableWrap.scrollHeight;
+  if (state.follow) {
+    els.tableWrap.scrollTop = els.tableWrap.scrollHeight;
+    renderVirtualWindow();
+  }
 };
 
 els.btnPause.onclick = () => {
@@ -1102,12 +1169,12 @@ els.btnPause.onclick = () => {
 };
 
 document.getElementById('btnDemo').onclick = async () => {
-  await fetch('/api/demo', { method: 'POST' });
+  await apiFetch('/api/demo', { method: 'POST' });
   showToast('Emitted LiveBarn demo events + PNG & Playwright trace');
 };
 
 document.getElementById('btnClear').onclick = async () => {
-  await fetch('/api/clear', { method: 'POST' });
+  await apiFetch('/api/clear', { method: 'POST' });
   state.events = [];
   state.buffered = [];
   state.selectedSeq = null;
@@ -1120,7 +1187,16 @@ document.getElementById('btnClear').onclick = async () => {
 document.getElementById('btnExport').onclick = () => {
   const q = encodeURIComponent(state.query);
   const lvls = encodeURIComponent([...state.activeLevels].join(','));
-  window.location.href = `/api/export?levels=${lvls}&q=${q}`;
+  window.location.href = authUrl(`/api/export?levels=${lvls}&q=${q}`);
+};
+
+document.getElementById('btnToken').onclick = () => {
+  const next = prompt('Enter LogForge API Bearer Token (blank to clear):', state.apiToken || '');
+  if (next === null) return;
+  state.apiToken = next.trim();
+  if (state.apiToken) localStorage.setItem('logforge_api_token', state.apiToken);
+  else localStorage.removeItem('logforge_api_token');
+  loadInitial().catch(err => showToast('Reload error: ' + err.message));
 };
 
 document.getElementById('btnTheme').onclick = () => {
@@ -1213,7 +1289,7 @@ els.savedFiltersList.addEventListener('click', async e => {
   if (del) {
     e.stopPropagation();
     const name = del.dataset.delFilter;
-    await fetch(`/api/filters/${encodeURIComponent(name)}`, { method: 'DELETE' });
+    await apiFetch(`/api/filters/${encodeURIComponent(name)}`, { method: 'DELETE' });
     state.savedFilters = state.savedFilters.filter(f => f.name !== name);
     renderSavedFilters();
     return;
@@ -1250,7 +1326,7 @@ document.getElementById('btnSaveFilter').onclick = async () => {
     onlyWithArtifacts: state.onlyArtifacts,
     groupBy: state.groupBy
   };
-  const res = await fetch('/api/filters', {
+  const res = await apiFetch('/api/filters', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload)
