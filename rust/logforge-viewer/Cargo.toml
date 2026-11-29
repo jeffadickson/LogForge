@@ -1,0 +1,20 @@
+[package]
+name = "logforge_viewer"
+version = "0.1.0"
+edition = "2021"
+description = "Flagship zero-dependency Rust standalone & embeddable LogForge viewer (Web UI, Pretty Truecolor TUI, TCP/UDP/OTLP/Chainsaw XML ingest)"
+
+[lib]
+name = "logforge_viewer"
+path = "src/lib.rs"
+
+[[bin]]
+name = "logforge-rs"
+path = "src/main.rs"
+
+[[example]]
+name = "embedded_demo"
+path = "examples/embedded_demo.rs"
+
+[dependencies]
+logforge = { path = "../../sdks/rust/logforge" }

@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0</TargetFramework>
+    <RootNamespace>LogForge.Cli</RootNamespace>
+    <AssemblyName>LogForge.Cli</AssemblyName>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\LogForge.Core\LogForge.Core.csproj" />
+    <ProjectReference Include="..\LogForge.Host\LogForge.Host.csproj" />
+    <ProjectReference Include="..\LogForge.Tui\LogForge.Tui.csproj" />
+    <ProjectReference Include="..\LogForge.StaticLogger\LogForge.StaticLogger.csproj" />
+  </ItemGroup>
+</Project>

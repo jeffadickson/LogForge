@@ -1,0 +1,13 @@
+bin/
+obj/
+.vs/
+*.user
+target/
+__pycache__/
+*.pyc
+build/
+.sandbox/
+*.log
+*.zip
+*.png
+!docs/**/*.png

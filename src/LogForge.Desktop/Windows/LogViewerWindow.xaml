@@ -1,0 +1,10 @@
+<Window x:Class="LogForge.Desktop.Windows.LogViewerWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:controls="clr-namespace:LogForge.Desktop.Controls"
+        Title="LogForge — Live Structured Chainsaw Viewer"
+        Width="1360" Height="840"
+        WindowStartupLocation="CenterScreen"
+        Background="#0B1120">
+    <controls:LogViewerControl x:Name="ViewerControl"/>
+</Window>

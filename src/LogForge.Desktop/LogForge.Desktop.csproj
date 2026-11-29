@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net11.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <RootNamespace>LogForge.Desktop</RootNamespace>
+    <AssemblyName>LogForge.Desktop</AssemblyName>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\LogForge.Core\LogForge.Core.csproj" />
+    <ProjectReference Include="..\LogForge.Host\LogForge.Host.csproj" />
+    <ProjectReference Include="..\LogForge.StaticLogger\LogForge.StaticLogger.csproj" />
+  </ItemGroup>
+</Project>

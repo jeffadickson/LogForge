@@ -1,0 +1,760 @@
+using System.Collections.ObjectModel;
+using System.Diagnostics;
+using System.Net;
+using System.Net.Http.Json;
+using System.Net.Sockets;
+using System.Text;
+using System.Text.Json;
+using LogForge.Core.Bridges;
+using LogForge.Core.Demo;
+using LogForge.Core.Ingestion;
+using LogForge.Core.Models;
+using LogForge.Core.Protocol;
+using LogForge.Core.Query;
+using LogForge.Core.Storage;
+using LogForge.Core.Units;
+using LogForge.Host;
+using LogForge.Host.Logging;
+using LogForge.Host.Web;
+using LogForge.SharpUnits;
+using LogForge.StaticLogger;
+using LogForge.Tui;
+using Microsoft.Extensions.Logging;
+
+namespace LogForge.Tests;
+
+public static class Program
+{
+    public static async Task<int> Main()
+    {
+        var tests = new (string Name, Func<Task> Run)[]
+        {
+            ("Store_RingBuffer_PauseAndCatchup_Subscribe", TestStoreRingBufferAndPauseAsync),
+            ("Store_CapacityOne_Boundary", TestStoreCapacityOneAsync),
+            ("Store_ConcurrentMultiThreadStress", TestStoreConcurrentStressAsync),
+            ("Store_ExportAndImportNdjsonRoundTrip", TestStoreExportImportAsync),
+            ("QueryEvaluator_StructuredAndFullText", TestQueryEvaluatorAsync),
+            ("QueryEvaluator_SinceUtcTimeWindow", TestQuerySinceUtcAsync),
+            ("QueryEvaluator_SharpUnits_UnitAwareConversion", TestSharpUnitsQueriesAsync),
+            ("SharpUnits_ConverterAndEnvelopeParser", TestSharpUnitsSupportAsync),
+            ("SharpUnits_AdapterAndStoreIntegration", TestSharpUnitsAdapterAsync),
+            ("SavedFilterStore_DefaultsAndPersistence", TestSavedFilterStoreAsync),
+            ("SavedFilterStore_OverwriteAndCorruptRecovery", TestSavedFilterCorruptRecoveryAsync),
+            ("ChainsawXml_And_NdjsonSerializer", TestChainsawXmlAndSerializerAsync),
+            ("ChainsawXml_Cdata_Entities_MultiEvent_Malformed", TestChainsawXmlEdgeCasesAsync),
+            ("OtlpParser_AllValueTypesAndSeverityNumbers", TestOtlpParserEdgeCasesAsync),
+            ("Tcp_Udp_FileTailer_Ingestion", TestTcpUdpAndFileTailerAsync),
+            ("FileTailer_TruncationAndRotation", TestFileTailerTruncationAsync),
+            ("DotNet_ILogger_And_TraceSource_Bridges", TestDotNetLoggingBridgesAsync),
+            ("CSharp_StaticLogger_Scopes_Stages_Artifacts", TestStaticLoggerAsync),
+            ("CSharp_StaticLogger_ZeroAlloc_And_ZeroEval_WhenDisabled", TestStaticLoggerZeroOverheadAsync),
+            ("CSharp_StaticLogger_AutoOff_And_LiveToggle", TestStaticLoggerAutoOffToggleAsync),
+            ("WebServer_Api_Otlp_ArtifactSecurity_Sse", TestWebServerAndSseAsync),
+            ("WebServer_FiltersCrud_Export_Clear", TestWebServerCrudAndExportAsync),
+            ("TuiRenderer_Live_And_PausedBuffered", TestTuiRendererAsync),
+            ("TuiRenderer_SavedFiltersModal_SearchBar_NarrowAndWide", TestTuiRendererModesAsync),
+            ("DemoDataGenerator_ProducesValidPngAndZip", TestDemoDataGeneratorFilesAsync)
+        };
+
+        int failed = 0;
+        foreach (var (name, run) in tests)
+        {
+            try
+            {
+                await run().ConfigureAwait(false);
+                Console.WriteLine($"[PASS] {name}");
+            }
+            catch (Exception ex)
+            {
+                failed++;
+                Console.Error.WriteLine($"[FAIL] {name}: {ex}");
+            }
+        }
+
+        Console.WriteLine($"Summary: {tests.Length - failed}/{tests.Length} passed.");
+        return failed == 0 ? 0 : 1;
+    }
+
+    private static void Assert(bool condition, string message)
+    {
+        if (!condition) throw new InvalidOperationException("Assertion failed: " + message);
+    }
+
+    private static async Task TestStoreRingBufferAndPauseAsync()
+    {
+        var store = new LogEventStore(capacity: 5);
+        for (int i = 1; i <= 8; i++)
+        {
+            store.Append(new LogEvent { Message = $"msg-{i}", Machine = "M1", RunId = i <= 4 ? "run-a" : "run-b" });
+        }
+
+        Assert(store.Count == 5, $"Expected count 5, got {store.Count}");
+        Assert(store.TotalIngested == 8, $"Expected TotalIngested 8, got {store.TotalIngested}");
+        Assert(store.LatestSequenceId == 8, $"Expected LatestSequenceId 8, got {store.LatestSequenceId}");
+
+        var snap = store.GetSnapshot();
+        Assert(snap[0].SequenceId == 4 && snap[^1].SequenceId == 8, "Ring buffer did not retain newest 5 events.");
+
+        long pausedAt = 6;
+        Assert(store.CountAfter(pausedAt) == 2, "Pause buffered count mismatch.");
+        var catchup = store.GetEventsAfter(pausedAt);
+        Assert(catchup.Count == 2 && catchup[0].SequenceId == 7 && catchup[1].SequenceId == 8, "Catchup failed.");
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+        var received = new List<LogEvent>();
+        var subTask = Task.Run(async () =>
+        {
+            await foreach (var ev in store.Subscribe(cancellationToken: cts.Token))
+            {
+                received.Add(ev);
+                if (received.Count == 2) break;
+            }
+        }, cts.Token);
+
+        await Task.Delay(30, cts.Token);
+        store.Append(new LogEvent { Message = "live-1" });
+        store.Append(new LogEvent { Message = "live-2" });
+        await subTask;
+        Assert(received.Count == 2 && received[1].Message == "live-2", "Subscriber missed live events.");
+    }
+
+    private static Task TestStoreCapacityOneAsync()
+    {
+        var store = new LogEventStore(capacity: 1);
+        store.Append(new LogEvent { Message = "one" });
+        store.Append(new LogEvent { Message = "two" });
+        Assert(store.Count == 1, "Capacity-1 store count mismatch.");
+        Assert(store.GetSnapshot()[0].Message == "two", "Capacity-1 store should hold newest.");
+        Assert(!store.TryGetBySequenceId(1, out _), "Evicted sequence 1 should not resolve.");
+        Assert(store.TryGetBySequenceId(2, out var found) && found?.Message == "two", "Sequence 2 should resolve.");
+        return Task.CompletedTask;
+    }
+
+    private static async Task TestStoreConcurrentStressAsync()
+    {
+        var store = new LogEventStore(capacity: 10_000);
+        var tasks = Enumerable.Range(0, 8).Select(t => Task.Run(() =>
+        {
+            for (int i = 0; i < 500; i++)
+                store.Append(new LogEvent { Message = $"t{t}-{i}", Machine = $"M{t}" });
+        })).ToArray();
+        await Task.WhenAll(tasks);
+
+        Assert(store.Count == 4000, $"Expected 4000 events, got {store.Count}");
+        Assert(store.TotalIngested == 4000, "TotalIngested mismatch.");
+        var snap = store.GetSnapshot();
+        for (int i = 1; i < snap.Count; i++)
+        {
+            Assert(snap[i].SequenceId == snap[i - 1].SequenceId + 1, "SequenceIds must be strictly monotonic.");
+        }
+    }
+
+    private static async Task TestStoreExportImportAsync()
+    {
+        var s1 = new LogEventStore();
+        s1.Append(new LogEvent { Level = LogSeverity.Info, Message = "keep", RunId = "r1" });
+        s1.Append(new LogEvent { Level = LogSeverity.Error, Message = "err-export", RunId = "r2" });
+
+        using var ms = new MemoryStream();
+        await s1.ExportNdjsonAsync(ms, new LogFilter { Levels = [LogSeverity.Error] });
+        ms.Position = 0;
+
+        var s2 = new LogEventStore();
+        int imported = await s2.ImportNdjsonAsync(ms);
+        Assert(imported == 1 && s2.Count == 1 && s2.GetSnapshot()[0].Message == "err-export", "Export/Import filtered mismatch.");
+    }
+
+    private static Task TestQueryEvaluatorAsync()
+    {
+        var evt = new LogEvent
+        {
+            Level = LogSeverity.Warn,
+            Logger = "LiveBarn.Capture",
+            Message = "Slow frame capture on rink 2",
+            RunId = "run-live-9",
+            Machine = "WIN-CAP-01",
+            Stage = "CaptureClip",
+            ElapsedMs = 820.5,
+            Properties = new ReadOnlyDictionary<string, object?>(new Dictionary<string, object?>
+            {
+                ["ClipNumber"] = 42,
+                ["PageId"] = "page-rink-2"
+            }),
+            Artifacts = [new LogArtifact(LogArtifact.KindScreenshot, "shot.png")]
+        };
+
+        Assert(LogQueryEvaluator.Matches(evt, new LogFilter { SearchQuery = "ClipNumber=42 ElapsedMs>500 has:screenshot level>=warn" }),
+            "Compound query should match.");
+        Assert(!LogQueryEvaluator.Matches(evt, new LogFilter { SearchQuery = "ClipNumber=99" }),
+            "Mismatched ClipNumber should not match.");
+        Assert(LogQueryEvaluator.Matches(evt, new LogFilter { SearchQuery = "\"rink 2\" PageId~rink" }),
+            "Quoted substring + ~ operator should match.");
+        Assert(!LogQueryEvaluator.Matches(evt, new LogFilter { SearchQuery = "-has:screenshot" }),
+            "Negated predicate should exclude event.");
+        Assert(LogQueryEvaluator.Matches(evt, new LogFilter { SearchQuery = "ClipNumber=999 OR regex:/slow.*rink/i" }),
+            "OR + regex query should match.");
+        Assert(!LogQueryEvaluator.Matches(evt, new LogFilter { SearchQuery = "regex:/^doesnotmatch$/" }),
+            "Non-matching regex should fail.");
+
+        return Task.CompletedTask;
+    }
+
+    private static Task TestQuerySinceUtcAsync()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var oldEvt = new LogEvent { Message = "old", TimestampUtc = now.AddMinutes(-10) };
+        var freshEvt = new LogEvent { Message = "fresh", TimestampUtc = now.AddSeconds(-10) };
+        var f = new LogFilter { SinceUtc = now.AddMinutes(-1) };
+        Assert(!LogQueryEvaluator.Matches(oldEvt, f), "Old event should be excluded by SinceUtc.");
+        Assert(LogQueryEvaluator.Matches(freshEvt, f), "Fresh event should pass SinceUtc.");
+        return Task.CompletedTask;
+    }
+
+    private static Task TestSharpUnitsQueriesAsync()
+    {
+        var evt = new LogEvent
+        {
+            Message = "Power rail telemetry",
+            ElapsedMs = 750.0,
+            Properties = new ReadOnlyDictionary<string, object?>(new Dictionary<string, object?>
+            {
+                ["SupplyVoltage"] = new UnitQuantity(1, "si.voltage", 3.31, "V", 0.01),
+                ["RailCurrent"] = new UnitQuantity(1, "si.current", 0.42, "A", 0.005)
+            })
+        };
+
+        Assert(LogQueryEvaluator.Matches(evt, new LogFilter { SearchQuery = "has:quantity kind:si.voltage" }), "has:quantity/kind failed.");
+        Assert(LogQueryEvaluator.Matches(evt, new LogFilter { SearchQuery = "SupplyVoltage>3000mV SupplyVoltage<4V" }), "mV/V unit conversion failed.");
+        Assert(LogQueryEvaluator.Matches(evt, new LogFilter { SearchQuery = "RailCurrent>=400mA ElapsedMs>0.5s" }), "mA/s unit conversion failed.");
+        Assert(!LogQueryEvaluator.Matches(evt, new LogFilter { SearchQuery = "SupplyVoltage>5V" }), "SupplyVoltage>5V should be false.");
+        return Task.CompletedTask;
+    }
+
+    private static Task TestSharpUnitsSupportAsync()
+    {
+        Assert(SharpUnitsSupport.TryParseWithUnit("3300mV", out double v, out var vu) && Math.Abs(v - 3.3) < 1e-9 && vu == "V", "mV parse failed.");
+        Assert(SharpUnitsSupport.TryParseWithUnit("400mA", out double a, out var au) && Math.Abs(a - 0.4) < 1e-9 && au == "A", "mA parse failed.");
+        Assert(SharpUnitsSupport.TryParseWithUnit("25degC", out double k, out var ku) && Math.Abs(k - 298.15) < 1e-9 && ku == "K", "degC parse failed.");
+        Assert(SharpUnitsSupport.TryParseWithUnit("10Mbps", out double bps, out var bu) && Math.Abs(bps - 1e7) < 1e-6 && bu == "bps", "Mbps parse failed.");
+        return Task.CompletedTask;
+    }
+
+    private static Task TestSharpUnitsAdapterAsync()
+    {
+        var store = new LogEventStore();
+        using var bridge = LogForgeStaticBridge.AttachToStore(store);
+
+        Log.Configure(c => { c.Application = "UnitsApp"; c.Enabled = true; });
+        LogSharpUnits.LogMeasurement("SupplyVoltage", 3.31, 0.01, "si.voltage", "V", ("ClipNumber", 42));
+        LogSharpUnits.AppendQuantity(store, "Manual spec", "RailCurrent", new QuantitySpec("si.current", 0.42, "A", 0.005), runId: "run-u1");
+
+        Log.Shutdown();
+        var snap = store.GetSnapshot();
+        Assert(snap.Count == 2, $"Expected 2 SharpUnits events, got {snap.Count}");
+        Assert(LogQueryEvaluator.Matches(snap[0], new LogFilter { SearchQuery = "SupplyVoltage>3000mV kind:si.voltage" }), "Static quantity query failed.");
+        Assert(LogQueryEvaluator.Matches(snap[1], new LogFilter { SearchQuery = "RailCurrent>=400mA" }), "Adapter AppendQuantity query failed.");
+        return Task.CompletedTask;
+    }
+
+    private static Task TestSavedFilterStoreAsync()
+    {
+        var tmp = Path.Combine(Path.GetTempPath(), $"logforge-filters-{Guid.NewGuid():N}.json");
+        try
+        {
+            var fs1 = new SavedFilterStore(tmp);
+            Assert(fs1.GetAll().Count >= 4, "Default presets missing.");
+
+            fs1.Save(new SavedFilter
+            {
+                Name = "Clip42",
+                SearchQuery = "ClipNumber=42",
+                Levels = [LogSeverity.Warn, LogSeverity.Error]
+            });
+
+            var fs2 = new SavedFilterStore(tmp);
+            var loaded = fs2.GetAll().FirstOrDefault(f => f.Name == "Clip42");
+            Assert(loaded is not null && loaded.SearchQuery == "ClipNumber=42", "Saved filter did not persist.");
+            Assert(fs2.Delete("Clip42"), "Delete should return true.");
+        }
+        finally
+        {
+            if (File.Exists(tmp)) File.Delete(tmp);
+        }
+        return Task.CompletedTask;
+    }
+
+    private static Task TestSavedFilterCorruptRecoveryAsync()
+    {
+        var tmp = Path.Combine(Path.GetTempPath(), $"logforge-corrupt-{Guid.NewGuid():N}.json");
+        try
+        {
+            File.WriteAllText(tmp, "{not valid json!!!");
+            var fs = new SavedFilterStore(tmp);
+            Assert(fs.GetAll().Count >= 4, "Corrupt filter file should recover to defaults.");
+
+            fs.Save(new SavedFilter { Name = "OverwriteMe", SearchQuery = "v1" });
+            fs.Save(new SavedFilter { Name = "overwriteme", SearchQuery = "v2" });
+            var hits = fs.GetAll().Where(f => f.Name.Equals("OverwriteMe", StringComparison.OrdinalIgnoreCase)).ToList();
+            Assert(hits.Count == 1 && hits[0].SearchQuery == "v2", "Case-insensitive overwrite failed.");
+        }
+        finally
+        {
+            if (File.Exists(tmp)) File.Delete(tmp);
+        }
+        return Task.CompletedTask;
+    }
+
+    private static Task TestChainsawXmlAndSerializerAsync()
+    {
+        const string xml = """
+            <log4j:event logger="LiveBarn.Log4Net" timestamp="1764432000000" level="ERROR" thread="19">
+              <log4j:message>Clip download failed</log4j:message>
+              <log4j:throwable>System.IO.IOException: Disk full</log4j:throwable>
+              <log4j:properties>
+                <log4j:data name="RunId" value="run-xml-1" />
+                <log4j:data name="ClipNumber" value="77" />
+                <log4j:data name="ScreenshotPath" value="C:\temp\err77.png" />
+              </log4j:properties>
+            </log4j:event>
+            """;
+
+        Assert(LogEventSerializer.TryParsePayload(xml, out var events) && events.Count == 1, "Chainsaw XML failed to parse.");
+        var e = events[0];
+        Assert(e.Level == LogSeverity.Error && e.RunId == "run-xml-1", "XML level/RunId mapping incorrect.");
+        Assert(e.Exception?.Contains("Disk full") == true, "XML throwable missing.");
+        Assert(e.Artifacts.Any(a => a.Kind == LogArtifact.KindScreenshot && a.Path == @"C:\temp\err77.png"),
+            "ScreenshotPath property was not promoted to LogArtifact.");
+
+        var roundTripJson = LogEventSerializer.SerializeNdjsonLine(e);
+        Assert(LogEventSerializer.TryParseNdjsonLine(roundTripJson, out var rt) && rt is not null, "NDJSON roundtrip failed.");
+        Assert(rt!.RunId == "run-xml-1" && rt.Artifacts.Count == 1, "NDJSON roundtrip lost fields.");
+        return Task.CompletedTask;
+    }
+
+    private static Task TestChainsawXmlEdgeCasesAsync()
+    {
+        const string multiXml = """
+            <log4j:event logger="L1" timestamp="1764432000000" level="WARN" thread="worker-1">
+              <log4j:message><![CDATA[A & B <tag>]]></log4j:message>
+            </log4j:event>
+            <log4j:event logger="L2" timestamp="1764432001000" level="FATAL" thread="worker-2">
+              <log4j:message>Second &amp; final</log4j:message>
+            </log4j:event>
+            """;
+        Assert(LogEventSerializer.TryParsePayload(multiXml, out var evs) && evs.Count == 2, "Multi-event Chainsaw XML failed.");
+        Assert(evs[0].Message == "A & B <tag>" && evs[1].Level == LogSeverity.Fatal, "CDATA/entities mismatch.");
+        Assert(!LogEventSerializer.TryParsePayload("<log4j:event broken", out _), "Malformed XML should return false cleanly.");
+        return Task.CompletedTask;
+    }
+
+    private static Task TestOtlpParserEdgeCasesAsync()
+    {
+        const string otlp = """
+            {
+              "resourceLogs": [{
+                "resource": { "attributes": [
+                  { "key": "service.name", "value": { "stringValue": "Svc" } },
+                  { "key": "host.name", "value": { "stringValue": "HOST-1" } }
+                ]},
+                "scopeLogs": [{
+                  "scope": { "name": "ScopeX" },
+                  "logRecords": [{
+                    "timeUnixNano": "1764432000000000000",
+                    "severityNumber": 21,
+                    "body": { "stringValue": "Fatal numeric sev" },
+                    "attributes": [
+                      { "key": "RetryCount", "value": { "intValue": "3" } },
+                      { "key": "Healthy", "value": { "boolValue": false } }
+                    ]
+                  }]
+                }]
+              }]
+            }
+            """;
+        var parsed = OtlpLogParser.ParseOtlpJson(otlp);
+        Assert(parsed.Count == 1 && parsed[0].Level == LogSeverity.Fatal, "OTLP severityNumber 21 should map to Fatal.");
+        Assert(parsed[0].Machine == "HOST-1" && parsed[0].Application == "Svc", "OTLP resource mapping failed.");
+        return Task.CompletedTask;
+    }
+
+    private static async Task TestTcpUdpAndFileTailerAsync()
+    {
+        var store = new LogEventStore();
+        var tmpFile = Path.Combine(Path.GetTempPath(), $"logforge-tail-{Guid.NewGuid():N}.ndjson");
+        await File.WriteAllTextAsync(tmpFile, "{\"message\":\"from-file-1\",\"runId\":\"r-file\"}\n");
+
+        await using var ingest = new LogForgeIngestService(store);
+        var opts = new LogForgeIngestOptions { TcpPort = 0, UdpPort = 0 };
+        opts.TailFiles.Add(tmpFile);
+        ingest.Start(opts);
+
+        Assert(ingest.TcpPort > 0 && ingest.UdpPort > 0, "Listeners failed to bind ephemeral ports.");
+
+        using (var tcp = new TcpClient())
+        {
+            await tcp.ConnectAsync(IPAddress.Loopback, ingest.TcpPort!.Value);
+            await using var writer = new StreamWriter(tcp.GetStream(), new UTF8Encoding(false)) { AutoFlush = true };
+            await writer.WriteLineAsync("{\"message\":\"from-tcp\",\"runId\":\"r-tcp\",\"level\":\"Warn\"}");
+        }
+
+        using (var udp = new UdpClient())
+        {
+            var bytes = Encoding.UTF8.GetBytes("{\"message\":\"from-udp\",\"runId\":\"r-udp\",\"level\":\"Error\"}\n");
+            await udp.SendAsync(bytes, bytes.Length, new IPEndPoint(IPAddress.Loopback, ingest.UdpPort!.Value));
+        }
+
+        await File.AppendAllTextAsync(tmpFile, "{\"message\":\"from-file-2\",\"runId\":\"r-file\"}\n");
+
+        var deadline = DateTime.UtcNow.AddSeconds(5);
+        while (store.Count < 4 && DateTime.UtcNow < deadline)
+        {
+            await Task.Delay(30);
+        }
+
+        var msgs = store.GetSnapshot().Select(x => x.Message).ToHashSet();
+        Assert(msgs.Contains("from-tcp"), "Missing TCP message");
+        Assert(msgs.Contains("from-udp"), "Missing UDP message");
+        Assert(msgs.Contains("from-file-1") && msgs.Contains("from-file-2"), "Missing FileTailer messages");
+
+        if (File.Exists(tmpFile)) File.Delete(tmpFile);
+    }
+
+    private static async Task TestFileTailerTruncationAsync()
+    {
+        var store = new LogEventStore();
+        var tmpFile = Path.Combine(Path.GetTempPath(), $"logforge-rot-{Guid.NewGuid():N}.ndjson");
+        await File.WriteAllTextAsync(tmpFile, "{\"message\":\"before-rot-very-long-line-to-exceed-after-rot\"}\n");
+
+        await using var tailer = new NdjsonFileTailer(store, tmpFile, TimeSpan.FromMilliseconds(40));
+        tailer.Start();
+        var deadline = DateTime.UtcNow.AddSeconds(3);
+        while (store.Count < 1 && DateTime.UtcNow < deadline) await Task.Delay(20);
+        Assert(store.Count == 1, "Initial line not tailed.");
+
+        // Truncate and write shorter content
+        await File.WriteAllTextAsync(tmpFile, "{\"message\":\"after-rot\"}\n");
+        deadline = DateTime.UtcNow.AddSeconds(3);
+        while (store.Count < 2 && DateTime.UtcNow < deadline) await Task.Delay(20);
+        Assert(store.GetSnapshot().Any(e => e.Message == "after-rot"), "File truncation reset failed.");
+        if (File.Exists(tmpFile)) File.Delete(tmpFile);
+    }
+
+    private static Task TestDotNetLoggingBridgesAsync()
+    {
+        var store = new LogEventStore();
+
+        using var factory = LoggerFactory.Create(b =>
+        {
+            b.SetMinimumLevel(LogLevel.Trace);
+            b.AddLogForge(store, o => o.Application = "BridgeApp");
+        });
+
+        var logger = factory.CreateLogger("LiveBarn.Service");
+        using (logger.BeginScope(new Dictionary<string, object?> { ["RunId"] = "run-il-1", ["PageId"] = "p-12" }))
+        {
+            logger.LogWarning("Stage {Stage} slow ({ElapsedMs}ms) shot={ScreenshotPath}", "LoadPage", 612.4, @"C:\temp\il.png");
+        }
+
+        var ts = new TraceSource("LegacyTrace", SourceLevels.All);
+        ts.Listeners.Add(new LogForgeTraceListener(store, "LegacyApp"));
+        ts.TraceInformation("RunId=run-ts-1 ClipNumber=15 Stage=Encode ElapsedMs=44.2");
+
+        var snap = store.GetSnapshot();
+        Assert(snap.Count == 2, $"Expected 2 bridged events, got {snap.Count}");
+        Assert(snap[0].RunId == "run-il-1" && snap[0].Stage == "LoadPage" && snap[0].ElapsedMs > 600, "ILogger promotion failed.");
+        Assert(snap[0].Artifacts.Any(a => a.Kind == LogArtifact.KindScreenshot), "ILogger artifact promotion failed.");
+        Assert(snap[1].RunId == "run-ts-1" && snap[1].Stage == "Encode", "TraceListener promotion failed.");
+        return Task.CompletedTask;
+    }
+
+    private static async Task TestStaticLoggerAsync()
+    {
+        var store = new LogEventStore();
+        using var bridge = LogForgeStaticBridge.AttachToStore(store);
+
+        Log.Configure(c =>
+        {
+            c.Application = "StaticApp";
+            c.Machine = "CSHARP-M1";
+            c.RunId = "run-cs-static";
+        });
+
+        using (Log.Correlation())
+        using (Log.Scope(("ClipNumber", 303), ("Language", "csharp")))
+        {
+            using (var st = Log.Stage("DownloadClip"))
+            {
+                await Task.Delay(15);
+                st.AttachArtifact("screenshot", @"C:\temp\s303.png", "Frame 303");
+            }
+            Log.PlaywrightTrace("Trace ready", @"C:\temp\t303.zip");
+            Log.Metric("CaptureFps", 59.94, "fps", ("ClipNumber", 303));
+        }
+
+        Log.ClearSinks();
+        Log.Shutdown();
+        var snap = store.GetSnapshot();
+        Assert(snap.Count == 3, $"Expected 3 static logger events, got {snap.Count}");
+        Assert(snap[0].Stage == "DownloadClip" && snap[0].ElapsedMs >= 10, "Stage timing missing.");
+        Assert(snap[0].Properties["ClipNumber"]?.ToString() == "303", "AsyncLocal scope missing.");
+        Assert(snap[0].Properties.ContainsKey("TraceId") && snap[0].Properties.ContainsKey("SpanId"), "Correlation IDs missing.");
+        Assert(snap[1].Artifacts[0].Kind == LogArtifact.KindPlaywrightTrace, "Playwright trace artifact missing.");
+        Assert(snap[2].Properties["MetricName"]?.ToString() == "CaptureFps", "Metric property missing.");
+    }
+
+    private static Task TestStaticLoggerZeroOverheadAsync()
+    {
+        Log.ClearSinks();
+        Log.Configure(c => { c.Enabled = false; });
+
+        int expensiveEvalCount = 0;
+        int Compute(int i)
+        {
+            expensiveEvalCount++;
+            return i * 2;
+        }
+
+        // Warmup JIT
+        for (int i = 0; i < 1000; i++)
+        {
+            Log.Debug($"Warmup {Compute(i)}", ("Idx", i));
+            using var sc = Log.Scope(("k", i));
+            using var st = Log.Stage("WarmStage");
+        }
+
+        long startTs = Stopwatch.GetTimestamp();
+        long beforeBytes = GC.GetAllocatedBytesForCurrentThread();
+        const int iterations = 100_000;
+        for (int i = 0; i < iterations; i++)
+        {
+            Log.Debug($"Clip {i} computed={Compute(i)}", ("Clip", i));
+            Log.Info("Static literal disabled", ("Clip", i));
+            using var sc = Log.Scope(("k", i));
+            using var st = Log.Stage("HotStage");
+            Log.Quantity("SupplyVoltage", 3.3, "si.voltage", "V");
+        }
+        long afterBytes = GC.GetAllocatedBytesForCurrentThread();
+        TimeSpan elapsed = Stopwatch.GetElapsedTime(startTs);
+        long allocBytes = afterBytes - beforeBytes;
+
+        Assert(expensiveEvalCount == 0, $"InterpolatedStringHandler should skip argument evaluation, got {expensiveEvalCount}");
+        Assert(allocBytes == 0, $"Expected 0 bytes allocated when disabled, allocated {allocBytes} bytes.");
+        double nsPerCall = elapsed.TotalNanoseconds / (iterations * 5.0);
+        Console.WriteLine($"  [Bench] 500k disabled C# calls: {elapsed.TotalMilliseconds:F2}ms ({nsPerCall:F2} ns/call, {allocBytes} bytes alloc)");
+        return Task.CompletedTask;
+    }
+
+    private static Task TestStaticLoggerAutoOffToggleAsync()
+    {
+        Log.ClearSinks();
+        Log.Configure(c => { c.Enabled = true; c.MinimumLevel = StaticLogLevel.Trace; });
+        Assert(!Log.IsAnyEnabled, "With 0 sinks and 0 dispatchers, IsAnyEnabled should auto-off.");
+
+        var list = new List<StaticLogRecord>();
+        void Sink(StaticLogRecord r) => list.Add(r);
+        Log.AddSink(Sink);
+        Assert(Log.IsAnyEnabled && Log.IsEnabled(StaticLogLevel.Debug), "Adding sink should auto-enable.");
+        Log.Info("live-1");
+
+        Log.SetEnabled(false);
+        Assert(!Log.IsAnyEnabled, "SetEnabled(false) should turn off.");
+        Log.Info("skipped");
+
+        Log.SetEnabled(true);
+        Log.SetMinimumLevel(StaticLogLevel.Warn);
+        Log.Info("filtered-by-min-level");
+        Log.Warn("live-2");
+
+        Log.RemoveSink(Sink);
+        Assert(!Log.IsAnyEnabled, "Removing last sink should auto-off.");
+        Assert(list.Count == 2 && list[0].Message == "live-1" && list[1].Message == "live-2", "Live toggle mismatch.");
+        return Task.CompletedTask;
+    }
+
+    private static async Task TestWebServerAndSseAsync()
+    {
+        var filterFile = Path.Combine(Path.GetTempPath(), $"logforge-web-filters-{Guid.NewGuid():N}.json");
+        try
+        {
+            await using var forge = await LogForgeEmbedded.StartAsync(o =>
+            {
+                o.WebPort = 0;
+                o.TcpPort = 0;
+                o.UdpPort = 0;
+                o.FilterStorePath = filterFile;
+                o.EmitDemoData = true;
+            });
+
+            using var http = new HttpClient { BaseAddress = new Uri(forge.WebUrl!) };
+            var html = await http.GetStringAsync("/");
+            Assert(html.Contains("LogForge"), "Root UI HTML missing.");
+
+            var healthJson = await http.GetFromJsonAsync<JsonElement>("/api/health");
+            Assert(healthJson.GetProperty("count").GetInt32() >= 6, "Demo events missing in health.");
+            Assert(healthJson.GetProperty("engine").GetString() == ".NET 11", "Engine badge missing.");
+
+            var metricsJson = await http.GetFromJsonAsync<JsonElement>("/api/metrics");
+            Assert(metricsJson.GetProperty("histogram").GetArrayLength() == 24, "Histogram should have 24 buckets.");
+
+            // Verify SharpUnits query over HTTP
+            var unitResp = await http.GetFromJsonAsync<JsonElement>("/api/events?q=" + Uri.EscapeDataString("SupplyVoltage>3000mV"));
+            Assert(unitResp.GetProperty("filteredCount").GetInt32() >= 1, "HTTP unit-aware query failed.");
+
+            var otlpPayload = """
+                {
+                  "resourceLogs": [{
+                    "resource": { "attributes": [
+                      { "key": "service.name", "value": { "stringValue": "OtlpWorker" } },
+                      { "key": "host.name", "value": { "stringValue": "OTLP-HOST" } }
+                    ]},
+                    "scopeLogs": [{
+                      "scope": { "name": "OtlpScope" },
+                      "logRecords": [{
+                        "severityText": "ERROR",
+                        "body": { "stringValue": "OTLP boom" },
+                        "attributes": [{ "key": "run.id", "value": { "stringValue": "run-otlp-1" } }]
+                      }]
+                    }]
+                  }]
+                }
+                """;
+            var otlpRes = await http.PostAsync("/v1/logs", new StringContent(otlpPayload, Encoding.UTF8, "application/json"));
+            otlpRes.EnsureSuccessStatusCode();
+
+            var eventsResp = await http.GetFromJsonAsync<JsonElement>("/api/events?q=run:run-otlp-1");
+            Assert(eventsResp.GetProperty("filteredCount").GetInt32() == 1, "OTLP event not searchable.");
+
+            var demoShotEvent = forge.Store.GetSnapshot().First(e => e.Artifacts.Any(a => a.Kind == LogArtifact.KindScreenshot));
+            var imgBytes = await http.GetByteArrayAsync($"/api/artifacts/file?seq={demoShotEvent.SequenceId}&index=0");
+            Assert(imgBytes.Length > 8 && imgBytes[0] == 0x89 && imgBytes[1] == 0x50, "Artifact endpoint did not return valid PNG.");
+
+            var badArt = await http.GetAsync($"/api/artifacts/file?seq={demoShotEvent.SequenceId}&index=99");
+            Assert(badArt.StatusCode == HttpStatusCode.NotFound, "Out of bounds artifact index should return 404.");
+
+            using var sseCts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            using var stream = await http.GetStreamAsync($"/api/stream?afterSeq={forge.Store.LatestSequenceId}", sseCts.Token);
+            using var reader = new StreamReader(stream);
+
+            forge.Store.Append(new LogEvent { Message = "sse-live-ping", RunId = "run-sse" });
+            string? foundLine = null;
+            while (!sseCts.IsCancellationRequested)
+            {
+                var line = await reader.ReadLineAsync(sseCts.Token);
+                if (line is null) break;
+                if (line.StartsWith("data:") && line.Contains("sse-live-ping"))
+                {
+                    foundLine = line;
+                    break;
+                }
+            }
+            Assert(foundLine is not null, "SSE did not push live event.");
+        }
+        finally
+        {
+            if (File.Exists(filterFile)) File.Delete(filterFile);
+        }
+    }
+
+    private static async Task TestWebServerCrudAndExportAsync()
+    {
+        var filterFile = Path.Combine(Path.GetTempPath(), $"logforge-crud-filters-{Guid.NewGuid():N}.json");
+        try
+        {
+            await using var forge = await LogForgeEmbedded.StartAsync(o =>
+            {
+                o.WebPort = 0; o.TcpPort = null; o.UdpPort = null; o.FilterStorePath = filterFile;
+            });
+            using var http = new HttpClient { BaseAddress = new Uri(forge.WebUrl!) };
+
+            var postF = await http.PostAsJsonAsync("/api/filters", new SavedFilter { Name = "ApiSaved", SearchQuery = "Stage=Cap" });
+            postF.EnsureSuccessStatusCode();
+            var delF = await http.DeleteAsync("/api/filters/ApiSaved");
+            delF.EnsureSuccessStatusCode();
+
+            var ingestRes = await http.PostAsync("/api/ingest", new StringContent("{\"message\":\"via-http\",\"level\":\"Warn\"}\n", Encoding.UTF8, "application/x-ndjson"));
+            ingestRes.EnsureSuccessStatusCode();
+
+            var exported = await http.GetStringAsync("/api/export");
+            Assert(exported.Contains("via-http"), "Export did not include ingested event.");
+
+            var clrRes = await http.PostAsync("/api/clear", null);
+            clrRes.EnsureSuccessStatusCode();
+            Assert(forge.Store.Count == 0, "Clear endpoint failed.");
+        }
+        finally
+        {
+            if (File.Exists(filterFile)) File.Delete(filterFile);
+        }
+    }
+
+    private static Task TestTuiRendererAsync()
+    {
+        var store = new LogEventStore();
+        store.Append(new LogEvent { Message = "first-evt", Machine = "M1", RunId = "R1", Level = LogSeverity.Info });
+        var filterFile = Path.Combine(Path.GetTempPath(), $"logforge-tui-filters-{Guid.NewGuid():N}.json");
+        try
+        {
+            var filters = new SavedFilterStore(filterFile);
+            var state = new TuiState { IsPaused = true, PausedAtSequenceId = 1 };
+            store.Append(new LogEvent { Message = "second-evt", Machine = "M1", RunId = "R1", Level = LogSeverity.Error });
+            store.Append(new LogEvent { Message = "third-evt", Machine = "M1", RunId = "R1", Level = LogSeverity.Warn });
+
+            var frame = TuiRenderer.RenderFrame(store, filters, state, 120, 24, "LogForge TUI", useAnsiColors: false);
+            Assert(frame.Lines.Length == 24, $"Expected 24 lines, got {frame.Lines.Length}");
+            Assert(frame.Lines[0].Contains("PAUSED (+2 buffered)"), $"Expected buffered indicator in header, got: {frame.Lines[0]}");
+            Assert(frame.VisibleEvents.Count == 1 && frame.VisibleEvents[0].Message == "first-evt",
+                "Paused TUI should freeze visible events at PausedAtSequenceId.");
+        }
+        finally
+        {
+            if (File.Exists(filterFile)) File.Delete(filterFile);
+        }
+        return Task.CompletedTask;
+    }
+
+    private static Task TestTuiRendererModesAsync()
+    {
+        var store = new LogEventStore();
+        DemoDataGenerator.EmitDemoBurst(store);
+        var filterFile = Path.Combine(Path.GetTempPath(), $"logforge-tui-modes-{Guid.NewGuid():N}.json");
+        try
+        {
+            var filters = new SavedFilterStore(filterFile);
+            var state = new TuiState { InputMode = TuiInputMode.SavedFilters, ShowSidebar = true, ShowDetails = true };
+            var f1 = TuiRenderer.RenderFrame(store, filters, state, 80, 20, "TUI", false);
+            Assert(f1.Lines.Length == 20 && f1.Lines.Any(l => l.Contains("SAVED FILTERS")), "SavedFilters modal missing.");
+
+            state.InputMode = TuiInputMode.Search;
+            state.InputBuffer = "ClipNumber=42";
+            var f2 = TuiRenderer.RenderFrame(store, filters, state, 160, 40, "TUI", true);
+            Assert(f2.Lines.Length == 40 && f2.Lines[1].Contains("ClipNumber=42"), "Search prompt missing.");
+        }
+        finally
+        {
+            if (File.Exists(filterFile)) File.Delete(filterFile);
+        }
+        return Task.CompletedTask;
+    }
+
+    private static Task TestDemoDataGeneratorFilesAsync()
+    {
+        var store = new LogEventStore();
+        var dir = Path.Combine(Path.GetTempPath(), $"logforge-demo-test-{Guid.NewGuid():N}");
+        try
+        {
+            var events = DemoDataGenerator.EmitDemoBurst(store, dir);
+            Assert(events.Count >= 6, "Demo burst count too low.");
+            var shot = events.SelectMany(e => e.Artifacts).First(a => a.Kind == LogArtifact.KindScreenshot);
+            var trace = events.SelectMany(e => e.Artifacts).First(a => a.Kind == LogArtifact.KindPlaywrightTrace);
+            Assert(File.Exists(shot.Path) && File.ReadAllBytes(shot.Path)[..4].SequenceEqual(new byte[] { 0x89, 0x50, 0x4E, 0x47 }),
+                "Demo PNG invalid.");
+            Assert(File.Exists(trace.Path) && File.ReadAllBytes(trace.Path)[..2].SequenceEqual(new byte[] { 0x50, 0x4B }),
+                "Demo ZIP invalid.");
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        }
+        return Task.CompletedTask;
+    }
+}

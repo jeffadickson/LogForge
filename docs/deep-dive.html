@@ -1,0 +1,822 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LogForge — Architecture Deep Dive &amp; Interactive Sandbox</title>
+  <style>
+    :root {
+      --bg: #070b14;
+      --bg-elev: #0d1424;
+      --panel: #10182b;
+      --panel-alt: #162038;
+      --border: #1e293b;
+      --border-hi: #334155;
+      --text: #e2e8f0;
+      --text-hi: #f8fafc;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --accent-dim: rgba(56, 189, 248, 0.14);
+      --green: #34d399;
+      --amber: #fbbf24;
+      --red: #f87171;
+      --purple: #c084fc;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+      --sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    }
+    html[data-theme="light"] {
+      --bg: #f1f5f9;
+      --bg-elev: #ffffff;
+      --panel: #ffffff;
+      --panel-alt: #f8fafc;
+      --border: #cbd5e1;
+      --border-hi: #94a3b8;
+      --text: #1e293b;
+      --text-hi: #0f172a;
+      --muted: #64748b;
+      --accent: #0284c7;
+      --accent-dim: rgba(2, 132, 199, 0.12);
+      --green: #059669;
+      --amber: #d97706;
+      --red: #dc2626;
+      --purple: #7c3aed;
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0; padding: 0; background: var(--bg); color: var(--text);
+      font-family: var(--sans); font-size: 14px; line-height: 1.55;
+    }
+    a { color: var(--accent); text-decoration: none; }
+    code { font-family: var(--mono); font-size: 12.5px; background: var(--panel-alt); padding: 2px 5px; border-radius: 4px; border: 1px solid var(--border); }
+    pre { font-family: var(--mono); font-size: 12.5px; background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 14px; overflow-x: auto; margin: 0; }
+    button, select, input {
+      font-family: inherit; font-size: 12.5px; color: var(--text);
+      background: var(--panel-alt); border: 1px solid var(--border);
+      border-radius: 6px; padding: 6px 11px; outline: none; cursor: pointer;
+    }
+    button:hover { border-color: var(--border-hi); }
+    button.primary { background: var(--accent-dim); border-color: rgba(56, 189, 248, 0.5); color: var(--accent); font-weight: 600; }
+    button.active { background: rgba(52, 211, 153, 0.16); border-color: rgba(52, 211, 153, 0.5); color: var(--green); }
+    button.warn { background: rgba(251, 191, 36, 0.18); border-color: rgba(251, 191, 36, 0.5); color: var(--amber); }
+    input, select { cursor: text; }
+
+    .topbar {
+      position: sticky; top: 0; z-index: 50;
+      display: flex; align-items: center; gap: 14px; padding: 10px 24px;
+      background: rgba(11, 17, 32, 0.92); backdrop-filter: blur(10px);
+      border-bottom: 1px solid var(--border);
+    }
+    html[data-theme="light"] .topbar { background: rgba(255, 255, 255, 0.92); }
+    .brand { font-weight: 800; font-size: 16px; color: var(--text-hi); display: flex; align-items: center; gap: 8px; }
+    .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--green); box-shadow: 0 0 8px var(--green); }
+    .nav { display: flex; gap: 14px; flex-wrap: wrap; font-size: 13px; }
+    .nav a { color: var(--muted); font-weight: 500; }
+    .nav a:hover { color: var(--accent); }
+    .spacer { flex: 1; }
+
+    .container { max-width: 1340px; margin: 0 auto; padding: 26px 22px 60px; }
+    .hero {
+      padding: 28px; border-radius: 14px; border: 1px solid var(--border);
+      background: radial-gradient(circle at top right, rgba(56, 189, 248, 0.14), transparent 55%), var(--panel);
+      margin-bottom: 24px;
+    }
+    .hero h1 { margin: 0 0 8px; font-size: 28px; color: var(--text-hi); }
+    .hero p { margin: 0 0 16px; color: var(--muted); max-width: 900px; }
+    .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; }
+    .kpi-card {
+      padding: 14px; border-radius: 10px; background: var(--bg-elev); border: 1px solid var(--border);
+    }
+    .kpi-val { font-size: 20px; font-weight: 800; color: var(--accent); font-family: var(--mono); }
+    .kpi-lbl { font-size: 12px; color: var(--muted); margin-top: 2px; }
+
+    section.card {
+      padding: 22px; border-radius: 12px; background: var(--panel);
+      border: 1px solid var(--border); margin-bottom: 22px;
+    }
+    section.card h2 { margin: 0 0 10px; font-size: 20px; color: var(--text-hi); }
+    .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap: 16px; }
+    .subcard { padding: 14px; border-radius: 9px; background: var(--bg-elev); border: 1px solid var(--border); }
+    .subcard h3 { margin: 0 0 8px; font-size: 15px; color: var(--text-hi); }
+
+    .tabs { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
+    .tab.active { background: var(--accent-dim); border-color: var(--accent); color: var(--accent); font-weight: 600; }
+
+    /* Embedded Sandbox Viewer */
+    .viewer-shell {
+      border: 1px solid var(--border-hi); border-radius: 10px; overflow: hidden;
+      background: var(--bg); font-size: 12px;
+    }
+    .v-header {
+      display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 8px 12px;
+      background: var(--bg-elev); border-bottom: 1px solid var(--border);
+    }
+    .v-pill {
+      padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 700; font-family: var(--mono);
+      background: var(--panel-alt); border: 1px solid var(--border); color: var(--muted);
+    }
+    .v-pill.live { color: var(--green); border-color: rgba(52, 211, 153, 0.4); background: rgba(52, 211, 153, 0.1); }
+    .v-pill.paused { color: var(--amber); border-color: rgba(251, 191, 36, 0.45); background: rgba(251, 191, 36, 0.12); }
+    .v-toolbar {
+      display: flex; flex-direction: column; gap: 6px; padding: 8px 12px;
+      background: var(--panel); border-bottom: 1px solid var(--border);
+    }
+    .v-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .lvl-btn { padding: 3px 7px; font-size: 11px; font-weight: 700; font-family: var(--mono); opacity: 0.4; }
+    .lvl-btn.on { opacity: 1; }
+    .qchip {
+      padding: 2px 8px; font-size: 11px; font-family: var(--mono); border-radius: 999px;
+      background: var(--bg); border: 1px solid var(--border); color: var(--muted); cursor: pointer;
+    }
+    .qchip:hover { color: var(--accent); border-color: var(--accent); }
+    .v-workspace { display: grid; grid-template-columns: 230px 1fr; height: 540px; }
+    .v-side { background: var(--panel); border-right: 1px solid var(--border); overflow-y: auto; padding: 8px; }
+    .v-side-title { font-size: 10.5px; font-weight: 700; text-transform: uppercase; color: var(--muted); margin: 8px 0 4px; }
+    .v-item { display: flex; justify-content: space-between; padding: 4px 7px; border-radius: 5px; cursor: pointer; font-size: 11.5px; }
+    .v-item:hover { background: var(--panel-alt); }
+    .v-item.selected { background: var(--accent-dim); color: var(--accent); font-weight: 600; }
+    .v-main { display: grid; grid-template-rows: 44px 1fr 205px; min-height: 0; min-width: 0; }
+    .v-spark { padding: 4px 10px; border-bottom: 1px solid var(--border); background: var(--bg-elev); display: flex; align-items: center; gap: 8px; }
+    .v-table-wrap { overflow: auto; }
+    .v-table { width: 100%; border-collapse: collapse; font-size: 11.5px; }
+    .v-table th { position: sticky; top: 0; background: var(--bg-elev); color: var(--muted); text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border); }
+    .v-table td { padding: 4px 8px; border-bottom: 1px solid rgba(148, 163, 184, 0.12); white-space: nowrap; }
+    .v-table tr { cursor: pointer; }
+    .v-table tr:hover { background: rgba(56, 189, 248, 0.06); }
+    .v-table tr.selected { background: var(--accent-dim); }
+    .v-table tr.group-row { background: var(--panel-alt); font-weight: 700; color: var(--accent); cursor: default; }
+    .v-insp { border-top: 1px solid var(--border); background: var(--panel); display: flex; flex-direction: column; min-height: 0; }
+    .v-insp-tabs { display: flex; gap: 6px; padding: 5px 10px; background: var(--bg-elev); border-bottom: 1px solid var(--border); }
+    .v-insp-body { padding: 8px 12px; overflow: auto; flex: 1; }
+    .badge { font-family: var(--mono); font-size: 10px; padding: 1px 6px; border-radius: 999px; background: var(--bg); border: 1px solid var(--border); color: var(--muted); }
+    .sev-Trace { color: #94a3b8; } .sev-Debug { color: #60a5fa; } .sev-Info { color: #34d399; }
+    .sev-Warn { color: #fbbf24; } .sev-Error { color: #f87171; } .sev-Fatal { color: #f472b6; }
+    .modal { position: fixed; inset: 0; background: rgba(2, 6, 23, 0.85); z-index: 200; display: none; align-items: center; justify-content: center; padding: 24px; }
+    .modal img { max-width: 90vw; max-height: 85vh; border-radius: 8px; border: 1px solid var(--border-hi); }
+  </style>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand"><span class="dot"></span>LogForge Deep Dive</div>
+  <nav class="nav">
+    <a href="#architecture">Architecture</a>
+    <a href="#zero-overhead">Zero-Overhead Fast Path</a>
+    <a href="#sharpunits">SharpUnits Metrology</a>
+    <a href="#examples">4-Language Examples</a>
+    <a href="#sandbox">Live In-Browser Viewer</a>
+  </nav>
+  <div class="spacer"></div>
+  <button onclick="toggleTheme()">Dark / Light</button>
+</header>
+
+<div class="container">
+  <div class="hero">
+    <h1>LogForge: Zero-Dependency Dual-Engine Observability &amp; Metrology</h1>
+    <p>
+      An interactive technical deep dive into LogForge's architecture: two wire-compatible viewer engines
+      (<strong>.NET 11</strong> &amp; <strong>Rust</strong>), four zero-dependency static-only logger SDKs
+      (<strong>C#</strong>, <strong>Rust</strong>, <strong>Python</strong>, <strong>C++20</strong>),
+      nanosecond 0-allocation disabled fast paths, and first-class <strong>SharpUnits</strong> physical quantity querying.
+    </p>
+    <div class="kpi-grid">
+      <div class="kpi-card"><div class="kpi-val">0 bytes</div><div class="kpi-lbl">Heap allocation per disabled C# / Rust / C++ call</div></div>
+      <div class="kpi-card"><div class="kpi-val">~1–2 ns</div><div class="kpi-lbl">Lock-free atomic gate when disabled or no sink attached</div></div>
+      <div class="kpi-card"><div class="kpi-val">0 deps</div><div class="kpi-lbl">Zero NuGet, crates.io, pip, C++ or CDN dependencies</div></div>
+      <div class="kpi-card"><div class="kpi-val">4 SDKs + 2 Engines</div><div class="kpi-lbl">C#, Rust, Python, C++20 into .NET 11 &amp; Rust viewers</div></div>
+    </div>
+  </div>
+
+  <!-- Architecture SVG -->
+  <section class="card" id="architecture">
+    <h2>1. End-to-End Architecture</h2>
+    <p style="color:var(--muted);margin-top:0;">Every producer emits canonical NDJSON (or Apache Chainsaw XML / OTLP JSON) into either the <strong>.NET 11</strong> or <strong>Rust</strong> collector engine.</p>
+    <svg viewBox="0 0 1120 260" style="width:100%;height:auto;background:var(--bg);border:1px solid var(--border);border-radius:10px;padding:8px;">
+      <defs>
+        <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8"/>
+        </marker>
+      </defs>
+      <!-- Producers -->
+      <rect x="20" y="20" width="230" height="220" rx="10" fill="#10182b" stroke="#334155"/>
+      <text x="135" y="45" text-anchor="middle" fill="#f8fafc" font-weight="700" font-size="13">Static SDKs &amp; Bridges</text>
+      <rect x="38" y="60" width="194" height="28" rx="6" fill="#162038" stroke="#38bdf8"/><text x="135" y="79" text-anchor="middle" fill="#e2e8f0" font-size="12">C# Log + SharpUnits + ILogger</text>
+      <rect x="38" y="96" width="194" height="28" rx="6" fill="#162038" stroke="#34d399"/><text x="135" y="115" text-anchor="middle" fill="#e2e8f0" font-size="12">Rust lf_info! + Log::quantity</text>
+      <rect x="38" y="132" width="194" height="28" rx="6" fill="#162038" stroke="#fbbf24"/><text x="135" y="151" text-anchor="middle" fill="#e2e8f0" font-size="12">Python @Log.timed + Handler</text>
+      <rect x="38" y="168" width="194" height="28" rx="6" fill="#162038" stroke="#c084fc"/><text x="135" y="187" text-anchor="middle" fill="#e2e8f0" font-size="12">C++20 LOGFORGE_INFO</text>
+      <text x="135" y="222" text-anchor="middle" fill="#94a3b8" font-size="11">+ log4net XML &amp; OTLP /v1/logs</text>
+
+      <!-- Transports -->
+      <line x1="250" y1="130" x2="325" y2="130" stroke="#38bdf8" stroke-width="2" marker-end="url(#arr)"/>
+      <rect x="330" y="50" width="180" height="160" rx="10" fill="#10182b" stroke="#334155"/>
+      <text x="420" y="75" text-anchor="middle" fill="#f8fafc" font-weight="700" font-size="13">Zero-Copy / Wire</text>
+      <text x="420" y="102" text-anchor="middle" fill="#34d399" font-size="12">In-Proc Sink (0 hop)</text>
+      <text x="420" y="126" text-anchor="middle" fill="#e2e8f0" font-size="12">TCP NDJSON (:4560)</text>
+      <text x="420" y="148" text-anchor="middle" fill="#e2e8f0" font-size="12">UDP Datagrams (:4561)</text>
+      <text x="420" y="170" text-anchor="middle" fill="#e2e8f0" font-size="12">HTTP /api/ingest &amp; /v1/logs</text>
+      <text x="420" y="192" text-anchor="middle" fill="#e2e8f0" font-size="12">Rotating File Tailer</text>
+
+      <!-- Engines -->
+      <line x1="510" y1="95" x2="585" y2="80" stroke="#38bdf8" stroke-width="2" marker-end="url(#arr)"/>
+      <line x1="510" y1="165" x2="585" y2="180" stroke="#38bdf8" stroke-width="2" marker-end="url(#arr)"/>
+      <rect x="590" y="25" width="230" height="95" rx="10" fill="#10182b" stroke="#38bdf8"/>
+      <text x="705" y="50" text-anchor="middle" fill="#38bdf8" font-weight="700" font-size="13">.NET 11 Engine</text>
+      <text x="705" y="72" text-anchor="middle" fill="#e2e8f0" font-size="11.5">LogForge.Core + LogForge.Host</text>
+      <text x="705" y="92" text-anchor="middle" fill="#94a3b8" font-size="11">RingBuffer · Unit Query · SSE · SharpUnits</text>
+
+      <rect x="590" y="140" width="230" height="95" rx="10" fill="#10182b" stroke="#34d399"/>
+      <text x="705" y="165" text-anchor="middle" fill="#34d399" font-weight="700" font-size="13">Rust Engine (logforge_viewer)</text>
+      <text x="705" y="187" text-anchor="middle" fill="#e2e8f0" font-size="11.5">LogForgeEmbedded + logforge-rs</text>
+      <text x="705" y="207" text-anchor="middle" fill="#94a3b8" font-size="11">RingBuffer · Unit Query · SSE · HTTP/1.1</text>
+
+      <!-- Frontends -->
+      <line x1="820" y1="75" x2="885" y2="75" stroke="#38bdf8" stroke-width="2" marker-end="url(#arr)"/>
+      <line x1="820" y1="185" x2="885" y2="185" stroke="#38bdf8" stroke-width="2" marker-end="url(#arr)"/>
+      <rect x="890" y="25" width="210" height="210" rx="10" fill="#10182b" stroke="#334155"/>
+      <text x="995" y="50" text-anchor="middle" fill="#f8fafc" font-weight="700" font-size="13">Live Viewers</text>
+      <rect x="906" y="66" width="178" height="44" rx="6" fill="#162038" stroke="#38bdf8"/><text x="995" y="93" text-anchor="middle" fill="#e2e8f0" font-size="12">Flagship Web SPA (SSE)</text>
+      <rect x="906" y="122" width="178" height="44" rx="6" fill="#162038" stroke="#34d399"/><text x="995" y="149" text-anchor="middle" fill="#e2e8f0" font-size="12">Truecolor Unicode TUI</text>
+      <rect x="906" y="178" width="178" height="44" rx="6" fill="#162038" stroke="#c084fc"/><text x="995" y="205" text-anchor="middle" fill="#e2e8f0" font-size="12">WPF Desktop Control</text>
+    </svg>
+  </section>
+
+  <!-- Zero-Overhead Section -->
+  <section class="card" id="zero-overhead">
+    <h2>2. Zero-Overhead Disabled Fast Path (Interactive Simulator)</h2>
+    <div class="grid-2">
+      <div class="subcard">
+        <h3>Tier 1 — Compile-Time Stripping (0 Instructions)</h3>
+        <ul>
+          <li><strong>C#</strong>: <code>[Conditional("LOGFORGE_ENABLED")]</code> / <code>[Conditional("DEBUG")]</code> completely erases call sites and argument evaluation from IL.</li>
+          <li><strong>Rust</strong>: <code>--features disable_all</code> expands <code>lf_info!</code> / <code>lf_debug!</code> macros to <code>{}</code>.</li>
+          <li><strong>C++20</strong>: <code>#define LOGFORGE_DISABLED</code> expands <code>LOGFORGE_INFO(...)</code> to <code>((void)0)</code>.</li>
+          <li><strong>Python</strong>: Guard hot loops with <code>if __debug__:</code> and run with <code>python -O</code>.</li>
+        </ul>
+      </div>
+      <div class="subcard">
+        <h3>Tier 2 — Lock-Free Runtime Gate (~1 ns, 0 Allocations)</h3>
+        <ul>
+          <li><code>_effectiveMinLevel</code> automatically becomes <code>Off (99)</code> when <code>Enabled == false</code> <strong>or zero sinks/transports are attached</strong>.</li>
+          <li><strong>C#</strong>: <code>[InterpolatedStringHandler]</code> + <code>params ReadOnlySpan&lt;...&gt;</code> + <code>struct StageScope</code> skip formatting, argument evaluation, and heap allocations.</li>
+          <li><strong>Rust &amp; C++20</strong>: <code>lf_debug!</code> and <code>LOGFORGE_DEBUG</code> check the atomic level <em>before</em> evaluating arguments or allocating vectors.</li>
+          <li><strong>Python</strong>: Single integer comparison before acquiring any lock, plus lazy <code>lambda:</code> message support.</li>
+        </ul>
+        <div style="margin-top:10px;display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+          <button class="primary" onclick="runMicroBench(false)">Simulate 100k Disabled Calls</button>
+          <button onclick="runMicroBench(true)">Simulate 10k Enabled Calls</button>
+          <span id="benchResult" class="mono" style="font-size:12px;color:var(--green);"></span>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- SharpUnits Section -->
+  <section class="card" id="sharpunits">
+    <h2>3. First-Class <code>SharpUnits</code> Metrology &amp; Unit-Aware Queries</h2>
+    <p style="color:var(--muted);margin-top:0;">
+      Physical quantities serialize as canonical <code>SharpUnits.SemanticQuantityRecord</code> envelopes (<code>version: 1</code>, <code>kind</code>, <code>siValue</code>, <code>displayUnit</code>, <code>standardUncertainty</code>), enabling unit-converting queries across C#, Rust, and the Web UI:
+    </p>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;">
+      <button class="qchip" onclick="applySandboxQuery('SupplyVoltage>3000mV')">SupplyVoltage&gt;3000mV</button>
+      <button class="qchip" onclick="applySandboxQuery('RailCurrent>=400mA')">RailCurrent&gt;=400mA</button>
+      <button class="qchip" onclick="applySandboxQuery('ElapsedMs>0.5s')">ElapsedMs&gt;0.5s</button>
+      <button class="qchip" onclick="applySandboxQuery('kind:si.voltage')">kind:si.voltage</button>
+      <button class="qchip" onclick="applySandboxQuery('has:quantity')">has:quantity</button>
+    </div>
+  </section>
+
+  <!-- 4-Language Examples -->
+  <section class="card" id="examples">
+    <h2>4. Multi-Language Static Logger Showcase (Click &ldquo;Emit to Sandbox&rdquo;)</h2>
+    <div class="tabs" id="codeTabs">
+      <button class="tab active" data-lang="csharp">C# (.NET 11 + SharpUnits)</button>
+      <button class="tab" data-lang="rust">Rust (LogForgeEmbedded + lf_info!)</button>
+      <button class="tab" data-lang="python">Python (@Log.timed + Quantity)</button>
+      <button class="tab" data-lang="cpp">C++20 (LOGFORGE_INFO + Quantity)</button>
+    </div>
+    <pre id="codeDisplay"></pre>
+    <div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap;">
+      <button class="primary" onclick="copyCurrentCode()">Copy Snippet</button>
+      <button class="active" onclick="emitExampleToSandbox()">Emit Example Event to Live Sandbox Viewer ↓</button>
+    </div>
+  </section>
+
+  <!-- Full Interactive In-Browser Viewer Sandbox -->
+  <section class="card" id="sandbox">
+    <h2>5. Full In-Browser Interactive LogForge Viewer Sandbox</h2>
+    <p style="color:var(--muted);margin-top:0;">
+      Runs 100% client-side right in your browser (no server required) with generated PNG screenshots, Playwright traces, <code>SharpUnits</code> quantities, live streaming, pause-without-losing-events, saved filters, and unit-aware queries.
+    </p>
+
+    <div class="viewer-shell">
+      <div class="v-header">
+        <strong>LogForge Sandbox</strong>
+        <span id="sbStreamPill" class="v-pill live">● LIVE</span>
+        <span id="sbCountsPill" class="v-pill">0 events</span>
+        <span id="sbErrPill" class="v-pill" style="color:var(--red);">0% err</span>
+        <div class="spacer"></div>
+        <button id="sbBtnStream" class="active" onclick="toggleSandboxStream()">Stream: ON</button>
+        <button id="sbBtnPause" onclick="toggleSandboxPause()">Pause</button>
+        <button class="primary" onclick="emitSandboxBurst()">Emit Demo + SharpUnits</button>
+        <button onclick="clearSandbox()" style="color:var(--red);">Clear</button>
+      </div>
+
+      <div class="v-toolbar">
+        <div class="v-row">
+          <button class="lvl-btn on sev-Trace" data-sblvl="Trace" onclick="toggleSbLvl('Trace',this)">TRC</button>
+          <button class="lvl-btn on sev-Debug" data-sblvl="Debug" onclick="toggleSbLvl('Debug',this)">DBG</button>
+          <button class="lvl-btn on sev-Info" data-sblvl="Info" onclick="toggleSbLvl('Info',this)">INF</button>
+          <button class="lvl-btn on sev-Warn" data-sblvl="Warn" onclick="toggleSbLvl('Warn',this)">WRN</button>
+          <button class="lvl-btn on sev-Error" data-sblvl="Error" onclick="toggleSbLvl('Error',this)">ERR</button>
+          <button class="lvl-btn on sev-Fatal" data-sblvl="Fatal" onclick="toggleSbLvl('Fatal',this)">FTL</button>
+          <input id="sbQuery" style="flex:1;min-width:220px;font-family:var(--mono);background:var(--bg);" placeholder="Query: SupplyVoltage>3000mV OR level>=warn regex:/timeout/i has:screenshot" oninput="sbState.query=this.value;renderSandbox();" />
+          <select id="sbGroup" onchange="sbState.groupBy=this.value;renderSandbox();">
+            <option value="None">Group: Flat</option>
+            <option value="MachineAndRun">Group: Machine / RunId</option>
+            <option value="Stage">Group: Stage</option>
+            <option value="Level">Group: Level</option>
+          </select>
+        </div>
+        <div class="v-row">
+          <span style="color:var(--muted);">Try:</span>
+          <span class="qchip" onclick="applySandboxQuery('has:screenshot')">has:screenshot</span>
+          <span class="qchip" onclick="applySandboxQuery('has:quantity')">has:quantity</span>
+          <span class="qchip" onclick="applySandboxQuery('SupplyVoltage>3000mV')">SupplyVoltage&gt;3000mV</span>
+          <span class="qchip" onclick="applySandboxQuery('ElapsedMs>0.5s')">ElapsedMs&gt;0.5s</span>
+          <span class="qchip" onclick="applySandboxQuery('ClipNumber=999 OR level>=warn')">OR query</span>
+          <span class="qchip" onclick="applySandboxQuery('')" style="color:var(--red);">Reset</span>
+        </div>
+      </div>
+
+      <div class="v-workspace">
+        <div class="v-side">
+          <div class="v-side-title">Saved Filters</div>
+          <div id="sbSavedFilters"></div>
+          <div class="v-side-title">Machines &amp; Runs</div>
+          <div id="sbMachineTree"></div>
+          <div class="v-side-title">Stages</div>
+          <div id="sbStages"></div>
+        </div>
+        <div class="v-main">
+          <div class="v-spark">
+            <span style="font-size:10.5px;font-weight:700;color:var(--muted);text-transform:uppercase;">Activity</span>
+            <svg id="sbSpark" viewBox="0 0 480 34" preserveAspectRatio="none" style="flex:1;height:32px;"></svg>
+          </div>
+          <div class="v-table-wrap" id="sbTableWrap">
+            <table class="v-table">
+              <thead>
+                <tr><th>#</th><th>Time</th><th>Lvl</th><th>Machine / Run</th><th>Stage</th><th>ms</th><th>Message</th><th>Tags</th></tr>
+              </thead>
+              <tbody id="sbBody"></tbody>
+            </table>
+          </div>
+          <div class="v-insp">
+            <div class="v-insp-tabs">
+              <button class="tab active" onclick="setSbTab('overview',this)">Overview</button>
+              <button class="tab" onclick="setSbTab('props',this)">Properties &amp; SharpUnits</button>
+              <button class="tab" onclick="setSbTab('json',this)">Raw JSON</button>
+              <button class="tab" onclick="setSbTab('artifacts',this)">Artifacts</button>
+            </div>
+            <div class="v-insp-body" id="sbInsp">Select an event to inspect details.</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+</div>
+
+<div id="lightbox" class="modal" onclick="this.style.display='none'"><img id="lbImg" src="" alt="Screenshot"/></div>
+
+<script>
+const SNIPPETS = {
+  csharp: `// Zero-alloc when disabled + SharpUnits physical quantities
+Log.Configure(c => { c.Application = "LiveBarn"; c.RunId = "run-01"; c.TcpEndpoint = "127.0.0.1:4560"; });
+
+// [InterpolatedStringHandler] skips formatting & argument evaluation if Debug is off!
+Log.Debug($"Clip {clip} payload={ExpensiveWork()}");
+
+using (Log.Correlation())
+using (Log.Scope(("ClipNumber", 42)))
+using (Log.Stage("CaptureClip"))
+{
+    Log.Quantity("SupplyVoltage", 3.31, "si.voltage", "V", 0.01);
+    Log.Screenshot("Captured frame", @"C:\\temp\\clip-42.png");
+    Log.PlaywrightTrace("Recorded trace", @"C:\\temp\\trace-42.zip");
+}`,
+  rust: `use logforge::{lf_debug, lf_info, Log, LogConfig};
+use logforge_viewer::{EmbeddedOptions, LogForgeEmbedded};
+
+let forge = LogForgeEmbedded::start(EmbeddedOptions {
+    web_port: Some(5178),
+    attach_static_logger: true,
+    ..EmbeddedOptions::default()
+})?;
+
+// Zero-eval macro: skips arguments & Vec alloc if Debug is disabled
+lf_debug!("High-freq telemetry", "Work" => expensive_compute());
+
+let _corr = Log::correlation(None, None);
+let _stage = Log::stage("RustCapture", [("ClipNumber", 42)]);
+Log::measurement("RailCurrent", 0.42, 0.005, "si.current", Some("A"), vec![]);
+lf_info!("Captured frame", "PageId" => "page-rink-a");`,
+  python: `from logforge import Log, LogConfig
+
+Log.configure(application="PyWorker", run_id="run-py-01", tcp_endpoint="127.0.0.1:4560")
+
+# Lazy callable is never invoked when Debug is disabled
+Log.debug(lambda: f"Expensive: {compute()}")
+
+@Log.timed("CaptureClip", ClipNumber=42)
+def capture():
+    with Log.correlation():
+        Log.measurement("SupplyVoltage", 3.31, 0.01, "si.voltage", display_unit="V")
+        Log.screenshot("Captured clip 42", "/tmp/py-42.png")`,
+  cpp: `#include "logforge.hpp"
+
+logforge::LogConfig cfg;
+cfg.application = "CppWorker";
+cfg.tcp_endpoint = "127.0.0.1:4560";
+logforge::Log::configure(cfg);
+
+// Macro short-circuits on atomic level before evaluating arguments
+LOGFORGE_DEBUG("Telemetry sample");
+
+auto corr = logforge::Log::correlation();
+auto stage = logforge::Log::stage("CppDecode", {{"ClipNumber", int64_t(42)}});
+logforge::Log::measurement("SensorTemp", 315.15, 0.25, "si.temperature", "K");
+LOGFORGE_INFO("Decoded clip cleanly");`
+};
+
+let currentLang = 'csharp';
+function renderCode() { document.getElementById('codeDisplay').textContent = SNIPPETS[currentLang]; }
+document.getElementById('codeTabs').addEventListener('click', e => {
+  const b = e.target.closest('button[data-lang]');
+  if (!b) return;
+  currentLang = b.dataset.lang;
+  document.querySelectorAll('#codeTabs .tab').forEach(x => x.classList.toggle('active', x === b));
+  renderCode();
+});
+function copyCurrentCode() { navigator.clipboard?.writeText(SNIPPETS[currentLang]); }
+function toggleTheme() {
+  const h = document.documentElement;
+  h.dataset.theme = h.dataset.theme === 'light' ? 'dark' : 'light';
+}
+
+function runMicroBench(enabled) {
+  const el = document.getElementById('benchResult');
+  const gate = enabled ? 0 : 99;
+  const n = enabled ? 10000 : 100000;
+  let sink = 0;
+  const t0 = performance.now();
+  for (let i = 0; i < n; i++) {
+    if (1 >= gate) sink += i;
+  }
+  const dt = performance.now() - t0;
+  el.textContent = enabled
+    ? `${n} enabled checks: ${dt.toFixed(2)}ms (formatting/dispatch path)`
+    : `${n} disabled fast-path checks: ${dt.toFixed(2)}ms (~${((dt * 1e6) / n).toFixed(2)} ns/call, 0 alloc)`;
+  void sink;
+}
+
+// --- In-Browser Viewer Sandbox ---
+function makeCanvasPng(title, accent) {
+  const c = document.createElement('canvas');
+  c.width = 320; c.height = 180;
+  const ctx = c.getContext('2d');
+  ctx.fillStyle = '#0f172a'; ctx.fillRect(0, 0, 320, 180);
+  ctx.strokeStyle = '#1e293b';
+  for (let x = 0; x < 320; x += 32) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, 180); ctx.stroke(); }
+  ctx.fillStyle = accent; ctx.fillRect(16, 20, 288, 30);
+  ctx.fillStyle = '#0f172a'; ctx.font = 'bold 14px monospace'; ctx.fillText(title, 26, 40);
+  ctx.fillStyle = '#94a3b8'; ctx.font = '12px monospace'; ctx.fillText('LogForge Sandbox Frame · 1920x1080', 20, 90);
+  return c.toDataURL('image/png');
+}
+
+const sbState = {
+  events: [],
+  buffered: [],
+  seq: 1,
+  paused: false,
+  streaming: false,
+  timer: null,
+  selectedSeq: null,
+  tab: 'overview',
+  levels: new Set(['Trace', 'Debug', 'Info', 'Warn', 'Error', 'Fatal']),
+  query: '',
+  machine: null,
+  runId: null,
+  stage: null,
+  groupBy: 'None'
+};
+
+const SB_PRESETS = [
+  { name: 'All Events', q: '', lvls: null },
+  { name: 'Warnings & Errors', q: '', lvls: ['Warn', 'Error', 'Fatal'] },
+  { name: 'SharpUnits (>3V)', q: 'SupplyVoltage>3000mV', lvls: null },
+  { name: 'Slow (>0.5s)', q: 'ElapsedMs>0.5s', lvls: null },
+  { name: 'Screenshots & Traces', q: 'has:screenshot OR has:trace', lvls: null }
+];
+
+function pushSbEvent(ev) {
+  const full = { sequenceId: sbState.seq++, timestampUtc: new Date().toISOString(), ...ev };
+  if (sbState.paused) sbState.buffered.push(full);
+  else sbState.events.push(full);
+}
+
+function emitSandboxBurst() {
+  const png1 = makeCanvasPng('CLIP #42 · CAPTURE OK', '#38bdf8');
+  const png2 = makeCanvasPng('CLIP #43 · KEYFRAME STALL', '#f87171');
+  pushSbEvent({
+    level: 'Info', machine: 'WIN-CAPTURE-01', runId: 'run-livebarn-001', stage: 'BrowserInit', elapsedMs: 142.4,
+    logger: 'LiveBarn.Orchestrator', message: 'Initialized Playwright browser context',
+    properties: { ClipNumber: 42, Language: 'csharp', PageId: 'page-rink-a' }, artifacts: []
+  });
+  pushSbEvent({
+    level: 'Info', machine: 'WIN-CAPTURE-01', runId: 'run-livebarn-001', stage: 'CaptureClip', elapsedMs: 264.1,
+    logger: 'LiveBarn.Capture', message: 'Captured clip 42 screenshot, Playwright trace, and rail telemetry',
+    properties: {
+      ClipNumber: 42, Language: 'csharp',
+      SupplyVoltage: { version: 1, kind: 'si.voltage', siValue: 3.31, displayUnit: 'V', standardUncertainty: 0.01 },
+      RailCurrent: { version: 1, kind: 'si.current', siValue: 0.42, displayUnit: 'A', standardUncertainty: 0.005 }
+    },
+    artifacts: [
+      { kind: 'screenshot', path: 'clip-42.png', label: 'Clip 42 Frame', dataUrl: png1 },
+      { kind: 'playwright_trace', path: 'trace-42.zip', label: 'Clip 42 Trace' }
+    ]
+  });
+  pushSbEvent({
+    level: 'Warn', machine: 'WIN-RUST-01', runId: 'run-livebarn-002', stage: 'DownloadSegment', elapsedMs: 742.9,
+    logger: 'LiveBarn.Transcoder', message: 'HLS segment download exceeded 500ms budget',
+    properties: { ClipNumber: 43, Language: 'rust', RetryCount: 1 }, artifacts: []
+  });
+  pushSbEvent({
+    level: 'Error', machine: 'WIN-CPP-01', runId: 'run-livebarn-002', stage: 'WaitForKeyframe', elapsedMs: 1502.3,
+    logger: 'LiveBarn.Decoder', message: 'Video element stalled waiting for keyframe on Clip 43',
+    exception: 'TimeoutError: wait_for_keyframe timed out after 1500ms',
+    properties: {
+      ClipNumber: 43, Language: 'cpp',
+      SensorTemp: { version: 1, kind: 'si.temperature', siValue: 315.15, displayUnit: 'K', standardUncertainty: 0.25 }
+    },
+    artifacts: [{ kind: 'screenshot', path: 'clip-43-err.png', label: 'Timeout Frame', dataUrl: png2 }]
+  });
+  if (!sbState.selectedSeq && sbState.events.length >= 2) sbState.selectedSeq = sbState.events[1].sequenceId;
+  renderSandbox();
+}
+
+function emitExampleToSandbox() {
+  const png = makeCanvasPng(`EMITTED: ${currentLang.toUpperCase()}`, '#34d399');
+  pushSbEvent({
+    level: 'Info', machine: `WIN-${currentLang.toUpperCase()}-01`, runId: `run-${currentLang}-live`,
+    stage: 'CaptureClip', elapsedMs: 188.2, logger: `SDK.${currentLang}`,
+    message: `Emitted live example from ${currentLang} showcase`,
+    properties: {
+      Language: currentLang, ClipNumber: 42,
+      SupplyVoltage: { version: 1, kind: 'si.voltage', siValue: 3.31, displayUnit: 'V', standardUncertainty: 0.01 }
+    },
+    artifacts: [{ kind: 'screenshot', path: `${currentLang}-shot.png`, label: `${currentLang} Frame`, dataUrl: png }]
+  });
+  sbState.selectedSeq = sbState.seq - 1;
+  renderSandbox();
+  document.getElementById('sandbox').scrollIntoView({ behavior: 'smooth' });
+}
+
+function parseUnit(raw) {
+  const m = String(raw || '').trim().match(/^([+-]?(?:\d+\.?\d*|\.\d+))\s*([a-zA-ZµμΩ°℃]+)$/);
+  if (!m) return null;
+  const n = Number(m[1]), u = m[2];
+  const sp = { degC: [1, 'K', 273.15], min: [60, 's'], h: [3600, 's'] };
+  if (u in sp) return { si: n * sp[u][0] + (sp[u][2] || 0), base: sp[u][1] };
+  const bases = ['V', 'A', 'Ohm', 'W', 'J', 'Hz', 's', 'm', 'K'];
+  if (bases.includes(u)) return { si: n, base: u };
+  const pref = { m: 1e-3, u: 1e-6, k: 1e3, M: 1e6 };
+  if (u.length > 1 && (u[0] in pref) && bases.includes(u.slice(1))) return { si: n * pref[u[0]], base: u.slice(1) };
+  return null;
+}
+
+function sbMatches(ev) {
+  if (!sbState.levels.has(ev.level)) return false;
+  if (sbState.machine && ev.machine !== sbState.machine) return false;
+  if (sbState.runId && ev.runId !== sbState.runId) return false;
+  if (sbState.stage && ev.stage !== sbState.stage) return false;
+  if (!sbState.query.trim()) return true;
+  for (const br of sbState.query.trim().split(' OR ')) {
+    const toks = br.trim().match(/"[^"]+"|\S+/g) || [];
+    if (toks.length && toks.every(t => sbTok(ev, t))) return true;
+  }
+  return false;
+}
+
+function sbTok(ev, tok) {
+  if (tok.startsWith('-') && tok.length > 1) return !sbTok(ev, tok.slice(1));
+  for (const op of ['>=', '<=', '!=', '=', '>', '<', '~', ':']) {
+    const idx = tok.indexOf(op);
+    if (idx > 0 && idx < tok.length - op.length) {
+      const k = tok.slice(0, idx).toLowerCase(), v = tok.slice(idx + op.length).replace(/^"|"$/g, '');
+      if (k === 'regex' && op === ':') {
+        const p = v.startsWith('/') && v.lastIndexOf('/') > 0 ? v.slice(1, v.lastIndexOf('/')) : v;
+        try { return new RegExp(p, 'i').test([ev.message, ev.logger, ev.stage, JSON.stringify(ev.properties)].join(' ')); } catch { return false; }
+      }
+      if (k === 'kind') return Object.values(ev.properties || {}).some(p => p && p.kind && p.kind.toLowerCase().includes(v.toLowerCase()));
+      if (k === 'has') {
+        if (v === 'screenshot') return (ev.artifacts || []).some(a => a.kind === 'screenshot');
+        if (v === 'trace') return (ev.artifacts || []).some(a => a.kind === 'playwright_trace');
+        if (v === 'quantity') return Object.values(ev.properties || {}).some(p => p && typeof p.siValue === 'number');
+        if (v === 'error') return !!ev.exception || ev.level === 'Error' || ev.level === 'Fatal';
+      }
+      if (k === 'level' || k === 'lvl') {
+        const ord = { Trace: 0, Debug: 1, Info: 2, Warn: 3, Error: 4, Fatal: 5 };
+        const map = { trace: 0, debug: 1, info: 2, warn: 3, error: 4, fatal: 5 };
+        const a = ord[ev.level] ?? 2, b = map[v.toLowerCase()];
+        if (b === undefined) return false;
+        return op === '>=' ? a >= b : (op === '>' ? a > b : (op === '<=' ? a <= b : a === b));
+      }
+      const fv = k === 'elapsedms' ? ev.elapsedMs : (ev[k] ?? Object.entries(ev.properties || {}).find(([pk]) => pk.toLowerCase() === k)?.[1]);
+      if (fv !== undefined) {
+        const q = fv && typeof fv.siValue === 'number' ? fv : null;
+        const u = parseUnit(v);
+        if (['>', '>=', '<', '<='].includes(op)) {
+          const an = q ? q.siValue : Number(fv);
+          let bn = u ? u.si : Number(v);
+          if (u && k === 'elapsedms' && u.base === 's') bn = u.si * 1000;
+          if (Number.isNaN(an) || Number.isNaN(bn)) return false;
+          return op === '>' ? an > bn : (op === '>=' ? an >= bn : (op === '<' ? an < bn : an <= bn));
+        }
+        const as = (q ? `${q.siValue}${q.displayUnit}` : String(fv)).toLowerCase();
+        return op === '=' ? as === v.toLowerCase() : (op === '!=' ? as !== v.toLowerCase() : as.includes(v.toLowerCase()));
+      }
+    }
+  }
+  return JSON.stringify(ev).toLowerCase().includes(tok.replace(/^"|"$/g, '').toLowerCase());
+}
+
+function renderSandbox() {
+  const pill = document.getElementById('sbStreamPill');
+  pill.className = sbState.paused ? 'v-pill paused' : 'v-pill live';
+  pill.textContent = sbState.paused ? `⏸ PAUSED (+${sbState.buffered.length} buffered)` : '● LIVE';
+  document.getElementById('sbBtnPause').textContent = sbState.paused ? `Resume (+${sbState.buffered.length})` : 'Pause';
+
+  const filtered = sbState.events.filter(sbMatches);
+  document.getElementById('sbCountsPill').textContent = `${filtered.length} / ${sbState.events.length} events`;
+  const errs = sbState.events.filter(e => e.level === 'Error' || e.level === 'Fatal').length;
+  document.getElementById('sbErrPill').textContent = `${sbState.events.length ? ((errs * 100) / sbState.events.length).toFixed(1) : '0.0'}% err`;
+
+  // Sparkline
+  const bars = Array.from({ length: 24 }, () => ({ i: 0, w: 0, e: 0 }));
+  filtered.forEach((ev, idx) => {
+    const b = idx % 24;
+    if (ev.level === 'Error' || ev.level === 'Fatal') bars[b].e++;
+    else if (ev.level === 'Warn') bars[b].w++;
+    else bars[b].i++;
+  });
+  const mx = Math.max(1, ...bars.map(b => b.i + b.w + b.e));
+  document.getElementById('sbSpark').innerHTML = bars.map((b, i) => {
+    let y = 32, out = '';
+    const x = i * 20 + 2;
+    if (b.i) { const h = (b.i / mx) * 28; y -= h; out += `<rect x="${x}" y="${y}" width="16" height="${h}" rx="1.5" fill="#34d399"/>`; }
+    if (b.w) { const h = (b.w / mx) * 28; y -= h; out += `<rect x="${x}" y="${y}" width="16" height="${h}" rx="1.5" fill="#fbbf24"/>`; }
+    if (b.e) { const h = (b.e / mx) * 28; y -= h; out += `<rect x="${x}" y="${y}" width="16" height="${h}" rx="1.5" fill="#f87171"/>`; }
+    return out || `<rect x="${x}" y="30" width="16" height="2" fill="#334155"/>`;
+  }).join('');
+
+  // Facets
+  document.getElementById('sbSavedFilters').innerHTML = SB_PRESETS.map(p =>
+    `<div class="v-item" onclick='applyPreset(${JSON.stringify(p)})'><span>${p.name}</span></div>`
+  ).join('');
+  const mMap = new Map(), stMap = new Map();
+  for (const e of sbState.events) {
+    if (!mMap.has(e.machine)) mMap.set(e.machine, new Set());
+    if (e.runId) mMap.get(e.machine).add(e.runId);
+    if (e.stage) stMap.set(e.stage, (stMap.get(e.stage) || 0) + 1);
+  }
+  let mHtml = `<div class="v-item ${!sbState.machine ? 'selected' : ''}" onclick="sbState.machine=null;sbState.runId=null;renderSandbox();"><span>All</span><span class="badge">${sbState.events.length}</span></div>`;
+  for (const [m, runs] of mMap) {
+    mHtml += `<div class="v-item ${sbState.machine === m && !sbState.runId ? 'selected' : ''}" onclick="sbState.machine='${m}';sbState.runId=null;renderSandbox();"><span>${m}</span></div>`;
+    for (const r of runs) {
+      mHtml += `<div class="v-item ${sbState.runId === r ? 'selected' : ''}" style="padding-left:16px;" onclick="sbState.machine='${m}';sbState.runId='${r}';renderSandbox();"><span>${r}</span></div>`;
+    }
+  }
+  document.getElementById('sbMachineTree').innerHTML = mHtml;
+  document.getElementById('sbStages').innerHTML = [...stMap.entries()].map(([s, c]) =>
+    `<div class="v-item ${sbState.stage === s ? 'selected' : ''}" onclick="sbState.stage=sbState.stage==='${s}'?null:'${s}';renderSandbox();"><span>${s}</span><span class="badge">${c}</span></div>`
+  ).join('');
+
+  // Table
+  const rowHtml = e => {
+    const tags = (e.artifacts || []).map(a => `<span class="badge">${a.kind === 'screenshot' ? 'IMG' : 'TRC'}</span>`).join(' ');
+    const qtyTag = Object.values(e.properties || {}).some(p => p && typeof p.siValue === 'number') ? ' <span class="badge" style="color:var(--accent);">QTY</span>' : '';
+    return `<tr class="${e.sequenceId === sbState.selectedSeq ? 'selected' : ''}" onclick="sbState.selectedSeq=${e.sequenceId};renderSandbox();">
+      <td class="mono">${e.sequenceId}</td>
+      <td class="mono">${e.timestampUtc.slice(11, 23)}</td>
+      <td class="mono sev-${e.level}"><strong>${e.level}</strong></td>
+      <td class="mono">${e.machine} / ${e.runId || '-'}</td>
+      <td class="mono">${e.stage || ''}</td>
+      <td class="mono">${e.elapsedMs != null ? e.elapsedMs.toFixed(1) : ''}</td>
+      <td>${e.message}</td>
+      <td>${tags}${qtyTag}</td>
+    </tr>`;
+  };
+  let rows = '';
+  if (sbState.groupBy === 'None') {
+    rows = filtered.map(rowHtml).join('');
+  } else {
+    const g = new Map();
+    for (const e of filtered) {
+      const k = sbState.groupBy === 'MachineAndRun' ? `${e.machine} / ${e.runId}` : (e[sbState.groupBy.toLowerCase()] || e.level || '-');
+      if (!g.has(k)) g.set(k, []);
+      g.get(k).push(e);
+    }
+    for (const [k, items] of g) {
+      rows += `<tr class="group-row"><td colspan="8">${k} (${items.length})</td></tr>` + items.map(rowHtml).join('');
+    }
+  }
+  document.getElementById('sbBody').innerHTML = rows;
+  renderSbInspector();
+}
+
+function renderSbInspector() {
+  const el = document.getElementById('sbInsp');
+  const ev = sbState.events.find(e => e.sequenceId === sbState.selectedSeq);
+  if (!ev) { el.innerHTML = 'Select an event row to inspect.'; return; }
+  if (sbState.tab === 'json') {
+    el.innerHTML = `<pre>${JSON.stringify(ev, null, 2)}</pre>`;
+  } else if (sbState.tab === 'props') {
+    el.innerHTML = `<table class="v-table">${Object.entries(ev.properties || {}).map(([k, v]) => {
+      const valTxt = (v && typeof v.siValue === 'number')
+        ? `<span class="badge" style="color:var(--accent);">${v.siValue} ${v.displayUnit || ''} ±${v.standardUncertainty ?? 0} (${v.kind})</span>`
+        : JSON.stringify(v);
+      return `<tr><td class="mono" style="color:var(--accent);width:180px;">${k}</td><td class="mono">${valTxt}</td></tr>`;
+    }).join('')}</table>`;
+  } else if (sbState.tab === 'artifacts') {
+    const arts = ev.artifacts || [];
+    el.innerHTML = arts.length ? arts.map(a => a.dataUrl
+      ? `<div style="display:inline-block;margin-right:12px;"><div class="mono">${a.label}</div><img src="${a.dataUrl}" style="height:120px;border-radius:6px;cursor:zoom-in;" onclick="document.getElementById('lbImg').src=this.src;document.getElementById('lightbox').style.display='flex';"/></div>`
+      : `<div class="badge" style="display:inline-block;padding:6px 10px;">Playwright Trace: ${a.path}</div>`
+    ).join('') : 'No artifacts on this event.';
+  } else {
+    el.innerHTML = `<pre>${ev.message}${ev.exception ? '\n\n' + ev.exception : ''}</pre>`;
+  }
+}
+
+function setSbTab(tab, btn) {
+  sbState.tab = tab;
+  btn.parentElement.querySelectorAll('.tab').forEach(b => b.classList.toggle('active', b === btn));
+  renderSbInspector();
+}
+function toggleSbLvl(l, btn) {
+  if (sbState.levels.has(l)) sbState.levels.delete(l); else sbState.levels.add(l);
+  btn.classList.toggle('on', sbState.levels.has(l));
+  renderSandbox();
+}
+function applySandboxQuery(q) {
+  sbState.query = q;
+  document.getElementById('sbQuery').value = q;
+  renderSandbox();
+}
+function applyPreset(p) {
+  sbState.levels = new Set(p.lvls || ['Trace', 'Debug', 'Info', 'Warn', 'Error', 'Fatal']);
+  document.querySelectorAll('[data-sblvl]').forEach(b => b.classList.toggle('on', sbState.levels.has(b.dataset.sblvl)));
+  applySandboxQuery(p.q || '');
+}
+function toggleSandboxPause() {
+  sbState.paused = !sbState.paused;
+  if (!sbState.paused && sbState.buffered.length) {
+    sbState.events.push(...sbState.buffered);
+    sbState.buffered = [];
+  }
+  renderSandbox();
+}
+function toggleSandboxStream() {
+  sbState.streaming = !sbState.streaming;
+  const btn = document.getElementById('sbBtnStream');
+  btn.textContent = sbState.streaming ? 'Stream: ON' : 'Stream: OFF';
+  btn.classList.toggle('active', sbState.streaming);
+  if (sbState.streaming) {
+    sbState.timer = setInterval(() => {
+      const stages = ['BrowserInit', 'Navigate', 'CaptureClip', 'UploadManifest'];
+      const st = stages[sbState.seq % stages.length];
+      pushSbEvent({
+        level: sbState.seq % 7 === 0 ? 'Warn' : 'Info',
+        machine: sbState.seq % 2 === 0 ? 'WIN-CAPTURE-01' : 'WIN-RUST-01',
+        runId: 'run-live-stream',
+        stage: st,
+        elapsedMs: 40 + ((sbState.seq * 73) % 780),
+        logger: 'LiveBarn.Stream',
+        message: `Live event #${sbState.seq} in stage ${st}`,
+        properties: { ClipNumber: 100 + (sbState.seq % 10), SupplyVoltage: { version: 1, kind: 'si.voltage', siValue: 3.3, displayUnit: 'V' } },
+        artifacts: []
+      });
+      renderSandbox();
+    }, 1200);
+  } else if (sbState.timer) {
+    clearInterval(sbState.timer);
+    sbState.timer = null;
+  }
+}
+function clearSandbox() {
+  sbState.events = []; sbState.buffered = []; sbState.selectedSeq = null;
+  renderSandbox();
+}
+
+renderCode();
+emitSandboxBurst();
+</script>
+</body>
+</html>

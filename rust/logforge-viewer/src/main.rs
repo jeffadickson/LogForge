@@ -1,0 +1,248 @@
+//! Standalone Rust CLI & Collector (`logforge-rs`): `web`, `tui`, `demo`, `embedded-sample`.
+
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+
+use logforge::{lf_info, lf_warn, Log, LogConfig, LogValue};
+use logforge_viewer::demo::{create_valid_playwright_trace_zip, create_valid_png};
+use logforge_viewer::{EmbeddedOptions, LogForgeEmbedded, TuiOptions};
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() < 2 || matches!(args[1].as_str(), "-h" | "--help" | "help") {
+        print_usage();
+        return;
+    }
+
+    let cmd = args[1].as_str();
+    let rest = &args[2..];
+
+    let exit_code = match cmd {
+        "web" => run_web(rest),
+        "tui" => run_tui_cmd(rest),
+        "demo" => run_demo_client(rest),
+        "embedded-sample" => run_embedded_sample(rest),
+        other => {
+            eprintln!("Unknown command: {other}");
+            print_usage();
+            1
+        }
+    };
+
+    if exit_code != 0 {
+        std::process::exit(exit_code);
+    }
+}
+
+fn print_usage() {
+    println!(
+        "logforge-rs — Flagship Rust Structured Logging Collector & Viewer\n\n\
+         Commands:\n  \
+         web [--port 5178] [--tcp-port 4560] [--udp-port 4561] [--file <path>] [--demo] [--open]\n      \
+         Start standalone Flagship Web viewer + TCP/UDP/HTTP/OTLP collector.\n\n  \
+         tui [--tcp-port 4560] [--udp-port 4561] [--web-port 0] [--file <path>] [--demo]\n      \
+         Start interactive Truecolor ANSI terminal viewer.\n\n  \
+         demo [--tcp 127.0.0.1:4560] [--count 6]\n      \
+         Stream Rust StaticLogger demo events + PNG & Playwright trace to a collector.\n\n  \
+         embedded-sample [--port 5178] [--duration-sec 0]\n      \
+         Run a sample Rust app embedding LogForgeEmbedded with lf_info!/Stage/Artifacts."
+    );
+}
+
+fn run_web(args: &[String]) -> i32 {
+    let port = parse_u16(args, "--port", 5178);
+    let tcp_port = parse_u16(args, "--tcp-port", 4560);
+    let udp_port = parse_u16(args, "--udp-port", 4561);
+    let demo = has_flag(args, "--demo");
+    let open = has_flag(args, "--open");
+    let files = get_all(args, "--file").into_iter().map(PathBuf::from).collect();
+
+    let forge = match LogForgeEmbedded::start(EmbeddedOptions {
+        web_port: Some(port),
+        tcp_port: if tcp_port > 0 { Some(tcp_port) } else { None },
+        udp_port: if udp_port > 0 { Some(udp_port) } else { None },
+        tail_files: files,
+        emit_demo_data: demo,
+        ..EmbeddedOptions::default()
+    }) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("Failed to start LogForge Rust collector: {e}");
+            return 1;
+        }
+    };
+
+    let url = forge.web_url().unwrap_or("");
+    println!("LogForge Rust Web UI: {url}");
+    println!(
+        "Ingest TCP: {} | UDP: {} | OTLP: {url}/v1/logs",
+        forge.tcp_port().map(|p| p.to_string()).unwrap_or_else(|| "disabled".into()),
+        forge.udp_port().map(|p| p.to_string()).unwrap_or_else(|| "disabled".into())
+    );
+
+    if open && !url.is_empty() {
+        #[cfg(target_os = "windows")]
+        let _ = Command::new("cmd").args(["/C", "start", "", url]).spawn();
+        #[cfg(target_os = "macos")]
+        let _ = Command::new("open").arg(url).spawn();
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        let _ = Command::new("xdg-open").arg(url).spawn();
+    }
+
+    let running = Arc::new(AtomicBool::new(true));
+    while running.load(Ordering::Relaxed) {
+        thread::sleep(Duration::from_millis(250));
+    }
+    0
+}
+
+fn run_tui_cmd(args: &[String]) -> i32 {
+    let tcp_port = parse_u16(args, "--tcp-port", 4560);
+    let udp_port = parse_u16(args, "--udp-port", 4561);
+    let web_port = parse_u16(args, "--web-port", 0);
+    let demo = has_flag(args, "--demo");
+    let files = get_all(args, "--file").into_iter().map(PathBuf::from).collect();
+
+    let forge = match LogForgeEmbedded::start(EmbeddedOptions {
+        web_port: if web_port > 0 { Some(web_port) } else { None },
+        tcp_port: if tcp_port > 0 { Some(tcp_port) } else { None },
+        udp_port: if udp_port > 0 { Some(udp_port) } else { None },
+        tail_files: files,
+        emit_demo_data: demo,
+        ..EmbeddedOptions::default()
+    }) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("Failed to start LogForge Rust TUI: {e}");
+            return 1;
+        }
+    };
+
+    if let Err(e) = forge.run_tui(Some(TuiOptions::default())) {
+        eprintln!("TUI exited with error: {e}");
+        return 1;
+    }
+    0
+}
+
+fn run_demo_client(args: &[String]) -> i32 {
+    let tcp = parse_str(args, "--tcp").unwrap_or_else(|| "127.0.0.1:4560".into());
+    let count = parse_u16(args, "--count", 6) as usize;
+
+    let tmp_dir = std::env::temp_dir().join("LogForgeRustCliDemo");
+    let png = tmp_dir.join("rust-cli-shot.png");
+    let trace = tmp_dir.join("rust-cli-trace.zip");
+    let _ = create_valid_png(&png, 320, 180, 56, 189, 248);
+    let _ = create_valid_playwright_trace_zip(&trace, "run-rust-cli", 1);
+
+    Log::configure(LogConfig {
+        application: "logforge-rs.demo".into(),
+        machine: "WIN-RUST-CLIENT".into(),
+        run_id: Some("run-rust-cli".into()),
+        tcp_endpoint: Some(tcp),
+        ..LogConfig::default()
+    });
+
+    let _corr = Log::correlation(None, None);
+    let _scope = Log::scope([
+        ("Language", LogValue::from("rust")),
+        ("PageId", LogValue::from("page-rs-cli")),
+    ]);
+
+    for i in 0..count {
+        let mut st = Log::stage("CaptureClip", [("ClipNumber", 300 + i as i64)]);
+        thread::sleep(Duration::from_millis(12));
+        if i == 0 {
+            Log::screenshot("Rust CLI screenshot", &png.display().to_string(), Some("Rust Shot"), vec![]);
+            Log::playwright_trace("Rust CLI trace", &trace.display().to_string(), Some("Rust Trace"), vec![]);
+        } else if i + 1 == count {
+            st.fail("Simulated Rust stage timeout");
+        }
+    }
+
+    Log::flush(Duration::from_secs(3));
+    Log::shutdown();
+    println!("Sent Rust demo batch ({count} stages + artifacts).");
+    0
+}
+
+fn run_embedded_sample(args: &[String]) -> i32 {
+    let port = parse_u16(args, "--port", 5178);
+    let duration_sec = parse_u16(args, "--duration-sec", 0);
+
+    let forge = match LogForgeEmbedded::start(EmbeddedOptions {
+        web_port: Some(port),
+        tcp_port: None,
+        udp_port: None,
+        attach_static_logger: true,
+        ..EmbeddedOptions::default()
+    }) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("Failed to start embedded sample: {e}");
+            return 1;
+        }
+    };
+
+    Log::configure(LogConfig {
+        application: "RustEmbeddedSample".into(),
+        machine: "WIN-RUST-HOST".into(),
+        run_id: Some("run-rust-embedded-01".into()),
+        ..LogConfig::default()
+    });
+
+    {
+        let _corr = Log::correlation(None, None);
+        let _sc = Log::scope([("ClipNumber", LogValue::from(88)), ("Language", LogValue::from("rust"))]);
+        {
+            let _st = Log::stage("EmbeddedRustStage", [("PageId", "page-emb-1")]);
+            thread::sleep(Duration::from_millis(15));
+            lf_info!("Embedded Rust macro event", "Step" => "Capture");
+            lf_warn!("Simulated latency spike", "ElapsedMs" => 612.0);
+        }
+        Log::metric("CaptureFps", 60.0, Some("fps"), vec![]);
+    }
+
+    println!(
+        "Embedded Rust sample running at {} with {} events.",
+        forge.web_url().unwrap_or("-"),
+        forge.store().count()
+    );
+
+    if duration_sec > 0 {
+        thread::sleep(Duration::from_secs(duration_sec as u64));
+    } else {
+        println!("Press Enter to exit...");
+        let mut buf = String::new();
+        let _ = std::io::stdin().read_line(&mut buf);
+    }
+    0
+}
+
+fn parse_u16(args: &[String], flag: &str, default: u16) -> u16 {
+    args.windows(2)
+        .find(|w| w[0].eq_ignore_ascii_case(flag))
+        .and_then(|w| w[1].parse::<u16>().ok())
+        .unwrap_or(default)
+}
+
+fn parse_str(args: &[String], flag: &str) -> Option<String> {
+    args.windows(2)
+        .find(|w| w[0].eq_ignore_ascii_case(flag))
+        .map(|w| w[1].clone())
+}
+
+fn has_flag(args: &[String], flag: &str) -> bool {
+    args.iter().any(|a| a.eq_ignore_ascii_case(flag))
+}
+
+fn get_all(args: &[String], flag: &str) -> Vec<String> {
+    args.windows(2)
+        .filter(|w| w[0].eq_ignore_ascii_case(flag))
+        .map(|w| w[1].clone())
+        .collect()
+}

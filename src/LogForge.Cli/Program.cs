@@ -1,0 +1,255 @@
+using System.Diagnostics;
+using LogForge.Core.Demo;
+using LogForge.Host;
+using LogForge.Host.Logging;
+using LogForge.StaticLogger;
+using LogForge.Tui;
+using Microsoft.Extensions.Logging;
+
+namespace LogForge.Cli;
+
+public static class Program
+{
+    public static async Task<int> Main(string[] args)
+    {
+        if (args.Length == 0 || args[0] is "-h" or "--help" or "help")
+        {
+            PrintUsage();
+            return 0;
+        }
+
+        var cmd = args[0].ToLowerInvariant();
+        var rest = args[1..];
+
+        return cmd switch
+        {
+            "web" => await RunWebAsync(rest).ConfigureAwait(false),
+            "tui" => await RunTuiAsync(rest).ConfigureAwait(false),
+            "demo" => await RunDemoClientAsync(rest).ConfigureAwait(false),
+            "embedded-sample" => await RunEmbeddedSampleAsync(rest).ConfigureAwait(false),
+            _ => UnknownCommand(cmd)
+        };
+    }
+
+    private static int UnknownCommand(string cmd)
+    {
+        Console.Error.WriteLine($"Unknown command: {cmd}");
+        PrintUsage();
+        return 1;
+    }
+
+    private static void PrintUsage()
+    {
+        Console.WriteLine("""
+            LogForge CLI — Live Structured Logging Collector & Viewer (.NET 11)
+
+            Commands:
+              web [--port 5177] [--tcp-port 4560] [--udp-port 4561] [--file <path>] [--demo] [--open]
+                  Start standalone web viewer with TCP/UDP/HTTP/OTLP ingestion.
+
+              tui [--tcp-port 4560] [--udp-port 4561] [--web-port 0] [--file <path>] [--demo]
+                  Start interactive ANSI terminal viewer.
+
+              demo [--host 127.0.0.1] [--tcp-port 4560] [--http-url <url>] [--count 12]
+                  Send structured C# StaticLogger events + PNG/Playwright artifacts to a running LogForge collector.
+
+              embedded-sample [--port 5177] [--duration-sec 0]
+                  Run a sample .NET 11 host embedding LogForge via ILogger<T>, TraceSource, and LogForge.StaticLogger.
+            """);
+    }
+
+    private static async Task<int> RunWebAsync(string[] args)
+    {
+        int port = ParseInt(args, "--port", 5177);
+        int tcpPort = ParseInt(args, "--tcp-port", 4560);
+        int udpPort = ParseInt(args, "--udp-port", 4561);
+        bool demo = HasFlag(args, "--demo");
+        bool open = HasFlag(args, "--open");
+        var files = GetAll(args, "--file");
+
+        using var cts = new CancellationTokenSource();
+        Console.CancelKeyPress += (_, e) => { e.Cancel = true; cts.Cancel(); };
+
+        await using var forge = await LogForgeEmbedded.StartAsync(o =>
+        {
+            o.WebPort = port;
+            o.TcpPort = tcpPort > 0 ? tcpPort : null;
+            o.UdpPort = udpPort > 0 ? udpPort : null;
+            o.EmitDemoData = demo;
+            o.TailFiles.AddRange(files);
+        }, cts.Token).ConfigureAwait(false);
+
+        Console.WriteLine($"LogForge Web UI: {forge.WebUrl}");
+        Console.WriteLine($"Ingest TCP: {forge.TcpPort?.ToString() ?? "disabled"} | UDP: {forge.UdpPort?.ToString() ?? "disabled"} | OTLP: {forge.WebUrl}/v1/logs");
+        Console.WriteLine("Press Ctrl+C to stop.");
+
+        if (open && !string.IsNullOrEmpty(forge.WebUrl))
+        {
+            try { Process.Start(new ProcessStartInfo { FileName = forge.WebUrl, UseShellExecute = true }); } catch { }
+        }
+
+        try
+        {
+            await Task.Delay(Timeout.Infinite, cts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) { }
+
+        return 0;
+    }
+
+    private static async Task<int> RunTuiAsync(string[] args)
+    {
+        int tcpPort = ParseInt(args, "--tcp-port", 4560);
+        int udpPort = ParseInt(args, "--udp-port", 4561);
+        int webPort = ParseInt(args, "--web-port", 0);
+        bool demo = HasFlag(args, "--demo");
+        var files = GetAll(args, "--file");
+
+        using var cts = new CancellationTokenSource();
+        Console.CancelKeyPress += (_, e) => { e.Cancel = true; cts.Cancel(); };
+
+        await using var forge = await LogForgeEmbedded.StartAsync(o =>
+        {
+            o.WebPort = webPort > 0 ? webPort : null;
+            o.TcpPort = tcpPort > 0 ? tcpPort : null;
+            o.UdpPort = udpPort > 0 ? udpPort : null;
+            o.EmitDemoData = demo;
+            o.TailFiles.AddRange(files);
+        }, cts.Token).ConfigureAwait(false);
+
+        var banner = $"TCP:{forge.TcpPort?.ToString() ?? "-"} UDP:{forge.UdpPort?.ToString() ?? "-"}";
+        LogForgeTuiApp.Run(forge.Store, forge.FilterStore, new TuiOptions { StatusBanner = banner }, cts.Token);
+        return 0;
+    }
+
+    private static Task<int> RunDemoClientAsync(string[] args)
+    {
+        string host = ParseString(args, "--host", "127.0.0.1");
+        int tcpPort = ParseInt(args, "--tcp-port", 4560);
+        string? httpUrl = ParseStringOrNull(args, "--http-url");
+        int count = ParseInt(args, "--count", 6);
+
+        var tempDir = Path.Combine(Path.GetTempPath(), "LogForgeCliDemo");
+        Directory.CreateDirectory(tempDir);
+        var png = Path.Combine(tempDir, $"cli-shot-{DateTimeOffset.UtcNow:yyyyMMddHHmmss}.png");
+        var trace = Path.Combine(tempDir, $"cli-trace-{DateTimeOffset.UtcNow:yyyyMMddHHmmss}.zip");
+        DemoDataGenerator.CreateValidPng(png, 320, 180, 56, 189, 248);
+        DemoDataGenerator.CreateValidPlaywrightTraceZip(trace, "run-cli-csharp", 101);
+
+        Log.Configure(c =>
+        {
+            c.Application = "LogForge.Cli.Demo";
+            c.Machine = "WIN-CSHARP-CLIENT";
+            c.RunId = "run-cli-csharp";
+            c.TcpEndpoint = string.IsNullOrWhiteSpace(httpUrl) ? $"{host}:{tcpPort}" : null;
+            c.HttpEndpoint = httpUrl;
+        });
+
+        using (Log.Scope(("Language", "csharp"), ("PageId", "page-cli-1")))
+        {
+            for (int i = 0; i < count; i++)
+            {
+                using var stage = Log.Stage("CaptureClip", ("ClipNumber", 100 + i), ("RequestId", $"req-cs-{i}"));
+                Thread.Sleep(15);
+                if (i == 0)
+                {
+                    Log.Screenshot("C# StaticLogger captured screenshot", png, "C# Demo PNG", ("ClipNumber", 100 + i));
+                    Log.PlaywrightTrace("C# StaticLogger recorded trace", trace, "C# Demo Trace", ("ClipNumber", 100 + i));
+                }
+                else if (i == count - 1)
+                {
+                    stage.Fail(new InvalidOperationException("Simulated C# stage failure"));
+                }
+            }
+        }
+
+        Log.Flush(TimeSpan.FromSeconds(5));
+        Log.Shutdown();
+        Console.WriteLine($"Sent C# StaticLogger demo batch ({count} stages + artifacts).");
+        return Task.FromResult(0);
+    }
+
+    private static async Task<int> RunEmbeddedSampleAsync(string[] args)
+    {
+        int port = ParseInt(args, "--port", 5177);
+        int durationSec = ParseInt(args, "--duration-sec", 0);
+
+        await using var forge = await LogForgeEmbedded.StartAsync(o =>
+        {
+            o.WebPort = port;
+            o.TcpPort = null;
+            o.UdpPort = null;
+            o.AttachStaticLogger = true;
+        }).ConfigureAwait(false);
+
+        using var loggerFactory = LoggerFactory.Create(b =>
+        {
+            b.SetMinimumLevel(LogLevel.Trace);
+            b.AddLogForge(forge.Store, opt =>
+            {
+                opt.Application = "EmbeddedSample";
+                opt.DefaultRunId = "run-embedded-01";
+            });
+        });
+
+        var ilogger = loggerFactory.CreateLogger("EmbeddedSample.Worker");
+        using (ilogger.BeginScope(new Dictionary<string, object?> { ["PageId"] = "page-embed-1" }))
+        {
+            ilogger.LogInformation("ILogger event for clip {ClipNumber} stage {Stage} in {ElapsedMs}ms", 77, "Init", 42.5);
+        }
+
+        var ts = new TraceSource("LiveBarn.Legacy", SourceLevels.All);
+        ts.Listeners.Add(forge.CreateTraceListener("EmbeddedSample"));
+        ts.TraceInformation("RunId=run-embedded-01 ClipNumber=77 Stage=LegacyTrace ElapsedMs=88.3");
+
+        using (Log.Scope(("RunId", "run-embedded-01"), ("ClipNumber", 77), ("Language", "csharp")))
+        using (var st = Log.Stage("EmbeddedStaticStage"))
+        {
+            await Task.Delay(25).ConfigureAwait(false);
+            Log.Info("StaticLogger in-process message");
+        }
+
+        Console.WriteLine($"Embedded sample running at {forge.WebUrl} with {forge.Store.Count} events.");
+        if (durationSec > 0)
+        {
+            await Task.Delay(TimeSpan.FromSeconds(durationSec)).ConfigureAwait(false);
+        }
+        else
+        {
+            Console.WriteLine("Press Enter to exit...");
+            Console.ReadLine();
+        }
+        return 0;
+    }
+
+    private static int ParseInt(string[] args, string flag, int def)
+    {
+        for (int i = 0; i < args.Length - 1; i++)
+            if (args[i].Equals(flag, StringComparison.OrdinalIgnoreCase) && int.TryParse(args[i + 1], out int v))
+                return v;
+        return def;
+    }
+
+    private static string ParseString(string[] args, string flag, string def) =>
+        ParseStringOrNull(args, flag) ?? def;
+
+    private static string? ParseStringOrNull(string[] args, string flag)
+    {
+        for (int i = 0; i < args.Length - 1; i++)
+            if (args[i].Equals(flag, StringComparison.OrdinalIgnoreCase))
+                return args[i + 1];
+        return null;
+    }
+
+    private static bool HasFlag(string[] args, string flag) =>
+        args.Any(a => a.Equals(flag, StringComparison.OrdinalIgnoreCase));
+
+    private static List<string> GetAll(string[] args, string flag)
+    {
+        var list = new List<string>();
+        for (int i = 0; i < args.Length - 1; i++)
+            if (args[i].Equals(flag, StringComparison.OrdinalIgnoreCase))
+                list.Add(args[i + 1]);
+        return list;
+    }
+}

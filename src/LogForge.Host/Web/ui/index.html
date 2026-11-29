@@ -1,0 +1,1296 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LogForge — Flagship Live Structured Viewer</title>
+  <style>
+    :root {
+      --bg: #070b14;
+      --bg-elev: #0d1424;
+      --panel: #10182b;
+      --panel-alt: #162038;
+      --border: #1e293b;
+      --border-hi: #334155;
+      --text: #e2e8f0;
+      --text-hi: #f8fafc;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --accent-dim: rgba(56, 189, 248, 0.15);
+      --green: #34d399;
+      --amber: #fbbf24;
+      --red: #f87171;
+      --purple: #c084fc;
+      --shadow: 0 10px 30px rgba(2, 6, 23, 0.55);
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+      --sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    }
+    html[data-theme="light"] {
+      --bg: #f1f5f9;
+      --bg-elev: #ffffff;
+      --panel: #ffffff;
+      --panel-alt: #f8fafc;
+      --border: #cbd5e1;
+      --border-hi: #94a3b8;
+      --text: #1e293b;
+      --text-hi: #0f172a;
+      --muted: #64748b;
+      --accent: #0284c7;
+      --accent-dim: rgba(2, 132, 199, 0.12);
+      --green: #059669;
+      --amber: #d97706;
+      --red: #dc2626;
+      --purple: #7c3aed;
+      --shadow: 0 8px 24px rgba(15, 23, 42, 0.12);
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0; padding: 0; height: 100%;
+      background: var(--bg); color: var(--text);
+      font-family: var(--sans); font-size: 12.5px; overflow: hidden;
+    }
+    .app {
+      display: grid;
+      grid-template-rows: 50px auto 1fr 24px;
+      height: 100vh;
+    }
+    header {
+      display: flex; align-items: center; gap: 8px; padding: 0 14px;
+      background: linear-gradient(180deg, rgba(15,23,42,0.92), rgba(11,17,32,0.88));
+      backdrop-filter: blur(8px);
+      border-bottom: 1px solid var(--border);
+    }
+    html[data-theme="light"] header {
+      background: rgba(255,255,255,0.92);
+    }
+    .brand {
+      display: flex; align-items: center; gap: 8px;
+      font-weight: 800; font-size: 15px; letter-spacing: 0.3px; color: var(--text-hi);
+    }
+    .brand-dot {
+      width: 9px; height: 9px; border-radius: 50%; background: var(--green);
+      box-shadow: 0 0 10px var(--green);
+      animation: pulse 2s infinite;
+    }
+    .brand-dot.paused { background: var(--amber); box-shadow: 0 0 10px var(--amber); animation: none; }
+    @keyframes pulse {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.65; transform: scale(0.9); }
+    }
+    .pill {
+      display: inline-flex; align-items: center; gap: 5px;
+      padding: 3px 9px; border-radius: 999px; font-size: 11px; font-weight: 600;
+      background: var(--panel-alt); border: 1px solid var(--border); color: var(--muted);
+      white-space: nowrap;
+    }
+    .pill.live { color: var(--green); border-color: rgba(52, 211, 153, 0.38); background: rgba(52, 211, 153, 0.1); }
+    .pill.paused { color: var(--amber); border-color: rgba(251, 191, 36, 0.48); background: rgba(251, 191, 36, 0.14); }
+    .pill.engine { color: var(--accent); border-color: rgba(56, 189, 248, 0.35); background: var(--accent-dim); }
+    .pill.err { color: var(--red); border-color: rgba(248, 113, 113, 0.4); background: rgba(248, 113, 113, 0.1); }
+    .spacer { flex: 1; }
+    button, select, input {
+      font-family: inherit; font-size: 12px; color: var(--text);
+      background: var(--panel-alt); border: 1px solid var(--border);
+      border-radius: 6px; padding: 5px 9px; outline: none;
+    }
+    button { cursor: pointer; font-weight: 500; transition: all 0.14s ease; white-space: nowrap; }
+    button:hover { border-color: var(--border-hi); filter: brightness(1.08); }
+    button.primary { background: var(--accent-dim); border-color: rgba(56, 189, 248, 0.5); color: var(--accent); font-weight: 600; }
+    button.active { background: rgba(52, 211, 153, 0.16); border-color: rgba(52, 211, 153, 0.48); color: var(--green); }
+    button.warn { background: rgba(251, 191, 36, 0.18); border-color: rgba(251, 191, 36, 0.5); color: var(--amber); }
+    button.danger { color: var(--red); }
+
+    .toolbar-wrap {
+      background: var(--panel); border-bottom: 1px solid var(--border);
+      padding: 6px 14px; display: flex; flex-direction: column; gap: 6px;
+    }
+    .toolbar-row {
+      display: flex; align-items: center; gap: 7px; flex-wrap: wrap;
+    }
+    .lvl-group { display: flex; gap: 4px; align-items: center; }
+    .lvl-btn {
+      padding: 3px 7px; font-size: 11px; font-weight: 700; font-family: var(--mono);
+      border-radius: 5px; opacity: 0.38;
+    }
+    .lvl-btn.on { opacity: 1; }
+    .lvl-TRC.on { color: #94a3b8; border-color: #475569; }
+    .lvl-DBG.on { color: #60a5fa; border-color: #2563eb; background: rgba(37, 99, 235, 0.15); }
+    .lvl-INF.on { color: #34d399; border-color: #059669; background: rgba(5, 150, 105, 0.15); }
+    .lvl-WRN.on { color: #fbbf24; border-color: #d97706; background: rgba(217, 119, 6, 0.18); }
+    .lvl-ERR.on { color: #f87171; border-color: #dc2626; background: rgba(220, 38, 38, 0.2); }
+    .lvl-FTL.on { color: #f472b6; border-color: #db2777; background: rgba(219, 39, 119, 0.22); }
+    .quick-btn { padding: 3px 7px; font-size: 11px; color: var(--muted); }
+    .query-input {
+      flex: 1; min-width: 240px; font-family: var(--mono);
+      background: var(--bg); border-color: var(--border);
+    }
+    .query-input:focus { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-dim); }
+    .chip-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .qchip {
+      padding: 2px 8px; font-size: 11px; font-family: var(--mono); border-radius: 999px;
+      background: var(--bg); border: 1px solid var(--border); color: var(--muted); cursor: pointer;
+    }
+    .qchip:hover { color: var(--accent); border-color: var(--accent); }
+
+    .workspace { display: grid; grid-template-columns: 270px 1fr; min-height: 0; }
+    .sidebar {
+      background: var(--panel); border-right: 1px solid var(--border);
+      display: flex; flex-direction: column; min-height: 0; overflow-y: auto;
+    }
+    .side-section { padding: 10px 10px 8px; border-bottom: 1px solid var(--border); }
+    .side-title {
+      display: flex; align-items: center; justify-content: space-between;
+      font-size: 10.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.7px;
+      color: var(--muted); margin-bottom: 6px;
+    }
+    .tree-item {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 4px 8px; border-radius: 5px; cursor: pointer; font-size: 12px;
+      color: var(--text); gap: 6px;
+    }
+    .tree-item:hover { background: var(--panel-alt); }
+    .tree-item.selected { background: var(--accent-dim); color: var(--accent); font-weight: 600; }
+    .tree-sub { padding-left: 18px; font-size: 11.5px; }
+    .badge {
+      font-family: var(--mono); font-size: 10px; padding: 1px 6px; border-radius: 999px;
+      background: var(--bg); border: 1px solid var(--border); color: var(--muted);
+    }
+    .badge.err { background: rgba(248, 113, 113, 0.18); border-color: rgba(248, 113, 113, 0.4); color: var(--red); }
+
+    .main-pane { display: grid; grid-template-rows: auto 1fr 290px; min-height: 0; min-width: 0; }
+    .spark-bar {
+      background: var(--bg-elev); border-bottom: 1px solid var(--border);
+      padding: 6px 14px; display: flex; align-items: center; gap: 12px;
+    }
+    .spark-bar.collapsed { padding: 3px 14px; }
+    .spark-svg { flex: 1; height: 42px; display: block; }
+    .spark-bar.collapsed .spark-svg { display: none; }
+
+    .table-wrap { overflow: auto; background: var(--bg); min-height: 0; }
+    table { width: 100%; border-collapse: collapse; font-size: 12px; }
+    thead th {
+      position: sticky; top: 0; z-index: 2; text-align: left;
+      background: var(--bg-elev); color: var(--muted); font-size: 11px; font-weight: 600;
+      padding: 7px 10px; border-bottom: 1px solid var(--border); white-space: nowrap;
+    }
+    tbody tr { border-bottom: 1px solid rgba(148, 163, 184, 0.12); cursor: pointer; }
+    tbody tr:hover { background: rgba(56, 189, 248, 0.06); }
+    tbody tr.selected { background: var(--accent-dim); }
+    tbody tr.group-row { background: var(--panel-alt); cursor: default; }
+    tbody tr.group-row td { padding: 6px 10px; font-weight: 700; color: var(--accent); border-bottom: 1px solid var(--border); }
+    td { padding: 5px 10px; vertical-align: middle; white-space: nowrap; }
+    td.msg-cell { white-space: normal; word-break: break-word; max-width: 560px; }
+    .mono { font-family: var(--mono); }
+    .sev-pill {
+      display: inline-block; padding: 1px 6px; border-radius: 4px;
+      font-family: var(--mono); font-size: 10.5px; font-weight: 700;
+    }
+    .sev-Trace { color: #94a3b8; background: rgba(148, 163, 184, 0.14); }
+    .sev-Debug { color: #60a5fa; background: rgba(96, 165, 250, 0.16); }
+    .sev-Info { color: #34d399; background: rgba(52, 211, 153, 0.14); }
+    .sev-Warn { color: #fbbf24; background: rgba(251, 191, 36, 0.16); }
+    .sev-Error { color: #f87171; background: rgba(248, 113, 113, 0.2); }
+    .sev-Fatal { color: #f472b6; background: rgba(244, 114, 182, 0.24); }
+    .lat-slow { color: var(--amber); font-weight: 700; }
+    .lat-hot { color: var(--red); font-weight: 700; }
+    .chip {
+      display: inline-block; padding: 1px 5px; border-radius: 4px; font-size: 10px;
+      font-family: var(--mono); font-weight: 700; margin-right: 3px;
+    }
+    .chip.img { background: rgba(56, 189, 248, 0.18); color: var(--accent); border: 1px solid rgba(56, 189, 248, 0.35); }
+    .chip.trace { background: rgba(192, 132, 252, 0.18); color: var(--purple); border: 1px solid rgba(192, 132, 252, 0.35); }
+
+    .inspector {
+      display: flex; flex-direction: column;
+      background: var(--panel); border-top: 1px solid var(--border); min-height: 0;
+    }
+    .insp-tabs {
+      display: flex; align-items: center; gap: 6px; padding: 6px 14px;
+      border-bottom: 1px solid var(--border); background: var(--bg-elev);
+    }
+    .tab-btn { padding: 3px 10px; font-size: 11.5px; border-radius: 5px; }
+    .tab-btn.active { background: var(--accent-dim); color: var(--accent); border-color: rgba(56, 189, 248, 0.45); }
+    .insp-body {
+      flex: 1; padding: 10px 14px; overflow: auto; min-height: 0;
+    }
+    .overview-grid { display: grid; grid-template-columns: 1.2fr 1fr; gap: 12px; }
+    pre.box {
+      margin: 0; padding: 9px; border-radius: 6px; background: var(--bg); border: 1px solid var(--border);
+      font-family: var(--mono); font-size: 11.5px; white-space: pre-wrap; word-break: break-word; color: var(--text);
+    }
+    pre.err-box { border-color: rgba(248, 113, 113, 0.45); color: var(--red); margin-top: 8px; }
+    .props-table { width: 100%; border-collapse: collapse; font-family: var(--mono); font-size: 11.5px; }
+    .props-table td { padding: 4px 8px; border-bottom: 1px solid var(--border); white-space: normal; word-break: break-word; }
+    .props-table td:first-child { color: var(--accent); width: 28%; }
+    .prop-act { padding: 1px 6px; font-size: 10.5px; margin-left: 3px; }
+    .artifacts-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 10px; }
+    .artifact-card {
+      padding: 10px; border-radius: 8px; background: var(--bg); border: 1px solid var(--border);
+    }
+    .artifact-img {
+      width: 100%; max-height: 150px; object-fit: contain; border-radius: 4px;
+      margin-top: 6px; cursor: zoom-in; background: #020617;
+    }
+    .artifact-actions { display: flex; gap: 6px; margin-top: 8px; flex-wrap: wrap; }
+
+    footer {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 0 14px; background: var(--bg-elev); border-top: 1px solid var(--border);
+      font-size: 11px; color: var(--muted); font-family: var(--mono);
+    }
+    .toast {
+      position: fixed; right: 16px; bottom: 32px; z-index: 150;
+      background: var(--panel-alt); color: var(--text-hi); border: 1px solid var(--accent);
+      box-shadow: var(--shadow); padding: 8px 14px; border-radius: 8px; font-size: 12px; display: none;
+    }
+    .modal {
+      position: fixed; inset: 0; background: rgba(2, 6, 23, 0.85); z-index: 200;
+      display: none; align-items: center; justify-content: center; padding: 24px;
+    }
+    .modal img { max-width: 95vw; max-height: 90vh; border: 1px solid var(--border); border-radius: 8px; }
+    .help-card {
+      background: var(--panel); border: 1px solid var(--border-hi); border-radius: 10px;
+      padding: 18px 22px; max-width: 520px; width: 100%; box-shadow: var(--shadow);
+    }
+    .help-card h3 { margin: 0 0 10px; color: var(--text-hi); }
+    .help-card kbd {
+      background: var(--bg); border: 1px solid var(--border-hi); border-radius: 4px;
+      padding: 1px 6px; font-family: var(--mono); font-size: 11px;
+    }
+  </style>
+</head>
+<body>
+<div class="app">
+  <header>
+    <div class="brand">
+      <span id="liveDot" class="brand-dot"></span>
+      <span>LogForge</span>
+    </div>
+    <span id="enginePill" class="pill engine">Engine</span>
+    <span id="streamPill" class="pill live">● LIVE</span>
+    <span id="portsPill" class="pill mono">TCP/UDP</span>
+    <span id="countsPill" class="pill mono">0 events</span>
+    <span id="errRatePill" class="pill err">0% err</span>
+    <span id="p95Pill" class="pill mono">P95 -</span>
+    <div class="spacer"></div>
+    <button id="btnFollow" class="active" title="Auto-scroll to newest events (f)">Follow: ON</button>
+    <button id="btnPause" title="Freeze view without dropping events (Space)">Pause</button>
+    <button id="btnDemo" class="primary">Emit Demo</button>
+    <button id="btnExport">Export NDJSON</button>
+    <button id="btnClear" class="danger">Clear</button>
+    <button id="btnTheme" title="Toggle Dark/Light theme">Theme</button>
+    <button id="btnHelp" title="Keyboard shortcuts (?)">?</button>
+  </header>
+
+  <div class="toolbar-wrap">
+    <div class="toolbar-row">
+      <div class="lvl-group" id="lvlGroup">
+        <button class="lvl-btn lvl-TRC on" data-lvl="Trace">TRC <span data-cnt="Trace">0</span></button>
+        <button class="lvl-btn lvl-DBG on" data-lvl="Debug">DBG <span data-cnt="Debug">0</span></button>
+        <button class="lvl-btn lvl-INF on" data-lvl="Info">INF <span data-cnt="Info">0</span></button>
+        <button class="lvl-btn lvl-WRN on" data-lvl="Warn">WRN <span data-cnt="Warn">0</span></button>
+        <button class="lvl-btn lvl-ERR on" data-lvl="Error">ERR <span data-cnt="Error">0</span></button>
+        <button class="lvl-btn lvl-FTL on" data-lvl="Fatal">FTL <span data-cnt="Fatal">0</span></button>
+        <button class="quick-btn" id="btnLvlAll">All</button>
+        <button class="quick-btn" id="btnLvlWarnPlus">Warn+</button>
+        <button class="quick-btn" id="btnLvlErrPlus">Err+</button>
+      </div>
+      <input id="queryInput" class="query-input" placeholder='Query (/): ClipNumber=42 ElapsedMs>500 OR level>=warn regex:/timeout/i has:screenshot' />
+      <select id="timeSelect" title="Time window">
+        <option value="0">All Time</option>
+        <option value="60000">Last 1m</option>
+        <option value="300000">Last 5m</option>
+        <option value="900000">Last 15m</option>
+        <option value="3600000">Last 1h</option>
+      </select>
+      <label style="display:flex;align-items:center;gap:4px;font-size:12px;color:var(--muted);">
+        <input type="checkbox" id="chkArtifacts" style="width:auto;padding:0;" /> Artifacts
+      </label>
+      <select id="groupSelect" title="Group events">
+        <option value="None">Group: Flat</option>
+        <option value="MachineAndRun">Group: Machine / RunId</option>
+        <option value="RunId">Group: RunId</option>
+        <option value="Machine">Group: Machine</option>
+        <option value="Stage">Group: Stage</option>
+        <option value="Logger">Group: Logger</option>
+        <option value="Level">Group: Level</option>
+      </select>
+    </div>
+    <div class="chip-row">
+      <span style="font-size:11px;color:var(--muted);">Quick filters:</span>
+      <span class="qchip" data-q="has:screenshot">has:screenshot</span>
+      <span class="qchip" data-q="has:trace">has:trace</span>
+      <span class="qchip" data-q="has:quantity">has:quantity</span>
+      <span class="qchip" data-q="ElapsedMs>500">ElapsedMs&gt;500</span>
+      <span class="qchip" data-q="SupplyVoltage>3000mV">SupplyVoltage&gt;3000mV</span>
+      <span class="qchip" data-q="level>=warn">level&gt;=warn</span>
+      <span class="qchip" data-q="has:error">has:error</span>
+      <span class="qchip" id="btnClearQuery" style="color:var(--red);">Reset All Filters</span>
+    </div>
+  </div>
+
+  <div class="workspace">
+    <aside class="sidebar">
+      <div class="side-section">
+        <div class="side-title">
+          <span>Saved Filters</span>
+          <button id="btnSaveFilter" style="padding:2px 7px;font-size:11px;">+ Save</button>
+        </div>
+        <div id="savedFiltersList"></div>
+      </div>
+      <div class="side-section">
+        <div class="side-title">
+          <span>Machines &amp; Runs</span>
+          <button id="btnResetGroup" style="padding:2px 7px;font-size:11px;">All</button>
+        </div>
+        <div id="machineTree"></div>
+      </div>
+      <div class="side-section">
+        <div class="side-title">
+          <span>Stages</span>
+          <button id="btnResetStage" style="padding:2px 7px;font-size:11px;">All</button>
+        </div>
+        <div id="stageFacets"></div>
+      </div>
+      <div class="side-section" style="border-bottom:none;">
+        <div class="side-title">
+          <span>Loggers</span>
+          <button id="btnResetLogger" style="padding:2px 7px;font-size:11px;">All</button>
+        </div>
+        <div id="loggerFacets"></div>
+      </div>
+    </aside>
+
+    <div class="main-pane">
+      <div class="spark-bar" id="sparkBar">
+        <span style="font-size:11px;font-weight:700;color:var(--muted);text-transform:uppercase;">Activity</span>
+        <svg id="sparkSvg" class="spark-svg" viewBox="0 0 480 42" preserveAspectRatio="none"></svg>
+        <button id="btnToggleSpark" style="padding:2px 7px;font-size:11px;">Hide Chart</button>
+      </div>
+
+      <div class="table-wrap" id="tableWrap">
+        <table>
+          <thead>
+            <tr>
+              <th>#</th>
+              <th>Time (UTC)</th>
+              <th>Lvl</th>
+              <th>Machine / Run</th>
+              <th>Stage</th>
+              <th style="text-align:right">ms</th>
+              <th>Logger</th>
+              <th>Message</th>
+              <th>Artifacts</th>
+            </tr>
+          </thead>
+          <tbody id="eventsBody"></tbody>
+        </table>
+      </div>
+
+      <section class="inspector">
+        <div class="insp-tabs">
+          <button class="tab-btn active" data-tab="overview">Overview</button>
+          <button class="tab-btn" data-tab="props">Properties</button>
+          <button class="tab-btn" data-tab="json">Raw JSON</button>
+          <button class="tab-btn" data-tab="artifacts">Artifacts (<span id="artCountBadge">0</span>)</button>
+          <div class="spacer"></div>
+          <div id="inspQuickActions" style="display:flex;gap:6px;"></div>
+        </div>
+        <div class="insp-body" id="inspBody">
+          <div style="color:var(--muted);">Select an event row to inspect structured properties, raw JSON, screenshots, and Playwright traces.</div>
+        </div>
+      </section>
+    </div>
+  </div>
+
+  <footer>
+    <span id="footerLeft">LogForge Flagship ready · Press ? for shortcuts</span>
+    <span id="footerRight">SSE connecting...</span>
+  </footer>
+</div>
+
+<div id="toast" class="toast"></div>
+<div id="imgModal" class="modal" onclick="this.style.display='none'">
+  <img id="modalImg" src="" alt="Screenshot preview" />
+</div>
+<div id="helpModal" class="modal" onclick="if(event.target===this)this.style.display='none'">
+  <div class="help-card">
+    <h3>LogForge Keyboard &amp; Query Shortcuts</h3>
+    <p><kbd>/</kbd> Focus query bar &nbsp; <kbd>Space</kbd> Pause / Resume &nbsp; <kbd>f</kbd> Toggle Follow</p>
+    <p><kbd>j</kbd>/<kbd>↓</kbd> Next event &nbsp; <kbd>k</kbd>/<kbd>↑</kbd> Previous event &nbsp; <kbd>Esc</kbd> Close modals</p>
+    <p><strong>Query syntax:</strong> <code>ClipNumber=42 ElapsedMs&gt;500 OR level&gt;=warn regex:/timeout/i has:screenshot -Logger~Health</code></p>
+    <button onclick="document.getElementById('helpModal').style.display='none'" class="primary">Close</button>
+  </div>
+</div>
+
+<script>
+const state = {
+  events: [],
+  paused: false,
+  buffered: [],
+  follow: true,
+  selectedSeq: null,
+  activeLevels: new Set(['Trace', 'Debug', 'Info', 'Warn', 'Error', 'Fatal']),
+  query: '',
+  sinceMs: 0,
+  onlyArtifacts: false,
+  machineFilter: null,
+  runFilter: null,
+  stageFilter: null,
+  loggerFilter: null,
+  groupBy: 'None',
+  lastSeq: 0,
+  savedFilters: [],
+  activeTab: 'overview'
+};
+
+const els = {
+  body: document.getElementById('eventsBody'),
+  tableWrap: document.getElementById('tableWrap'),
+  liveDot: document.getElementById('liveDot'),
+  enginePill: document.getElementById('enginePill'),
+  streamPill: document.getElementById('streamPill'),
+  portsPill: document.getElementById('portsPill'),
+  countsPill: document.getElementById('countsPill'),
+  errRatePill: document.getElementById('errRatePill'),
+  p95Pill: document.getElementById('p95Pill'),
+  btnFollow: document.getElementById('btnFollow'),
+  btnPause: document.getElementById('btnPause'),
+  queryInput: document.getElementById('queryInput'),
+  timeSelect: document.getElementById('timeSelect'),
+  chkArtifacts: document.getElementById('chkArtifacts'),
+  groupSelect: document.getElementById('groupSelect'),
+  savedFiltersList: document.getElementById('savedFiltersList'),
+  machineTree: document.getElementById('machineTree'),
+  stageFacets: document.getElementById('stageFacets'),
+  loggerFacets: document.getElementById('loggerFacets'),
+  sparkSvg: document.getElementById('sparkSvg'),
+  sparkBar: document.getElementById('sparkBar'),
+  inspBody: document.getElementById('inspBody'),
+  inspQuickActions: document.getElementById('inspQuickActions'),
+  artCountBadge: document.getElementById('artCountBadge'),
+  footerLeft: document.getElementById('footerLeft'),
+  footerRight: document.getElementById('footerRight'),
+  toast: document.getElementById('toast'),
+  imgModal: document.getElementById('imgModal'),
+  modalImg: document.getElementById('modalImg'),
+  helpModal: document.getElementById('helpModal')
+};
+
+function showToast(msg) {
+  els.toast.textContent = msg;
+  els.toast.style.display = 'block';
+  clearTimeout(showToast._t);
+  showToast._t = setTimeout(() => { els.toast.style.display = 'none'; }, 3200);
+}
+
+function esc(v) {
+  return String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+function fmtTime(ts) {
+  if (!ts) return '';
+  const d = new Date(ts);
+  if (isNaN(d)) return ts;
+  return d.toISOString().substring(11, 23);
+}
+
+function splitOrBranches(q) {
+  const branches = [];
+  let start = 0, inQuotes = false;
+  for (let i = 0; i < q.length; i++) {
+    if (q[i] === '"') inQuotes = !inQuotes;
+    else if (!inQuotes && q.slice(i, i + 4) === ' OR ') {
+      branches.push(q.slice(start, i));
+      start = i + 4;
+      i += 3;
+    }
+  }
+  branches.push(q.slice(start));
+  return branches;
+}
+
+function matchesClientFilter(evt) {
+  if (!state.activeLevels.has(evt.level)) return false;
+  if (state.machineFilter && (evt.machine || '').toLowerCase() !== state.machineFilter.toLowerCase()) return false;
+  if (state.runFilter && (evt.runId || '').toLowerCase() !== state.runFilter.toLowerCase()) return false;
+  if (state.stageFilter && (evt.stage || '').toLowerCase() !== state.stageFilter.toLowerCase()) return false;
+  if (state.loggerFilter && !(evt.logger || '').toLowerCase().includes(state.loggerFilter.toLowerCase())) return false;
+  if (state.onlyArtifacts && (!evt.artifacts || evt.artifacts.length === 0)) return false;
+  if (state.sinceMs > 0 && evt.timestampUtc) {
+    const t = Date.parse(evt.timestampUtc);
+    if (!isNaN(t) && (Date.now() - t) > state.sinceMs) return false;
+  }
+  if (!state.query.trim()) return true;
+
+  const branches = splitOrBranches(state.query.trim());
+  for (const branch of branches) {
+    const tokens = branch.trim().match(/"[^"]+"|\S+/g) || [];
+    if (tokens.length === 0) continue;
+    let allOk = true;
+    for (let tok of tokens) {
+      let neg = false;
+      if (tok.startsWith('-') && tok.length > 1) { neg = true; tok = tok.slice(1); }
+      const ok = matchToken(evt, tok);
+      if (neg ? ok : !ok) { allOk = false; break; }
+    }
+    if (allOk) return true;
+  }
+  return false;
+}
+
+function extractQuantity(val) {
+  if (!val || typeof val !== 'object') return null;
+  if (typeof val.kind === 'string' && typeof val.siValue === 'number') return val;
+  return null;
+}
+
+function parseWithUnit(raw) {
+  const t = String(raw ?? '').trim();
+  const m = t.match(/^([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)\s*([a-zA-ZµμΩ°℃%]+)$/);
+  if (!m) return null;
+  const num = Number(m[1]), u = m[2];
+  if (Number.isNaN(num)) return null;
+  const special = {
+    min: [60, 's'], h: [3600, 's'], hr: [3600, 's'],
+    degC: [1, 'K', 273.15], '°C': [1, 'K', 273.15], '℃': [1, 'K', 273.15], C: [1, 'K', 273.15],
+    bar: [1e5, 'Pa'], g: [1e-3, 'kg'], kg: [1, 'kg'], mg: [1e-6, 'kg'],
+    KB: [1024, 'B'], MB: [1048576, 'B'], GB: [1073741824, 'B'],
+    kbps: [1e3, 'bps'], Mbps: [1e6, 'bps'], Gbps: [1e9, 'bps']
+  };
+  if (u in special) {
+    const sp = special[u];
+    return { si: num * sp[0] + (sp[2] || 0), base: sp[1] };
+  }
+  const bases = new Set(['V', 'A', 'Ohm', 'Ω', 'ohm', 'W', 'J', 'Hz', 's', 'm', 'K', 'Pa', 'F', 'H', 'N', 'B', 'bps', 'rad']);
+  if (bases.has(u)) return { si: num, base: (u === 'Ω' || u === 'ohm') ? 'Ohm' : u };
+  const prefixes = [['p', 1e-12], ['n', 1e-9], ['u', 1e-6], ['µ', 1e-6], ['μ', 1e-6], ['m', 1e-3], ['c', 1e-2], ['k', 1e3], ['M', 1e6], ['G', 1e9], ['T', 1e12]];
+  for (const [p, f] of prefixes) {
+    if (u.startsWith(p) && u.length > p.length) {
+      const rem = u.slice(p.length);
+      if (bases.has(rem)) return { si: num * f, base: (rem === 'Ω' || rem === 'ohm') ? 'Ohm' : rem };
+    }
+  }
+  return null;
+}
+
+function matchToken(evt, tok) {
+  const ops = ['>=', '<=', '!=', '=', '>', '<', '~', ':'];
+  for (const op of ops) {
+    const idx = tok.indexOf(op);
+    if (idx > 0 && idx < tok.length - op.length) {
+      const k = tok.slice(0, idx).toLowerCase();
+      const v = tok.slice(idx + op.length).replace(/^"|"$/g, '');
+      if (k === 'regex' && op === ':') {
+        let pat = v, flags = 'i';
+        if (pat.startsWith('/') && pat.lastIndexOf('/') > 0) {
+          const last = pat.lastIndexOf('/');
+          flags = pat.slice(last + 1) || 'i';
+          pat = pat.slice(1, last);
+        }
+        try {
+          const rx = new RegExp(pat, flags);
+          const hay = [evt.message, evt.logger, evt.exception, evt.stage, JSON.stringify(evt.properties || {})].join(' ');
+          return rx.test(hay);
+        } catch { return false; }
+      }
+      if (k === 'kind' && (op === ':' || op === '=' || op === '~')) {
+        return Object.values(evt.properties || {}).some(pv => {
+          const q = extractQuantity(pv);
+          if (!q) return false;
+          return op === '=' ? q.kind.toLowerCase() === v.toLowerCase() : q.kind.toLowerCase().includes(v.toLowerCase());
+        });
+      }
+      if (k === 'has' && op === ':') {
+        const vl = v.toLowerCase();
+        if (vl === 'artifact' || vl === 'artifacts') return (evt.artifacts || []).length > 0;
+        if (vl === 'screenshot' || vl === 'img') return (evt.artifacts || []).some(a => a.kind === 'screenshot');
+        if (vl === 'trace' || vl === 'playwright') return (evt.artifacts || []).some(a => a.kind === 'playwright_trace');
+        if (vl === 'error' || vl === 'ex') return !!evt.exception || evt.level === 'Error' || evt.level === 'Fatal';
+        if (vl === 'quantity' || vl === 'unit' || vl === 'sharpunits') return Object.values(evt.properties || {}).some(pv => !!extractQuantity(pv));
+      }
+      const order = { Trace: 0, Debug: 1, Info: 2, Warn: 3, Error: 4, Fatal: 5 };
+      if (k === 'level' || k === 'lvl') {
+        const norm = v.toLowerCase();
+        const map = { trc: 0, trace: 0, dbg: 1, debug: 1, inf: 2, info: 2, wrn: 3, warn: 3, warning: 3, err: 4, error: 4, ftl: 5, fatal: 5 };
+        if (!(norm in map)) return false;
+        const a = order[evt.level] ?? 2, b = map[norm];
+        if (op === '>=') return a >= b;
+        if (op === '<=') return a <= b;
+        if (op === '>') return a > b;
+        if (op === '<') return a < b;
+        if (op === '!=') return a !== b;
+        return a === b;
+      }
+      const fieldVal = resolveField(evt, k);
+      if (fieldVal !== undefined) {
+        const qty = extractQuantity(fieldVal);
+        const unitLit = parseWithUnit(v);
+        if (op === '>' || op === '>=' || op === '<' || op === '<=') {
+          const an = qty ? qty.siValue : Number(fieldVal);
+          let bn = unitLit ? unitLit.si : Number(v);
+          if (unitLit && (k === 'elapsed' || k === 'elapsedms') && unitLit.base === 's') bn = unitLit.si * 1000;
+          if (Number.isNaN(an) || Number.isNaN(bn)) return false;
+          if (op === '>') return an > bn;
+          if (op === '>=') return an >= bn;
+          if (op === '<') return an < bn;
+          return an <= bn;
+        }
+        if (qty && unitLit) {
+          if (op === '=') return Math.abs(qty.siValue - unitLit.si) <= 1e-9;
+          if (op === '!=') return Math.abs(qty.siValue - unitLit.si) > 1e-9;
+        }
+        const as = qty ? `${qty.kind} ${qty.siValue} ${qty.displayUnit || ''}`.toLowerCase() : String(fieldVal ?? '').toLowerCase();
+        const bs = v.toLowerCase();
+        if (op === '=') return as === bs;
+        if (op === '!=') return as !== bs;
+        return as.includes(bs);
+      }
+      if (op !== ':') return false;
+    }
+  }
+  const needle = tok.replace(/^"|"$/g, '').toLowerCase();
+  const hay = [
+    evt.message, evt.logger, evt.exception, evt.runId, evt.machine, evt.stage,
+    JSON.stringify(evt.properties || {}), JSON.stringify(evt.artifacts || [])
+  ].join(' ').toLowerCase();
+  return hay.includes(needle);
+}
+
+function resolveField(evt, key) {
+  if (key === 'run' || key === 'runid') return evt.runId;
+  if (key === 'machine' || key === 'host') return evt.machine;
+  if (key === 'stage') return evt.stage;
+  if (key === 'elapsed' || key === 'elapsedms') return evt.elapsedMs;
+  if (key === 'logger') return evt.logger;
+  const props = evt.properties || {};
+  for (const pk of Object.keys(props)) {
+    if (pk.toLowerCase() === key) return props[pk];
+  }
+  return undefined;
+}
+
+function groupKey(evt) {
+  switch (state.groupBy) {
+    case 'RunId': return evt.runId || '(no-run)';
+    case 'Machine': return evt.machine || '(unknown)';
+    case 'MachineAndRun': return `${evt.machine || '(unknown)'} / ${evt.runId || '(no-run)'}`;
+    case 'Stage': return evt.stage || '(no-stage)';
+    case 'Logger': return evt.logger || 'App';
+    case 'Level': return evt.level || 'Info';
+    default: return 'All';
+  }
+}
+
+function updateStatsAndSparkline(filtered) {
+  const lvlCounts = { Trace: 0, Debug: 0, Info: 0, Warn: 0, Error: 0, Fatal: 0 };
+  const elapsed = [];
+  for (const e of state.events) {
+    if (e.level in lvlCounts) lvlCounts[e.level]++;
+    if (e.elapsedMs != null) elapsed.push(e.elapsedMs);
+  }
+  for (const [k, v] of Object.entries(lvlCounts)) {
+    const sp = document.querySelector(`[data-cnt="${k}"]`);
+    if (sp) sp.textContent = v;
+  }
+  const errTotal = lvlCounts.Error + lvlCounts.Fatal;
+  const errPct = state.events.length ? ((errTotal * 100) / state.events.length).toFixed(1) : '0.0';
+  els.errRatePill.textContent = `${errPct}% err`;
+
+  if (elapsed.length) {
+    elapsed.sort((a, b) => a - b);
+    const p95 = elapsed[Math.min(elapsed.length - 1, Math.ceil(elapsed.length * 0.95) - 1)];
+    els.p95Pill.textContent = `P95 ${p95.toFixed(1)}ms`;
+  } else {
+    els.p95Pill.textContent = 'P95 -';
+  }
+
+  els.countsPill.textContent = `${filtered.length} / ${state.events.length} events`;
+
+  // Render 24-bucket SVG histogram for filtered events
+  const buckets = 24;
+  const arr = Array.from({ length: buckets }, () => ({ inf: 0, wrn: 0, err: 0 }));
+  if (filtered.length > 0) {
+    const times = filtered.map(e => Date.parse(e.timestampUtc) || 0);
+    let minT = Math.min(...times), maxT = Math.max(...times);
+    if (maxT <= minT) minT = maxT - 60000;
+    const span = Math.max(1, maxT - minT);
+    for (let i = 0; i < filtered.length; i++) {
+      const b = Math.min(buckets - 1, Math.max(0, Math.floor(((times[i] - minT) / span) * (buckets - 1))));
+      const lvl = filtered[i].level;
+      if (lvl === 'Error' || lvl === 'Fatal') arr[b].err++;
+      else if (lvl === 'Warn') arr[b].wrn++;
+      else arr[b].inf++;
+    }
+  }
+  const maxTot = Math.max(1, ...arr.map(x => x.inf + x.wrn + x.err));
+  const bw = 480 / buckets;
+  els.sparkSvg.innerHTML = arr.map((b, i) => {
+    const tot = b.inf + b.wrn + b.err;
+    const x = (i * bw + 1.5).toFixed(1);
+    const w = (bw - 3).toFixed(1);
+    const hInf = (b.inf / maxTot) * 38;
+    const hWrn = (b.wrn / maxTot) * 38;
+    const hErr = (b.err / maxTot) * 38;
+    let y = 40;
+    let rects = '';
+    if (b.inf > 0) { y -= hInf; rects += `<rect x="${x}" y="${y.toFixed(1)}" width="${w}" height="${hInf.toFixed(1)}" rx="1.5" fill="#34d399" opacity="0.82"><title>Info/Debug: ${b.inf}</title></rect>`; }
+    if (b.wrn > 0) { y -= hWrn; rects += `<rect x="${x}" y="${y.toFixed(1)}" width="${w}" height="${hWrn.toFixed(1)}" rx="1.5" fill="#fbbf24" opacity="0.9"><title>Warn: ${b.wrn}</title></rect>`; }
+    if (b.err > 0) { y -= hErr; rects += `<rect x="${x}" y="${y.toFixed(1)}" width="${w}" height="${hErr.toFixed(1)}" rx="1.5" fill="#f87171" opacity="0.95"><title>Error/Fatal: ${b.err}</title></rect>`; }
+    if (tot === 0) rects += `<rect x="${x}" y="38.5" width="${w}" height="1.5" fill="#334155" opacity="0.45"/>`;
+    return rects;
+  }).join('');
+}
+
+function renderTable() {
+  const filtered = state.events.filter(matchesClientFilter);
+  updateStatsAndSparkline(filtered);
+
+  const rows = [];
+  if (state.groupBy === 'None') {
+    for (const evt of filtered) rows.push(renderEventRow(evt));
+  } else {
+    const groups = new Map();
+    for (const evt of filtered) {
+      const gk = groupKey(evt);
+      if (!groups.has(gk)) groups.set(gk, []);
+      groups.get(gk).push(evt);
+    }
+    for (const [gk, items] of groups.entries()) {
+      const errs = items.filter(x => x.level === 'Error' || x.level === 'Fatal').length;
+      rows.push(`<tr class="group-row"><td colspan="9">${esc(gk)} <span class="badge">${items.length}</span>${errs ? ` <span class="badge err">${errs} err</span>` : ''}</td></tr>`);
+      for (const evt of items) rows.push(renderEventRow(evt));
+    }
+  }
+
+  els.body.innerHTML = rows.join('');
+  if (state.follow && !state.paused) {
+    els.tableWrap.scrollTop = els.tableWrap.scrollHeight;
+  }
+}
+
+function renderEventRow(evt) {
+  const sel = evt.sequenceId === state.selectedSeq ? 'selected' : '';
+  const mr = evt.runId ? `${evt.machine || ''} / ${evt.runId}` : (evt.machine || '');
+  const ms = evt.elapsedMs != null ? evt.elapsedMs.toFixed(1) : '';
+  const latCls = evt.elapsedMs >= 1000 ? 'lat-hot' : (evt.elapsedMs >= 500 ? 'lat-slow' : '');
+  const chips = (evt.artifacts || []).map(a =>
+    a.kind === 'screenshot' ? '<span class="chip img">IMG</span>' :
+    a.kind === 'playwright_trace' ? '<span class="chip trace">TRACE</span>' :
+    `<span class="chip">${esc(a.kind)}</span>`
+  ).join('');
+  return `<tr class="${sel}" data-seq="${evt.sequenceId}">
+    <td class="mono" style="color:var(--muted)">${evt.sequenceId}</td>
+    <td class="mono">${fmtTime(evt.timestampUtc)}</td>
+    <td><span class="sev-pill sev-${esc(evt.level)}">${esc(evt.level)}</span></td>
+    <td class="mono">${esc(mr)}</td>
+    <td class="mono" style="color:var(--purple)">${esc(evt.stage || '')}</td>
+    <td class="mono ${latCls}" style="text-align:right">${esc(ms)}</td>
+    <td class="mono" style="color:var(--muted)">${esc(evt.logger)}</td>
+    <td class="msg-cell">${esc(evt.message)}</td>
+    <td>${chips}</td>
+  </tr>`;
+}
+
+function renderInspector() {
+  const evt = state.events.find(e => e.sequenceId === state.selectedSeq);
+  if (!evt) {
+    els.artCountBadge.textContent = '0';
+    els.inspQuickActions.innerHTML = '';
+    els.inspBody.innerHTML = '<div style="color:var(--muted);">Select an event row to inspect structured properties, raw JSON, screenshots, and Playwright traces.</div>';
+    return;
+  }
+
+  const arts = evt.artifacts || [];
+  els.artCountBadge.textContent = arts.length;
+
+  const qBtns = [];
+  if (evt.runId) qBtns.push(`<button class="quick-btn" onclick="filterByRun('${esc(evt.runId)}')">Filter Run: ${esc(evt.runId)}</button>`);
+  if (evt.stage) qBtns.push(`<button class="quick-btn" onclick="filterByStage('${esc(evt.stage)}')">Filter Stage: ${esc(evt.stage)}</button>`);
+  els.inspQuickActions.innerHTML = qBtns.join('');
+
+  if (state.activeTab === 'overview') {
+    const summaryPairs = Object.entries(evt.properties || {})
+      .slice(0, 8)
+      .map(([k, v]) => `<tr><td>${esc(k)}</td><td>${formatPropHtml(v)}</td></tr>`)
+      .join('');
+    els.inspBody.innerHTML = `<div class="overview-grid">
+      <div>
+        <pre class="box">${esc(evt.message || '')}</pre>
+        ${evt.exception ? `<pre class="box err-box">${esc(evt.exception)}</pre>` : ''}
+      </div>
+      <div>
+        <table class="props-table">
+          <tr><td>Timestamp</td><td>${esc(evt.timestampUtc)}</td></tr>
+          <tr><td>Machine / Run</td><td>${esc(evt.machine)} / ${esc(evt.runId || '-')}</td></tr>
+          <tr><td>Stage / ms</td><td>${esc(evt.stage || '-')} / ${evt.elapsedMs != null ? evt.elapsedMs.toFixed(2) + ' ms' : '-'}</td></tr>
+          ${summaryPairs}
+        </table>
+      </div>
+    </div>`;
+  } else if (state.activeTab === 'props') {
+    const meta = {
+      SequenceId: evt.sequenceId, TimestampUtc: evt.timestampUtc, Level: evt.level,
+      Machine: evt.machine, RunId: evt.runId, Application: evt.application,
+      Stage: evt.stage, ElapsedMs: evt.elapsedMs, ...(evt.properties || {})
+    };
+    const rows = Object.entries(meta)
+      .filter(([, v]) => v !== null && v !== undefined && v !== '')
+      .map(([k, v]) => {
+        const q = extractQuantity(v);
+        const valStr = q ? `${q.siValue}${q.displayUnit || ''}` : (typeof v === 'object' ? JSON.stringify(v) : String(v));
+        const token = `${k}=${valStr.includes(' ') ? `"${valStr}"` : valStr}`;
+        return `<tr>
+          <td>${esc(k)}</td>
+          <td>${formatPropHtml(v)}</td>
+          <td style="width:110px;text-align:right;white-space:nowrap;">
+            <button class="prop-act" onclick='appendQueryToken(${JSON.stringify(token)})' title="Include in query">+</button>
+            <button class="prop-act" onclick='appendQueryToken(${JSON.stringify("-" + token)})' title="Exclude from query">-</button>
+            <button class="prop-act" onclick='copyText(${JSON.stringify(valStr)})' title="Copy value">Copy</button>
+          </td>
+        </tr>`;
+      }).join('');
+    els.inspBody.innerHTML = `<table class="props-table">${rows}</table>`;
+  } else if (state.activeTab === 'json') {
+    const pretty = JSON.stringify(evt, null, 2);
+    els.inspBody.innerHTML = `<div style="margin-bottom:6px;"><button class="primary" onclick='copyText(${JSON.stringify(pretty)})'>Copy JSON</button></div><pre class="box">${esc(pretty)}</pre>`;
+  } else if (state.activeTab === 'artifacts') {
+    if (arts.length === 0) {
+      els.inspBody.innerHTML = '<div style="color:var(--muted);">No screenshots or Playwright traces attached to this event.</div>';
+      return;
+    }
+    els.inspBody.innerHTML = `<div class="artifacts-grid">${arts.map((a, idx) => {
+      const fileUrl = `/api/artifacts/file?seq=${evt.sequenceId}&index=${idx}`;
+      const isImg = a.kind === 'screenshot';
+      const btnLabel = isImg ? 'Open Screenshot in OS' : (a.kind === 'playwright_trace' ? 'Open Playwright Trace' : 'Open Artifact');
+      return `<div class="artifact-card">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+          <strong>${esc(a.label || a.kind)}</strong>
+          <span class="chip ${isImg ? 'img' : 'trace'}">${esc(a.kind)}</span>
+        </div>
+        <div class="mono" style="font-size:10.5px;color:var(--muted);margin-top:3px;word-break:break-all;">${esc(a.path)}</div>
+        ${isImg ? `<img class="artifact-img" src="${fileUrl}" alt="Screenshot" onclick="openModal('${fileUrl}')" />` : ''}
+        <div class="artifact-actions">
+          <button class="primary" onclick="openArtifact(${evt.sequenceId}, ${idx})">${btnLabel}</button>
+          <a href="${fileUrl}" target="_blank" style="color:var(--accent);font-size:11px;align-self:center;">Download</a>
+        </div>
+      </div>`;
+    }).join('')}</div>`;
+  }
+}
+
+function formatPropHtml(v) {
+  const q = extractQuantity(v);
+  if (q) {
+    const unc = q.standardUncertainty != null ? ` ±${q.standardUncertainty}` : '';
+    const unit = q.displayUnit || 'SI';
+    return `<span class="chip img" title="SharpUnits SemanticQuantity">${esc(q.siValue)} ${esc(unit)}${esc(unc)}</span> <span class="badge">${esc(q.kind)}</span>`;
+  }
+  return esc(typeof v === 'object' ? JSON.stringify(v) : v);
+}
+
+function selectEvent(seq) {
+  state.selectedSeq = seq;
+  for (const tr of els.body.querySelectorAll('tr[data-seq]')) {
+    tr.classList.toggle('selected', Number(tr.dataset.seq) === seq);
+  }
+  renderInspector();
+}
+
+window.filterByRun = r => { state.runFilter = r; renderFacets(); renderTable(); };
+window.filterByStage = s => { state.stageFilter = s; renderFacets(); renderTable(); };
+window.appendQueryToken = tok => {
+  state.query = (state.query ? state.query.trim() + ' ' : '') + tok;
+  els.queryInput.value = state.query;
+  renderTable();
+};
+window.copyText = txt => {
+  navigator.clipboard?.writeText(txt).then(() => showToast('Copied to clipboard'));
+};
+window.openModal = url => { els.modalImg.src = url; els.imgModal.style.display = 'flex'; };
+window.openArtifact = async (seq, index) => {
+  const res = await fetch(`/api/artifacts/open?seq=${seq}&index=${index}`, { method: 'POST' });
+  const data = await res.json();
+  showToast(data.message || (data.success ? 'Opened artifact' : 'Failed to open artifact'));
+};
+
+function renderFacets() {
+  // Machine / Run tree
+  const byMachine = new Map();
+  const stageMap = new Map();
+  const loggerMap = new Map();
+
+  for (const evt of state.events) {
+    const m = evt.machine || '(unknown)';
+    if (!byMachine.has(m)) byMachine.set(m, new Map());
+    const runs = byMachine.get(m);
+    const r = evt.runId || '(no-run)';
+    if (!runs.has(r)) runs.set(r, { count: 0, errs: 0 });
+    const rs = runs.get(r);
+    rs.count++;
+    if (evt.level === 'Error' || evt.level === 'Fatal') rs.errs++;
+
+    if (evt.stage) {
+      if (!stageMap.has(evt.stage)) stageMap.set(evt.stage, { count: 0, errs: 0, sumMs: 0, nMs: 0 });
+      const st = stageMap.get(evt.stage);
+      st.count++;
+      if (evt.level === 'Error' || evt.level === 'Fatal') st.errs++;
+      if (evt.elapsedMs != null) { st.sumMs += evt.elapsedMs; st.nMs++; }
+    }
+
+    const lg = evt.logger || 'App';
+    if (!loggerMap.has(lg)) loggerMap.set(lg, { count: 0, errs: 0 });
+    const ls = loggerMap.get(lg);
+    ls.count++;
+    if (evt.level === 'Error' || evt.level === 'Fatal') ls.errs++;
+  }
+
+  let mHtml = '';
+  for (const [m, runs] of [...byMachine.entries()].sort()) {
+    let mCount = 0, mErrs = 0;
+    for (const s of runs.values()) { mCount += s.count; mErrs += s.errs; }
+    const mSel = state.machineFilter === m && !state.runFilter ? 'selected' : '';
+    mHtml += `<div class="tree-item ${mSel}" data-machine="${esc(m)}">
+      <span>${esc(m)}</span>
+      <span><span class="badge">${mCount}</span>${mErrs ? ` <span class="badge err">${mErrs}</span>` : ''}</span>
+    </div>`;
+    for (const [r, s] of runs.entries()) {
+      const rVal = r === '(no-run)' ? '' : r;
+      const rSel = state.machineFilter === m && state.runFilter === rVal ? 'selected' : '';
+      mHtml += `<div class="tree-item tree-sub ${rSel}" data-machine="${esc(m)}" data-run="${esc(rVal)}">
+        <span>${esc(r)}</span>
+        <span><span class="badge">${s.count}</span>${s.errs ? ` <span class="badge err">${s.errs}</span>` : ''}</span>
+      </div>`;
+    }
+  }
+  els.machineTree.innerHTML = mHtml || '<div style="color:var(--muted);font-size:12px;">No events yet.</div>';
+
+  els.stageFacets.innerHTML = [...stageMap.entries()]
+    .sort((a, b) => b[1].count - a[1].count)
+    .slice(0, 10)
+    .map(([s, st]) => {
+      const avg = st.nMs ? `${(st.sumMs / st.nMs).toFixed(0)}ms` : '';
+      const sel = state.stageFilter === s ? 'selected' : '';
+      return `<div class="tree-item ${sel}" data-stage="${esc(s)}">
+        <span>${esc(s)}</span>
+        <span>${avg ? `<span class="badge">${avg}</span> ` : ''}<span class="badge">${st.count}</span></span>
+      </div>`;
+    }).join('') || '<div style="color:var(--muted);font-size:11.5px;">No stages yet.</div>';
+
+  els.loggerFacets.innerHTML = [...loggerMap.entries()]
+    .sort((a, b) => b[1].count - a[1].count)
+    .slice(0, 10)
+    .map(([lg, st]) => {
+      const sel = state.loggerFilter === lg ? 'selected' : '';
+      return `<div class="tree-item ${sel}" data-logger="${esc(lg)}">
+        <span style="overflow:hidden;text-overflow:ellipsis;">${esc(lg)}</span>
+        <span><span class="badge">${st.count}</span>${st.errs ? ` <span class="badge err">${st.errs}</span>` : ''}</span>
+      </div>`;
+    }).join('') || '<div style="color:var(--muted);font-size:11.5px;">No loggers yet.</div>';
+}
+
+function renderSavedFilters() {
+  els.savedFiltersList.innerHTML = state.savedFilters.map(f => `
+    <div class="tree-item" data-filter-name="${esc(f.name)}">
+      <span>${esc(f.name)}</span>
+      <button data-del-filter="${esc(f.name)}" style="padding:1px 5px;font-size:10px;" title="Delete filter">x</button>
+    </div>
+  `).join('');
+}
+
+function updatePauseUi() {
+  els.liveDot.classList.toggle('paused', state.paused);
+  els.streamPill.classList.toggle('live', !state.paused);
+  els.streamPill.classList.toggle('paused', state.paused);
+  if (state.paused) {
+    els.streamPill.textContent = `⏸ PAUSED (+${state.buffered.length} buffered)`;
+    els.btnPause.textContent = `Resume (+${state.buffered.length})`;
+    els.btnPause.classList.add('warn');
+  } else {
+    els.streamPill.textContent = '● LIVE';
+    els.btnPause.textContent = 'Pause';
+    els.btnPause.classList.remove('warn');
+  }
+}
+
+function syncLevelButtons() {
+  for (const btn of document.querySelectorAll('#lvlGroup .lvl-btn')) {
+    btn.classList.toggle('on', state.activeLevels.has(btn.dataset.lvl));
+  }
+}
+
+async function loadInitial() {
+  const [healthRes, eventsRes, filtersRes] = await Promise.all([
+    fetch('/api/health'),
+    fetch('/api/events?limit=5000'),
+    fetch('/api/filters')
+  ]);
+  const health = await healthRes.json();
+  const evData = await eventsRes.json();
+  state.savedFilters = await filtersRes.json();
+
+  els.enginePill.textContent = health.engine || 'LogForge';
+  els.portsPill.textContent = `TCP:${health.tcpPort ?? '-'} UDP:${health.udpPort ?? '-'}`;
+  state.events = evData.events || [];
+  state.lastSeq = evData.latestSeq || 0;
+  renderSavedFilters();
+  renderFacets();
+  renderTable();
+  connectSse();
+}
+
+let sse = null;
+function connectSse() {
+  if (sse) sse.close();
+  sse = new EventSource(`/api/stream?afterSeq=${state.lastSeq}`);
+  sse.onopen = () => { els.footerRight.textContent = 'SSE connected'; };
+  sse.onerror = () => { els.footerRight.textContent = 'SSE reconnecting...'; };
+  sse.onmessage = e => {
+    const evt = JSON.parse(e.data);
+    state.lastSeq = Math.max(state.lastSeq, evt.sequenceId || 0);
+    if (state.paused) {
+      state.buffered.push(evt);
+      updatePauseUi();
+    } else {
+      state.events.push(evt);
+      if (state.events.length > 50000) state.events.shift();
+      renderFacets();
+      renderTable();
+    }
+  };
+}
+
+// Event bindings
+els.body.addEventListener('click', e => {
+  const tr = e.target.closest('tr[data-seq]');
+  if (tr) selectEvent(Number(tr.dataset.seq));
+});
+
+document.querySelectorAll('.tab-btn').forEach(btn => {
+  btn.onclick = () => {
+    state.activeTab = btn.dataset.tab;
+    document.querySelectorAll('.tab-btn').forEach(b => b.classList.toggle('active', b === btn));
+    renderInspector();
+  };
+});
+
+els.tableWrap.addEventListener('scroll', () => {
+  const atBottom = els.tableWrap.scrollHeight - els.tableWrap.scrollTop - els.tableWrap.clientHeight < 24;
+  if (!atBottom && state.follow) {
+    state.follow = false;
+    els.btnFollow.textContent = 'Follow: OFF';
+    els.btnFollow.classList.remove('active');
+  }
+});
+
+els.btnFollow.onclick = () => {
+  state.follow = !state.follow;
+  els.btnFollow.textContent = state.follow ? 'Follow: ON' : 'Follow: OFF';
+  els.btnFollow.classList.toggle('active', state.follow);
+  if (state.follow) els.tableWrap.scrollTop = els.tableWrap.scrollHeight;
+};
+
+els.btnPause.onclick = () => {
+  state.paused = !state.paused;
+  if (!state.paused && state.buffered.length > 0) {
+    state.events.push(...state.buffered);
+    state.buffered = [];
+    renderFacets();
+    renderTable();
+  }
+  updatePauseUi();
+};
+
+document.getElementById('btnDemo').onclick = async () => {
+  await fetch('/api/demo', { method: 'POST' });
+  showToast('Emitted LiveBarn demo events + PNG & Playwright trace');
+};
+
+document.getElementById('btnClear').onclick = async () => {
+  await fetch('/api/clear', { method: 'POST' });
+  state.events = [];
+  state.buffered = [];
+  state.selectedSeq = null;
+  updatePauseUi();
+  renderFacets();
+  renderTable();
+  renderInspector();
+};
+
+document.getElementById('btnExport').onclick = () => {
+  const q = encodeURIComponent(state.query);
+  const lvls = encodeURIComponent([...state.activeLevels].join(','));
+  window.location.href = `/api/export?levels=${lvls}&q=${q}`;
+};
+
+document.getElementById('btnTheme').onclick = () => {
+  const html = document.documentElement;
+  html.dataset.theme = html.dataset.theme === 'light' ? 'dark' : 'light';
+};
+document.getElementById('btnHelp').onclick = () => { els.helpModal.style.display = 'flex'; };
+document.getElementById('btnToggleSpark').onclick = e => {
+  els.sparkBar.classList.toggle('collapsed');
+  e.target.textContent = els.sparkBar.classList.contains('collapsed') ? 'Show Chart' : 'Hide Chart';
+};
+
+document.getElementById('lvlGroup').addEventListener('click', e => {
+  const btn = e.target.closest('button[data-lvl]');
+  if (!btn) return;
+  const lvl = btn.dataset.lvl;
+  if (state.activeLevels.has(lvl)) state.activeLevels.delete(lvl);
+  else state.activeLevels.add(lvl);
+  syncLevelButtons();
+  renderTable();
+});
+document.getElementById('btnLvlAll').onclick = () => {
+  state.activeLevels = new Set(['Trace', 'Debug', 'Info', 'Warn', 'Error', 'Fatal']);
+  syncLevelButtons(); renderTable();
+};
+document.getElementById('btnLvlWarnPlus').onclick = () => {
+  state.activeLevels = new Set(['Warn', 'Error', 'Fatal']);
+  syncLevelButtons(); renderTable();
+};
+document.getElementById('btnLvlErrPlus').onclick = () => {
+  state.activeLevels = new Set(['Error', 'Fatal']);
+  syncLevelButtons(); renderTable();
+};
+
+document.querySelectorAll('.qchip[data-q]').forEach(ch => {
+  ch.onclick = () => {
+    state.query = ch.dataset.q;
+    els.queryInput.value = state.query;
+    renderTable();
+  };
+});
+document.getElementById('btnClearQuery').onclick = () => {
+  state.query = '';
+  els.queryInput.value = '';
+  state.machineFilter = null;
+  state.runFilter = null;
+  state.stageFilter = null;
+  state.loggerFilter = null;
+  state.onlyArtifacts = false;
+  els.chkArtifacts.checked = false;
+  state.sinceMs = 0;
+  els.timeSelect.value = '0';
+  state.activeLevels = new Set(['Trace', 'Debug', 'Info', 'Warn', 'Error', 'Fatal']);
+  syncLevelButtons();
+  renderFacets();
+  renderTable();
+};
+
+els.queryInput.addEventListener('input', () => { state.query = els.queryInput.value; renderTable(); });
+els.timeSelect.addEventListener('change', () => { state.sinceMs = Number(els.timeSelect.value) || 0; renderTable(); });
+els.chkArtifacts.addEventListener('change', () => { state.onlyArtifacts = els.chkArtifacts.checked; renderTable(); });
+els.groupSelect.addEventListener('change', () => { state.groupBy = els.groupSelect.value; renderTable(); });
+
+els.machineTree.addEventListener('click', e => {
+  const item = e.target.closest('.tree-item');
+  if (!item) return;
+  state.machineFilter = item.dataset.machine || null;
+  state.runFilter = item.dataset.run || null;
+  renderFacets(); renderTable();
+});
+els.stageFacets.addEventListener('click', e => {
+  const item = e.target.closest('.tree-item[data-stage]');
+  if (!item) return;
+  state.stageFilter = state.stageFilter === item.dataset.stage ? null : item.dataset.stage;
+  renderFacets(); renderTable();
+});
+els.loggerFacets.addEventListener('click', e => {
+  const item = e.target.closest('.tree-item[data-logger]');
+  if (!item) return;
+  state.loggerFilter = state.loggerFilter === item.dataset.logger ? null : item.dataset.logger;
+  renderFacets(); renderTable();
+});
+
+document.getElementById('btnResetGroup').onclick = () => { state.machineFilter = null; state.runFilter = null; renderFacets(); renderTable(); };
+document.getElementById('btnResetStage').onclick = () => { state.stageFilter = null; renderFacets(); renderTable(); };
+document.getElementById('btnResetLogger').onclick = () => { state.loggerFilter = null; renderFacets(); renderTable(); };
+
+els.savedFiltersList.addEventListener('click', async e => {
+  const del = e.target.closest('button[data-del-filter]');
+  if (del) {
+    e.stopPropagation();
+    const name = del.dataset.delFilter;
+    await fetch(`/api/filters/${encodeURIComponent(name)}`, { method: 'DELETE' });
+    state.savedFilters = state.savedFilters.filter(f => f.name !== name);
+    renderSavedFilters();
+    return;
+  }
+  const item = e.target.closest('.tree-item[data-filter-name]');
+  if (!item) return;
+  const f = state.savedFilters.find(x => x.name === item.dataset.filterName);
+  if (!f) return;
+  state.activeLevels = new Set((f.levels && f.levels.length) ? f.levels : ['Trace', 'Debug', 'Info', 'Warn', 'Error', 'Fatal']);
+  syncLevelButtons();
+  state.query = f.searchQuery || (f.minElapsedMs ? `ElapsedMs>=${f.minElapsedMs}` : '');
+  els.queryInput.value = state.query;
+  state.onlyArtifacts = !!f.onlyWithArtifacts;
+  els.chkArtifacts.checked = state.onlyArtifacts;
+  state.machineFilter = f.machine || null;
+  state.runFilter = f.runId || null;
+  state.stageFilter = f.stage || null;
+  state.groupBy = f.groupBy || 'None';
+  els.groupSelect.value = state.groupBy;
+  renderFacets();
+  renderTable();
+});
+
+document.getElementById('btnSaveFilter').onclick = async () => {
+  const name = prompt('Saved filter name:');
+  if (!name || !name.trim()) return;
+  const payload = {
+    name: name.trim(),
+    levels: [...state.activeLevels],
+    runId: state.runFilter,
+    machine: state.machineFilter,
+    stage: state.stageFilter,
+    searchQuery: state.query || null,
+    onlyWithArtifacts: state.onlyArtifacts,
+    groupBy: state.groupBy
+  };
+  const res = await fetch('/api/filters', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  });
+  if (res.ok) {
+    const saved = await res.json();
+    const idx = state.savedFilters.findIndex(x => x.name.toLowerCase() === saved.name.toLowerCase());
+    if (idx >= 0) state.savedFilters[idx] = saved;
+    else state.savedFilters.push(saved);
+    renderSavedFilters();
+    showToast(`Saved filter "${saved.name}"`);
+  }
+};
+
+document.addEventListener('keydown', e => {
+  if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') {
+    if (e.key === 'Escape') e.target.blur();
+    return;
+  }
+  if (e.key === 'Escape') {
+    els.imgModal.style.display = 'none';
+    els.helpModal.style.display = 'none';
+    return;
+  }
+  if (e.key === '/') { e.preventDefault(); els.queryInput.focus(); return; }
+  if (e.key === '?') { els.helpModal.style.display = 'flex'; return; }
+  if (e.key === ' ') { e.preventDefault(); els.btnPause.click(); return; }
+  if (e.key === 'f') { els.btnFollow.click(); return; }
+  if (e.key === 'j' || e.key === 'ArrowDown' || e.key === 'k' || e.key === 'ArrowUp') {
+    const filtered = state.events.filter(matchesClientFilter);
+    if (!filtered.length) return;
+    e.preventDefault();
+    let idx = filtered.findIndex(x => x.sequenceId === state.selectedSeq);
+    if (e.key === 'j' || e.key === 'ArrowDown') idx = Math.min(filtered.length - 1, idx + 1);
+    else idx = Math.max(0, idx <= 0 ? 0 : idx - 1);
+    selectEvent(filtered[idx].sequenceId);
+  }
+});
+
+loadInitial().catch(err => showToast('Init error: ' + err.message));
+</script>
+</body>
+</html>

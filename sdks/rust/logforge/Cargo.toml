@@ -1,0 +1,17 @@
+[package]
+name = "logforge"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-dependency static-only structured logger SDK for LogForge"
+
+[features]
+default = []
+disable_all = []
+
+[lib]
+name = "logforge"
+path = "src/lib.rs"
+
+[[example]]
+name = "demo"
+path = "examples/demo.rs"

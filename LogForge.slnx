@@ -1,0 +1,10 @@
+<Solution>
+  <Project Path="src/LogForge.Core/LogForge.Core.csproj" />
+  <Project Path="src/LogForge.StaticLogger/LogForge.StaticLogger.csproj" />
+  <Project Path="src/LogForge.Host/LogForge.Host.csproj" />
+  <Project Path="src/LogForge.Tui/LogForge.Tui.csproj" />
+  <Project Path="src/LogForge.Desktop/LogForge.Desktop.csproj" />
+  <Project Path="src/LogForge.Cli/LogForge.Cli.csproj" />
+  <Project Path="src/LogForge.SharpUnits/LogForge.SharpUnits.csproj" />
+  <Project Path="tests/LogForge.Tests/LogForge.Tests.csproj" />
+</Solution>

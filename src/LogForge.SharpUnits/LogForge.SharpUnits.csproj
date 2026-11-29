@@ -1,0 +1,30 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <RootNamespace>LogForge.SharpUnits</RootNamespace>
+    <AssemblyName>LogForge.SharpUnits</AssemblyName>
+  </PropertyGroup>
+
+  <PropertyGroup Condition="'$(SharpUnitsDllPath)' != '' and Exists('$(SharpUnitsDllPath)')">
+    <DefineConstants>$(DefineConstants);HAS_SHARPUNITS</DefineConstants>
+  </PropertyGroup>
+
+  <PropertyGroup Condition="'$(SharpUnitsProjectPath)' != '' and Exists('$(SharpUnitsProjectPath)')">
+    <DefineConstants>$(DefineConstants);HAS_SHARPUNITS</DefineConstants>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\LogForge.Core\LogForge.Core.csproj" />
+    <ProjectReference Include="..\LogForge.StaticLogger\LogForge.StaticLogger.csproj" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(SharpUnitsProjectPath)' != '' and Exists('$(SharpUnitsProjectPath)')">
+    <ProjectReference Include="$(SharpUnitsProjectPath)" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(SharpUnitsDllPath)' != '' and Exists('$(SharpUnitsDllPath)')">
+    <Reference Include="SharpUnits">
+      <HintPath>$(SharpUnitsDllPath)</HintPath>
+    </Reference>
+  </ItemGroup>
+</Project>

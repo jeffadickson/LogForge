@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <RootNamespace>LogForge.Host</RootNamespace>
+    <AssemblyName>LogForge.Host</AssemblyName>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\LogForge.Core\LogForge.Core.csproj" />
+    <ProjectReference Include="..\LogForge.StaticLogger\LogForge.StaticLogger.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="Web\ui\index.html" />
+  </ItemGroup>
+</Project>
