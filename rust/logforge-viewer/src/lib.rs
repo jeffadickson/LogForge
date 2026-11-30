@@ -1,14 +1,20 @@
 //! Flagship zero-dependency Rust standalone and embeddable LogForge viewer.
 
+pub mod alerts;
+pub mod analyze;
 pub mod artifacts;
+pub mod bundle;
 pub mod demo;
 pub mod embedded;
+pub mod gui;
 pub mod ingest;
 pub mod json;
+pub mod mcp;
 pub mod model;
 pub mod otlp_proto;
 pub mod protocol;
 pub mod query;
+pub mod redact;
 pub mod regex;
 pub mod store;
 pub mod tui;
@@ -16,6 +22,7 @@ pub mod wal;
 pub mod web;
 
 pub use embedded::{EmbeddedOptions, LogForgeEmbedded};
+pub use gui::{run_gui, GuiOptions, GuiSnapshot, GuiState, GuiTab};
 pub use model::{LogArtifact, LogEvent, LogSeverity};
 pub use query::{GroupByMode, LogFilter, SavedFilter, SavedFilterStore};
 pub use store::LogEventStore;
@@ -489,11 +496,9 @@ mod tests {
             "logforge_rs_wal_{}",
             SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
         ));
-        let opts = crate::wal::WalOptions {
-            data_dir: dir.clone(),
-            max_segment_bytes: 1024,
-            max_segments: 3,
-        };
+        let mut opts = crate::wal::WalOptions::new(dir.clone());
+        opts.max_segment_bytes = 1024;
+        opts.max_segments = 3;
         {
             let store = LogEventStore::with_wal(100, opts.clone()).unwrap();
             for i in 0..40 {
@@ -764,6 +769,23 @@ mod tests {
         (String::from_utf8_lossy(&raw[..sep]).into_owned(), raw[sep + 4..].to_vec())
     }
 
+    fn http_req_auth(port: u16, method: &str, path: &str, body: &str, token: Option<&str>) -> (String, Vec<u8>) {
+        let mut s = TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
+        let auth_hdr = match token {
+            Some(t) => format!("Authorization: Bearer {t}\r\n"),
+            None => String::new(),
+        };
+        let req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{auth_hdr}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut raw = Vec::new();
+        s.read_to_end(&mut raw).unwrap();
+        let sep = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        (String::from_utf8_lossy(&raw[..sep]).into_owned(), raw[sep + 4..].to_vec())
+    }
+
     fn http_get(port: u16, path: &str) -> String {
         let (_, body) = http_get_raw(port, path);
         String::from_utf8_lossy(&body).into_owned()
@@ -782,5 +804,442 @@ mod tests {
         let header = String::from_utf8_lossy(&raw[..sep]).into_owned();
         let body = raw[sep + 4..].to_vec();
         (header, body)
+    }
+
+    #[test]
+    fn v2_redaction_and_universal_parsers() {
+        use crate::redact::{RedactionConfig, RedactionMode, RedactionPipeline};
+
+        let make_evt = || {
+            let mut evt = LogEvent {
+                level: LogSeverity::Info,
+                logger: "Auth".into(),
+                message: "Login using ghp_1234567890abcdefghij123456 and jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig12345".into(),
+                ..LogEvent::default()
+            };
+            evt.properties.insert("password".into(), json::JsonValue::Str("hunter2".into()));
+            evt.properties.insert("api_key".into(), json::JsonValue::Str("secret-xyz-9999".into()));
+            evt.properties.insert("safe_field".into(), json::JsonValue::Str("ok".into()));
+            evt
+        };
+
+        // Erase
+        let erase = RedactionPipeline::new(RedactionConfig {
+            enabled: true,
+            mode: RedactionMode::Erase,
+            ..RedactionConfig::default()
+        });
+        let mut e1 = make_evt();
+        erase.apply(&mut e1);
+        assert_eq!(e1.properties.get("password").and_then(|v| v.as_str()), Some("[REDACTED]"));
+        assert_eq!(e1.properties.get("safe_field").and_then(|v| v.as_str()), Some("ok"));
+        assert!(!e1.message.contains("ghp_1234567890"));
+        assert!(!e1.message.contains("eyJhbGci"));
+
+        // Mask
+        let mask = RedactionPipeline::new(RedactionConfig {
+            enabled: true,
+            mode: RedactionMode::Mask,
+            ..RedactionConfig::default()
+        });
+        let mut e2 = make_evt();
+        mask.apply(&mut e2);
+        let masked_api = e2.properties.get("api_key").and_then(|v| v.as_str()).unwrap();
+        assert!(masked_api.contains("***") && masked_api.ends_with("9999"), "got {masked_api}");
+
+        // HmacHash (deterministic)
+        let hmac = RedactionPipeline::new(RedactionConfig {
+            enabled: true,
+            mode: RedactionMode::HmacHash,
+            hmac_key: "test-hmac-key".into(),
+            ..RedactionConfig::default()
+        });
+        let mut e3a = make_evt();
+        let mut e3b = make_evt();
+        hmac.apply(&mut e3a);
+        hmac.apply(&mut e3b);
+        let h1 = e3a.properties.get("password").and_then(|v| v.as_str()).unwrap();
+        let h2 = e3b.properties.get("password").and_then(|v| v.as_str()).unwrap();
+        assert!(h1.starts_with("hmac:"), "got {h1}");
+        assert_eq!(h1, h2);
+
+        // Universal formats: Serilog CLEF, logfmt, RFC 5424 Syslog
+        let clef = r#"{"@t":"2026-01-01T00:00:00Z","@mt":"Order {Id} failed","@l":"Error","@tr":"abc123","@sp":"def456","Id":42}"#;
+        let clef_evts = parse_payload(clef);
+        assert_eq!(clef_evts.len(), 1);
+        assert_eq!(clef_evts[0].level, LogSeverity::Error);
+        assert_eq!(clef_evts[0].message, "Order 42 failed");
+        assert_eq!(clef_evts[0].properties.get("TraceId").and_then(|v| v.as_str()), Some("abc123"));
+        assert_eq!(clef_evts[0].properties.get("SpanId").and_then(|v| v.as_str()), Some("def456"));
+        assert_eq!(clef_evts[0].properties.get("Id").and_then(|v| v.as_i64()), Some(42));
+
+        let logfmt_evts = parse_payload(r#"ts=2026-01-01T00:00:00Z level=warn logger=DiskMon msg="disk slow" latency_ms=150"#);
+        assert_eq!(logfmt_evts.len(), 1);
+        assert_eq!(logfmt_evts[0].level, LogSeverity::Warn);
+        assert_eq!(logfmt_evts[0].message, "disk slow");
+        assert_eq!(logfmt_evts[0].logger, "DiskMon");
+        assert_eq!(logfmt_evts[0].properties.get("latency_ms").and_then(|v| v.as_i64()), Some(150));
+
+        let syslog_evts = parse_payload("<131>1 2026-01-01T00:00:00Z dbhost pg 123 - - Connection pool exhausted");
+        assert_eq!(syslog_evts.len(), 1);
+        assert_eq!(syslog_evts[0].level, LogSeverity::Error);
+        assert_eq!(syslog_evts[0].machine, "dbhost");
+        assert_eq!(syslog_evts[0].logger, "pg");
+        assert!(syslog_evts[0].message.contains("Connection pool exhausted"));
+    }
+
+    #[test]
+    fn v2_indexed_wal_and_tail_sampling() {
+        let dir = std::env::temp_dir().join(format!(
+            "logforge_rs_wal_v2_{}",
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let mut opts = crate::wal::WalOptions::new(dir.clone());
+        opts.max_segment_bytes = 900;
+        opts.max_segments = 12;
+        opts.enable_segment_index = true;
+        opts.tail_sampling_enabled = false;
+        opts.tail_healthy_sample_rate = 5;
+
+        let wal = crate::wal::DiskWal::open(opts).unwrap();
+        let mut batch = Vec::new();
+        for i in 0..30u64 {
+            let is_err = i == 15;
+            batch.push(LogEvent {
+                sequence_id: i + 1,
+                level: if is_err { LogSeverity::Error } else { LogSeverity::Debug },
+                logger: "WalWorker".into(),
+                run_id: Some(if is_err { "run-err".into() } else { "run-healthy".into() }),
+                message: if is_err {
+                    "needle_crash_token occurred here".into()
+                } else {
+                    format!("healthy debug padding line number {i:03} abcdefghijklmnop")
+                },
+                ..LogEvent::default()
+            });
+        }
+        wal.append_batch(&batch);
+
+        let idxs = wal.get_segment_indexes();
+        assert!(!idxs.is_empty(), "expected segment index sidecars");
+        let idx_files: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".idx.json"))
+            .collect();
+        assert!(!idx_files.is_empty(), "expected .idx.json sidecar files");
+
+        let hits = wal.query_indexed(
+            Some(&LogFilter {
+                search_query: Some("needle_crash_token".into()),
+                ..LogFilter::default()
+            }),
+            50,
+        );
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].level, LogSeverity::Error);
+
+        let before = wal.replay_all().len();
+        let removed = wal.compact_with_tail_sampling();
+        let after = wal.replay_all();
+        assert!(removed > 0, "expected tail sampling compaction to prune healthy debug events");
+        assert!(after.len() < before);
+        assert!(
+            after.iter().any(|e| e.level == LogSeverity::Error && e.message.contains("needle_crash_token")),
+            "Error event must be preserved after compaction"
+        );
+        drop(wal);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v2_analytics_bubbleup_waterfall_pipe_and_patterns() {
+        let mut events = Vec::new();
+        let base_ts = 1_700_000_000_000i64;
+        // Baseline healthy run-a
+        for i in 0..8 {
+            let mut e = LogEvent {
+                sequence_id: (i + 1) as u64,
+                timestamp_epoch_ms: base_ts + i * 100,
+                level: LogSeverity::Info,
+                machine: "WIN-01".into(),
+                logger: "Pipeline".into(),
+                run_id: Some("run-a".into()),
+                stage: Some(if i < 4 { "Fetch" } else { "Encode" }.into()),
+                elapsed_ms: Some(if i == 7 { 50.0 } else { 20.0 }),
+                message: format!("User {} processed", 100 + i),
+                ..LogEvent::default()
+            };
+            e.properties.insert("Codec".into(), json::JsonValue::Str("h264".into()));
+            events.push(e);
+        }
+        // Failing regressed run-b
+        for i in 0..6 {
+            let is_err = i >= 2;
+            let mut e = LogEvent {
+                sequence_id: (20 + i) as u64,
+                timestamp_epoch_ms: base_ts + 5000 + i * 200,
+                level: if is_err { LogSeverity::Error } else { LogSeverity::Info },
+                machine: "WIN-02".into(),
+                logger: "Pipeline".into(),
+                run_id: Some("run-b".into()),
+                stage: Some("Encode".into()),
+                elapsed_ms: Some(if is_err { 250.0 } else { 40.0 }),
+                message: format!("User {} failed on gpu", 200 + i),
+                ..LogEvent::default()
+            };
+            e.properties.insert("Codec".into(), json::JsonValue::Str("av1".into()));
+            events.push(e);
+        }
+
+        // BubbleUp
+        let bu = crate::analyze::analyze_bubbleup(&events, None, None, 10);
+        assert_eq!(bu.get_ci("selectionCount").and_then(|v| v.as_i64()), Some(4));
+        assert!(bu.get_ci("baselineCount").and_then(|v| v.as_i64()).unwrap_or(0) >= 8);
+        let dims = bu.get_ci("dimensions").and_then(|v| v.as_array()).unwrap();
+        assert!(!dims.is_empty());
+        assert!(dims.iter().any(|d| d.get_ci("field").and_then(|v| v.as_str()) == Some("Codec")));
+
+        // Waterfall & RunDiff
+        let wf = crate::analyze::build_waterfall(&events, Some("run-a"), None);
+        assert_eq!(wf.get_ci("runId").and_then(|v| v.as_str()), Some("run-a"));
+        assert!(!wf.get_ci("bars").and_then(|v| v.as_array()).unwrap().is_empty());
+
+        let diff = crate::analyze::diff_runs(&events, "run-a", "run-b");
+        let stages = diff.get_ci("stages").and_then(|v| v.as_array()).unwrap();
+        assert!(stages.iter().any(|s| s.get_ci("stage").and_then(|v| v.as_str()) == Some("Encode")));
+
+        // Pipe query
+        let stats = crate::analyze::execute_pipe_query(
+            &events,
+            "level>=Info | stats count(), avg(elapsedMs) by logger | sort count desc | limit 5",
+            None,
+        );
+        assert_eq!(stats.get_ci("chartHint").and_then(|v| v.as_str()), Some("bar"));
+        let rows = stats.get_ci("rows").and_then(|v| v.as_array()).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get_ci("count").and_then(|v| v.as_i64()), Some(14));
+
+        let top_res = crate::analyze::execute_pipe_query(&events, "| top 3 machine", None);
+        assert_eq!(top_res.get_ci("rows").and_then(|v| v.as_array()).unwrap().len(), 2);
+
+        // Drain3-lite patterns
+        let pats = crate::analyze::mine_patterns(&events, 20);
+        let pat_arr = pats.as_array().unwrap();
+        assert!(!pat_arr.is_empty());
+        assert!(pat_arr.iter().any(|p| p.get_ci("template").and_then(|v| v.as_str()).unwrap_or("").contains("<*>")));
+        assert!(pat_arr.iter().any(|p| p.get_ci("isNew").and_then(|v| v.as_bool()) == Some(true)));
+    }
+
+    #[test]
+    fn v2_alerts_annotations_levels_bundle_and_mcp_http() {
+        let dir = std::env::temp_dir().join(format!(
+            "logforge_rs_v2_http_{}",
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let allowed_img = dir.join("shot.png");
+        std::fs::write(&allowed_img, b"\x89PNG\r\n\x1a\n").unwrap();
+
+        let outside_file = std::env::temp_dir().join(format!(
+            "logforge_outside_{}.png",
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::write(&outside_file, b"\x89PNG\r\n\x1a\n").unwrap();
+
+        let mut web_opts = crate::web::WebServerOptions::default();
+        web_opts.api_token = Some("v2tok".into());
+        web_opts.artifact_policy.allowed_roots = vec![dir.clone()];
+        web_opts.artifact_policy.require_allowed_roots = true;
+
+        let mut opts = EmbeddedOptions::default();
+        opts.bind_ip = "127.0.0.1".into();
+        opts.web_port = Some(0);
+        opts.tcp_port = None;
+        opts.udp_port = None;
+        opts.data_dir = Some(dir.clone());
+        opts.attach_static_logger = false;
+        opts.web_options = web_opts;
+
+        let forge = LogForgeEmbedded::start(opts).unwrap();
+        let port = forge.web_port().unwrap();
+        let tok = Some("v2tok");
+
+        // Auth guard
+        let (unauth_hdr, _) = http_req_auth(port, "GET", "/api/analyze/patterns", "", None);
+        assert!(unauth_hdr.contains("401"), "expected 401 for patterns: {unauth_hdr}");
+        let (unauth_mcp, _) = http_req_auth(port, "POST", "/mcp", r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#, None);
+        assert!(unauth_mcp.contains("401"), "expected 401 for mcp: {unauth_mcp}");
+
+        // Alerts create & fire
+        let (al_hdr, _) = http_req_auth(
+            port,
+            "POST",
+            "/api/alerts",
+            r#"{"name":"CriticalErrors","query":"level>=error","thresholdCount":1,"windowSeconds":60,"cooldownSeconds":1}"#,
+            tok,
+        );
+        assert!(al_hdr.contains("200"), "POST /api/alerts failed: {al_hdr}");
+
+        // Ingest CLEF + attach both allowed and disallowed artifacts on store event
+        let clef = r#"{"@t":"2026-01-01T00:00:00Z","@mt":"Order {Id} boom","@l":"Error","@tr":"tr1","@sp":"sp1","Id":99}"#;
+        let (clef_hdr, _) = http_req_auth(port, "POST", "/ingest/clef", clef, tok);
+        assert!(clef_hdr.contains("200"), "POST /ingest/clef failed: {clef_hdr}");
+        forge.store().append(LogEvent {
+            level: LogSeverity::Info,
+            logger: "Media".into(),
+            run_id: Some("run-1".into()),
+            stage: Some("Capture".into()),
+            elapsed_ms: Some(45.0),
+            message: "Saved frame".into(),
+            artifacts: vec![
+                LogArtifact {
+                    kind: "screenshot".into(),
+                    path: allowed_img.display().to_string(),
+                    label: Some("Ok".into()),
+                    mime_type: Some("image/png".into()),
+                },
+                LogArtifact {
+                    kind: "screenshot".into(),
+                    path: outside_file.display().to_string(),
+                    label: Some("Outside".into()),
+                    mime_type: Some("image/png".into()),
+                },
+            ],
+            ..LogEvent::default()
+        });
+
+        let (_, rules_body) = http_req_auth(port, "GET", "/api/alerts", "", tok);
+        let rules_json = parse_json(&String::from_utf8_lossy(&rules_body)).unwrap();
+        assert!(!rules_json.as_array().unwrap().is_empty());
+
+        let (_, hist_body) = http_req_auth(port, "GET", "/api/alerts/history", "", tok);
+        let hist_json = parse_json(&String::from_utf8_lossy(&hist_body)).unwrap();
+        assert!(!hist_json.as_array().unwrap().is_empty(), "expected fired alert in /api/alerts/history");
+
+        // Annotations & Color rules
+        let (ann_put, _) = http_req_auth(port, "POST", "/api/annotations", r#"{"sequenceId":1,"bookmarked":true,"note":"root cause"}"#, tok);
+        assert!(ann_put.contains("200"), "POST /api/annotations failed: {ann_put}");
+        let (cr_post, _) = http_req_auth(port, "POST", "/api/color-rules", r##"{"name":"Slow","query":"level>=warn","colorHex":"#ff0000"}"##, tok);
+        assert!(cr_post.contains("200"), "POST /api/color-rules failed: {cr_post}");
+        let (_, ann_get) = http_req_auth(port, "GET", "/api/annotations", "", tok);
+        let ann_json = parse_json(&String::from_utf8_lossy(&ann_get)).unwrap();
+        assert!(!ann_json.as_array().unwrap().is_empty(), "expected annotation");
+
+        // Remote level control
+        let (lvl_put, _) = http_req_auth(port, "POST", "/api/control/levels", r#"{"defaultFilterSpec":"info,Net=debug"}"#, tok);
+        assert!(lvl_put.contains("200"), "POST /api/control/levels failed: {lvl_put}");
+        let (_, lvl_get) = http_req_auth(port, "GET", "/api/control/levels", "", tok);
+        let lvl_json = parse_json(&String::from_utf8_lossy(&lvl_get)).unwrap();
+        assert_eq!(lvl_json.get_ci("effectiveFilterSpec").and_then(|v| v.as_str()), Some("info,Net=debug"));
+
+        // Analyze routes
+        let (_, wf_body) = http_req_auth(port, "GET", "/api/analyze/waterfall", "", tok);
+        assert!(parse_json(&String::from_utf8_lossy(&wf_body)).unwrap().get_ci("bars").is_some());
+        let (_, pipe_body) = http_req_auth(port, "POST", "/api/analyze/pipe", r#"{"query":"| stats count() by level"}"#, tok);
+        assert!(!parse_json(&String::from_utf8_lossy(&pipe_body)).unwrap().get_ci("rows").and_then(|v| v.as_array()).unwrap().is_empty());
+        let (_, pat_body) = http_req_auth(port, "GET", "/api/analyze/patterns", "", tok);
+        assert!(!parse_json(&String::from_utf8_lossy(&pat_body)).unwrap().as_array().unwrap().is_empty());
+
+        // .lfpack ZIP bundle
+        let (bnd_hdr, bnd_bytes) = http_req_auth(port, "GET", "/api/export/bundle", "", tok);
+        assert!(bnd_hdr.contains("200") && bnd_bytes.starts_with(b"PK\x03\x04"));
+        let bnd_str = String::from_utf8_lossy(&bnd_bytes);
+        assert!(bnd_str.contains("manifest.json") && bnd_str.contains("events.ndjson"));
+
+        // MCP JSON-RPC 2.0 (initialize, tools/list -> 8 tools, tools/call)
+        let (_, mcp_list) = http_req_auth(port, "POST", "/mcp", r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#, tok);
+        let mcp_list_json = parse_json(&String::from_utf8_lossy(&mcp_list)).unwrap();
+        let tools = mcp_list_json.get_ci("result").and_then(|r| r.get_ci("tools")).and_then(|t| t.as_array()).unwrap();
+        assert_eq!(tools.len(), 8);
+
+        let (_, mcp_call) = http_req_auth(
+            port,
+            "POST",
+            "/mcp",
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"run_pipe_query","arguments":{"query":"| stats count() by level"}}}"#,
+            tok,
+        );
+        let call_json = parse_json(&String::from_utf8_lossy(&mcp_call)).unwrap();
+        assert!(call_json.get_ci("result").and_then(|r| r.get_ci("content")).is_some());
+
+        drop(forge);
+        let _ = std::fs::remove_file(&outside_file);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v2_tui_bookmarks_delta_and_overlays() {
+        let store = LogEventStore::new(16);
+        store.append(LogEvent {
+            level: LogSeverity::Info,
+            logger: "App".into(),
+            run_id: Some("run-tui".into()),
+            stage: Some("Init".into()),
+            elapsed_ms: Some(12.0),
+            message: "First tui line".into(),
+            ..LogEvent::default()
+        });
+        store.append(LogEvent {
+            level: LogSeverity::Warn,
+            logger: "App".into(),
+            run_id: Some("run-tui".into()),
+            stage: Some("Run".into()),
+            elapsed_ms: Some(42.0),
+            message: "Second tui line".into(),
+            ..LogEvent::default()
+        });
+        let fstore = SavedFilterStore::new(None);
+        let mut st = TuiState::default();
+        st.bookmarks.insert(1);
+        st.delta_mode = crate::tui::TuiDeltaMode::DeltaPrev;
+        let normal = render_frame(&store, &fstore, &mut st, 100, 24, "TuiV2", false);
+        assert!(normal.lines.iter().any(|l| l.contains("First tui line")));
+
+        st.input_mode = crate::tui::TuiInputMode::Waterfall;
+        let wf = render_frame(&store, &fstore, &mut st, 100, 24, "TuiV2", false);
+        assert!(!wf.lines.is_empty());
+
+        st.input_mode = crate::tui::TuiInputMode::Patterns;
+        let pat = render_frame(&store, &fstore, &mut st, 100, 24, "TuiV2", false);
+        assert!(!pat.lines.is_empty());
+    }
+
+    #[test]
+    fn v2_rust_gui_state_all_seven_tabs_and_triage() {
+        let store = LogEventStore::new(64);
+        crate::demo::emit_demo_burst(&store, None);
+        let mut gui = GuiState::default();
+        let snap = gui.build_snapshot(&store);
+        assert!(snap.total_events >= 5);
+        assert_eq!(snap.sparkline.len(), 40);
+
+        gui.toggle_bookmark(&snap.filtered_events);
+        assert!(!gui.bookmarks.is_empty());
+        gui.cycle_delta_mode();
+        assert_eq!(gui.delta_mode, 1);
+
+        gui.toggle_pause(&store);
+        store.append(LogEvent {
+            message: "buffered-while-paused".into(),
+            level: LogSeverity::Error,
+            ..LogEvent::default()
+        });
+        let paused_snap = gui.build_snapshot(&store);
+        assert_eq!(paused_snap.buffered_while_paused, 1);
+        gui.toggle_pause(&store);
+
+        for tab in GuiTab::ALL {
+            gui.active_tab = tab;
+            let s = gui.build_snapshot(&store);
+            assert!(s.total_events >= 6);
+            match tab {
+                GuiTab::Waterfall => assert!(s.waterfall.get_ci("bars").is_some()),
+                GuiTab::Patterns => assert!(s.patterns.as_array().is_some()),
+                GuiTab::BubbleUp => assert!(s.bubbleup.get_ci("selectionCount").is_some()),
+                GuiTab::Analytics => assert!(s.analytics.get_ci("rows").is_some()),
+                _ => {}
+            }
+        }
     }
 }

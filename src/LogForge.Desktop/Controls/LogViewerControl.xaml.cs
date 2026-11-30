@@ -1,14 +1,19 @@
 using System.Collections.ObjectModel;
+using System.Data;
 using System.Globalization;
 using System.IO;
 using System.Text;
 using System.Text.Json;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using System.Windows.Shapes;
 using System.Windows.Threading;
+using Path = System.IO.Path;
 using Rectangle = System.Windows.Shapes.Rectangle;
+using LogForge.Core.Analytics;
 using LogForge.Core.Artifacts;
 using LogForge.Core.Demo;
 using LogForge.Core.Models;
@@ -28,6 +33,9 @@ public partial class LogViewerControl : UserControl
 
     private LogEventStore? _store;
     private SavedFilterStore? _filterStore;
+    private AlertEngine? _alertEngine;
+    private AnnotationStore? _annotationStore;
+    private RemoteLevelControlStore? _levelControlStore;
     private long _lastLoadedSeq;
     private long _pausedAtSeq;
     private bool _isPaused;
@@ -36,6 +44,11 @@ public partial class LogViewerControl : UserControl
     private string? _selectedRunId;
     private LogArtifact? _currentScreenshot;
     private LogArtifact? _currentTrace;
+    private int _deltaMode; // 0=UTC, 1=DeltaPrev, 2=DeltaAnchor
+    private long? _anchorSeq;
+    private readonly HashSet<long> _bookmarks = new();
+    private readonly List<(double X, double Y, long SeqId)> _timelinePoints = new();
+    private PipeQueryResult? _lastPipeResult;
 
     public LogViewerControl()
     {
@@ -45,10 +58,19 @@ public partial class LogViewerControl : UserControl
         _timer.Tick += OnPollTick;
     }
 
-    public void Attach(LogEventStore store, SavedFilterStore filterStore, string? endpointsSummary = null)
+    public void Attach(
+        LogEventStore store,
+        SavedFilterStore filterStore,
+        string? endpointsSummary = null,
+        AlertEngine? alertEngine = null,
+        AnnotationStore? annotationStore = null,
+        RemoteLevelControlStore? levelControlStore = null)
     {
         _store = store ?? throw new ArgumentNullException(nameof(store));
         _filterStore = filterStore ?? throw new ArgumentNullException(nameof(filterStore));
+        _alertEngine = alertEngine ?? new AlertEngine();
+        _annotationStore = annotationStore ?? new AnnotationStore();
+        _levelControlStore = levelControlStore ?? new RemoteLevelControlStore();
         FooterEndpoints.Text = endpointsSummary ?? string.Empty;
 
         ReloadSavedFilters();
@@ -58,6 +80,7 @@ public partial class LogViewerControl : UserControl
 
         RefreshMachineTree();
         RebuildVisibleRows();
+        RefreshAlertsAndControl();
         _timer.Start();
     }
 
@@ -86,7 +109,8 @@ public partial class LogViewerControl : UserControl
         {
             if (LogQueryEvaluator.Matches(evt, filter))
             {
-                _rows.Add(new LogRowItem(evt));
+                var prevTs = _rows.Count > 0 ? _rows[^1].Event.TimestampUtc : (DateTimeOffset?)null;
+                _rows.Add(CreateRowItem(evt, prevTs));
             }
         }
 
@@ -134,12 +158,66 @@ public partial class LogViewerControl : UserControl
                       .ThenBy(e => e.SequenceId);
 
         _rows.Clear();
+        DateTimeOffset? prevTs = null;
         foreach (var evt in ordered)
-            _rows.Add(new LogRowItem(evt));
+        {
+            _rows.Add(CreateRowItem(evt, prevTs));
+            prevTs = evt.TimestampUtc;
+        }
 
         UpdateCounts();
         if (_isFollowing && !_isPaused && _rows.Count > 0)
             EventsGrid.ScrollIntoView(_rows[^1]);
+    }
+
+    private LogRowItem CreateRowItem(LogEvent evt, DateTimeOffset? prevTs)
+    {
+        string timeText = _deltaMode switch
+        {
+            1 when prevTs.HasValue => FormatDelta((evt.TimestampUtc - prevTs.Value).TotalMilliseconds),
+            2 when _anchorSeq.HasValue => FormatDeltaFromAnchor(evt.TimestampUtc),
+            _ => evt.TimestampUtc.ToString("HH:mm:ss.fff", CultureInfo.InvariantCulture)
+        };
+        if (_bookmarks.Contains(evt.SequenceId))
+            timeText = "★ " + timeText;
+        Brush? highlight = null;
+        if (_annotationStore is not null)
+        {
+            foreach (var rule in _annotationStore.GetColorRules())
+            {
+                if (!string.IsNullOrWhiteSpace(rule.Query) &&
+                    LogQueryEvaluator.Matches(evt, new LogFilter { SearchQuery = rule.Query }))
+                {
+                    try
+                    {
+                        var col = (Color)ColorConverter.ConvertFromString(rule.ColorHex);
+                        var br = new SolidColorBrush(col);
+                        br.Freeze();
+                        highlight = br;
+                    }
+                    catch { }
+                    break;
+                }
+            }
+        }
+        return new LogRowItem(evt, timeText, highlight);
+    }
+
+    private string FormatDeltaFromAnchor(DateTimeOffset ts)
+    {
+        var anchor = _allEvents.FirstOrDefault(e => e.SequenceId == _anchorSeq);
+        return anchor is null
+            ? ts.ToString("HH:mm:ss.fff", CultureInfo.InvariantCulture)
+            : FormatDelta((ts - anchor.TimestampUtc).TotalMilliseconds);
+    }
+
+    private static string FormatDelta(double ms)
+    {
+        string sign = ms >= 0 ? "+" : "-";
+        double abs = Math.Abs(ms);
+        if (abs < 1000) return $"{sign}{abs:F1}ms";
+        if (abs < 60_000) return $"{sign}{abs / 1000.0:F2}s";
+        return $"{sign}{abs / 60_000.0:F2}m";
     }
 
     private void UpdateCounts()
@@ -153,6 +231,18 @@ public partial class LogViewerControl : UserControl
         ErrorRateText.Text = $"{errPct:F1}% err";
         P95Text.Text = metrics.P95ElapsedMs > 0 ? $"P95 {metrics.P95ElapsedMs:F0}ms" : "P95 -";
         RenderSparkline(filteredEvents);
+
+        var wf = WaterfallAnalyzer.BuildWaterfall(filteredEvents, _selectedRunId);
+        WaterfallSummaryText.Text = wf.Bars.Count > 0
+            ? $"Run: {wf.RunId ?? "*"} | Total: {wf.TotalDurationMs:F1} ms | Bars: {wf.Bars.Count} | Dead-air Gaps: {wf.Gaps.Count}"
+            : "No timed stages found for current selection.";
+        WaterfallGrid.ItemsSource = wf.Bars;
+        SyncRunDiffCombos(wf.AvailableRuns);
+        PatternsGrid.ItemsSource = DrainPatternMiner.Mine(filteredEvents, 50);
+        SyncTimelineMetrics(filteredEvents);
+        RenderTimeline(filteredEvents);
+        RenderFilmstrip(filteredEvents);
+        RefreshAlertsAndControl();
     }
 
     private void OnSparklineSizeChanged(object sender, SizeChangedEventArgs e) =>
@@ -326,6 +416,8 @@ public partial class LogViewerControl : UserControl
         }
 
         var evt = row.Event;
+        var ann = _annotationStore?.GetAnnotations().FirstOrDefault(a => a.SequenceId == evt.SequenceId);
+        EventNoteBox.Text = ann?.Note ?? string.Empty;
         InspectorMessage.Text = string.IsNullOrWhiteSpace(evt.Exception)
             ? evt.Message
             : $"{evt.Message}\n\n--- Exception ---\n{evt.Exception}";
@@ -464,6 +556,95 @@ public partial class LogViewerControl : UserControl
         }
     }
 
+    private void OnDeltaModeClick(object sender, RoutedEventArgs e)
+    {
+        _deltaMode = (_deltaMode + 1) % 3;
+        BtnDeltaMode.Content = _deltaMode switch { 1 => "Time: Δprev", 2 => "Time: Δanchor", _ => "Time: UTC" };
+        RebuildVisibleRows();
+    }
+
+    private void OnToggleBookmarkClick(object sender, RoutedEventArgs e)
+    {
+        if (EventsGrid.SelectedItem is not LogRowItem row) return;
+        bool nowBookmarked;
+        if (!_bookmarks.Remove(row.SequenceId))
+        {
+            _bookmarks.Add(row.SequenceId);
+            _anchorSeq = row.SequenceId;
+            nowBookmarked = true;
+            FooterStatus.Text = $"Bookmarked #{row.SequenceId} (set as Δanchor)";
+        }
+        else
+        {
+            nowBookmarked = false;
+            FooterStatus.Text = $"Removed bookmark #{row.SequenceId}";
+        }
+        _annotationStore?.UpsertAnnotation(row.SequenceId, nowBookmarked, EventNoteBox.Text);
+        RebuildVisibleRows();
+    }
+
+    private void OnSaveNoteClick(object sender, RoutedEventArgs e)
+    {
+        if (EventsGrid.SelectedItem is not LogRowItem row || _annotationStore is null) return;
+        _annotationStore.UpsertAnnotation(row.SequenceId, _bookmarks.Contains(row.SequenceId), EventNoteBox.Text);
+        FooterStatus.Text = $"Saved triage note on #{row.SequenceId}";
+    }
+
+    private void OnCtxFilterRunClick(object sender, RoutedEventArgs e)
+    {
+        if (EventsGrid.SelectedItem is not LogRowItem row || string.IsNullOrWhiteSpace(row.Event.RunId)) return;
+        _selectedRunId = row.Event.RunId;
+        RebuildVisibleRows();
+        FooterStatus.Text = $"Filtered to RunId={_selectedRunId}";
+    }
+
+    private void OnCtxFilterStageClick(object sender, RoutedEventArgs e)
+    {
+        if (EventsGrid.SelectedItem is not LogRowItem row || string.IsNullOrWhiteSpace(row.Event.Stage)) return;
+        AppendQueryToken($"Stage={row.Event.Stage}");
+    }
+
+    private void OnCtxExcludeLoggerClick(object sender, RoutedEventArgs e)
+    {
+        if (EventsGrid.SelectedItem is not LogRowItem row || string.IsNullOrWhiteSpace(row.Event.Logger)) return;
+        AppendQueryToken($"-Logger={row.Event.Logger}");
+    }
+
+    private void OnCtxSetAnchorClick(object sender, RoutedEventArgs e)
+    {
+        if (EventsGrid.SelectedItem is not LogRowItem row) return;
+        _anchorSeq = row.SequenceId;
+        _deltaMode = 2;
+        BtnDeltaMode.Content = "Time: Δanchor";
+        RebuildVisibleRows();
+        FooterStatus.Text = $"Set Δanchor to #{row.SequenceId}";
+    }
+
+    private void OnCtxCopyMessageClick(object sender, RoutedEventArgs e)
+    {
+        if (EventsGrid.SelectedItem is not LogRowItem row) return;
+        Clipboard.SetText(row.Message);
+        FooterStatus.Text = $"Copied message from #{row.SequenceId}";
+    }
+
+    private void AppendQueryToken(string token)
+    {
+        var cur = QueryBox.Text?.Trim() ?? string.Empty;
+        QueryBox.Text = string.IsNullOrEmpty(cur) ? token : $"{cur} {token}";
+    }
+
+    private void OnExportBundleClick(object sender, RoutedEventArgs e)
+    {
+        if (_store is null) return;
+        var dlg = new SaveFileDialog { Filter = "LogForge Incident Bundle (*.lfpack)|*.lfpack", FileName = "logforge-incident.lfpack" };
+        if (dlg.ShowDialog() == true)
+        {
+            using var fs = File.Create(dlg.FileName);
+            var res = IncidentBundleExporter.ExportToStream(fs, _store.GetSnapshot(), BuildCurrentFilter(), engineName: ".NET 11 Desktop");
+            FooterStatus.Text = $"Exported .lfpack ({res.EventCount} events, {res.BundledArtifacts} artifacts)";
+        }
+    }
+
     private void OnSavedFilterSelected(object sender, SelectionChangedEventArgs e)
     {
         if (SavedFilterCombo.SelectedItem is not SavedFilter sf) return;
@@ -500,12 +681,484 @@ public partial class LogViewerControl : UserControl
         FooterStatus.Text = $"Deleted filter '{sf.Name}'";
     }
 
+    // --- Flagship v2: Run-vs-Run Diff ---
+    private void SyncRunDiffCombos(IReadOnlyList<string> runs)
+    {
+        var prevBase = DiffBaselineCombo.SelectedItem as string;
+        var prevTgt = DiffTargetCombo.SelectedItem as string;
+        DiffBaselineCombo.ItemsSource = runs;
+        DiffTargetCombo.ItemsSource = runs;
+        if (runs.Count > 0)
+        {
+            DiffBaselineCombo.SelectedItem = prevBase is not null && runs.Contains(prevBase) ? prevBase : runs[^1];
+            DiffTargetCombo.SelectedItem = prevTgt is not null && runs.Contains(prevTgt) ? prevTgt : runs[0];
+        }
+    }
+
+    private void OnRunDiffClick(object sender, RoutedEventArgs e)
+    {
+        var baseRun = DiffBaselineCombo.SelectedItem as string;
+        var targetRun = DiffTargetCombo.SelectedItem as string;
+        if (string.IsNullOrWhiteSpace(baseRun) || string.IsNullOrWhiteSpace(targetRun))
+        {
+            RunDiffSummaryText.Text = "Select both a baseline and target RunId.";
+            return;
+        }
+        var diff = WaterfallAnalyzer.DiffRuns(_allEvents, baseRun, targetRun);
+        RunDiffGrid.ItemsSource = diff.Stages;
+        RunDiffSummaryText.Text = $"Diff {diff.BaselineRunId} -> {diff.TargetRunId} | Total Δ: {diff.TotalDeltaMs:+0.0;-0.0;0.0} ms ({diff.Stages.Count} stages)";
+    }
+
+    // --- Flagship v2: Synchronized Timeline + SharpUnits Plot + PNG Filmstrip ---
+    private void SyncTimelineMetrics(IReadOnlyList<LogEvent> events)
+    {
+        var metrics = new List<string> { "ElapsedMs" };
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "ElapsedMs" };
+        foreach (var evt in events)
+        {
+            foreach (var kv in evt.Properties)
+            {
+                if (seen.Contains(kv.Key)) continue;
+                if (SharpUnitsSupport.TryExtractQuantity(kv.Value, out _) || kv.Value is int or long or double or float or decimal)
+                {
+                    seen.Add(kv.Key);
+                    metrics.Add(kv.Key);
+                }
+            }
+        }
+        var current = TimelineMetricCombo.SelectedItem as string;
+        TimelineMetricCombo.ItemsSource = metrics;
+        TimelineMetricCombo.SelectedItem = current is not null && metrics.Contains(current) ? current : metrics[0];
+    }
+
+    private void OnTimelineMetricChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (IsLoaded) RenderTimeline(_rows.Select(r => r.Event).ToList());
+    }
+
+    private void OnTimelineRefreshClick(object sender, RoutedEventArgs e)
+    {
+        var evts = _rows.Select(r => r.Event).ToList();
+        RenderTimeline(evts);
+        RenderFilmstrip(evts);
+    }
+
+    private void OnTimelineSizeChanged(object sender, SizeChangedEventArgs e) =>
+        RenderTimeline(_rows.Select(r => r.Event).ToList());
+
+    private void RenderTimeline(IReadOnlyList<LogEvent> events)
+    {
+        TimelineCanvas.Children.Clear();
+        _timelinePoints.Clear();
+        double w = TimelineCanvas.ActualWidth;
+        double h = TimelineCanvas.ActualHeight;
+        if (w < 40 || h < 30 || events.Count == 0) return;
+
+        string metric = TimelineMetricCombo.SelectedItem as string ?? "ElapsedMs";
+        var pts = new List<(LogEvent Evt, double Val)>();
+        foreach (var evt in events)
+        {
+            if (TryExtractMetricValue(evt, metric, out double val))
+                pts.Add((evt, val));
+        }
+
+        if (pts.Count == 0)
+        {
+            TimelineSummaryText.Text = $"No numeric or SharpUnits samples for '{metric}'.";
+            return;
+        }
+
+        double minV = pts.Min(p => p.Val);
+        double maxV = pts.Max(p => p.Val);
+        if (Math.Abs(maxV - minV) < 1e-9) { minV -= 1; maxV += 1; }
+
+        long minT = pts[0].Evt.TimestampUtc.ToUnixTimeMilliseconds();
+        long maxT = pts[^1].Evt.TimestampUtc.ToUnixTimeMilliseconds();
+        long spanT = Math.Max(1, maxT - minT);
+
+        const double padL = 16, padR = 16, padT = 12, padB = 14;
+        double plotW = Math.Max(10, w - padL - padR);
+        double plotH = Math.Max(10, h - padT - padB);
+
+        var line = new Polyline
+        {
+            Stroke = new SolidColorBrush(Color.FromRgb(56, 189, 248)),
+            StrokeThickness = 1.6
+        };
+
+        for (int i = 0; i < pts.Count; i++)
+        {
+            var (evt, val) = pts[i];
+            double fracX = spanT <= 1 ? (pts.Count == 1 ? 0.5 : i / (double)(pts.Count - 1)) : (evt.TimestampUtc.ToUnixTimeMilliseconds() - minT) / (double)spanT;
+            double fracY = (val - minV) / (maxV - minV);
+            double x = padL + fracX * plotW;
+            double y = padT + (1.0 - fracY) * plotH;
+            line.Points.Add(new Point(x, y));
+            _timelinePoints.Add((x, y, evt.SequenceId));
+        }
+        TimelineCanvas.Children.Add(line);
+
+        foreach (var (x, y, seqId) in _timelinePoints)
+        {
+            var evt = pts.First(p => p.Evt.SequenceId == seqId).Evt;
+            var dotColor = evt.Level is LogSeverity.Error or LogSeverity.Fatal
+                ? Color.FromRgb(248, 113, 113)
+                : evt.Level == LogSeverity.Warn ? Color.FromRgb(251, 191, 36) : Color.FromRgb(125, 211, 252);
+            var dot = new Ellipse
+            {
+                Width = 6,
+                Height = 6,
+                Fill = new SolidColorBrush(dotColor),
+                ToolTip = $"#{evt.SequenceId} {metric}={pts.First(p => p.Evt.SequenceId == seqId).Val:G4} | {evt.Message}"
+            };
+            Canvas.SetLeft(dot, x - 3);
+            Canvas.SetTop(dot, y - 3);
+            TimelineCanvas.Children.Add(dot);
+        }
+
+        TimelineSummaryText.Text = $"{metric}: {pts.Count} pts | min={minV:G4} max={maxV:G4} (click plot or thumbnail to select)";
+    }
+
+    private void OnTimelineCanvasClick(object sender, MouseButtonEventArgs e)
+    {
+        if (_timelinePoints.Count == 0) return;
+        var pos = e.GetPosition(TimelineCanvas);
+        var nearest = _timelinePoints.MinBy(p => Math.Pow(p.X - pos.X, 2) + Math.Pow(p.Y - pos.Y, 2));
+        JumpToSequence(nearest.SeqId);
+    }
+
+    private void RenderFilmstrip(IReadOnlyList<LogEvent> events)
+    {
+        FilmstripPanel.Children.Clear();
+        int shown = 0;
+        foreach (var evt in events)
+        {
+            var shot = evt.Artifacts.FirstOrDefault(a => a.Kind == LogArtifact.KindScreenshot && File.Exists(a.Path));
+            if (shot is null) continue;
+            if (++shown > 30) break;
+
+            try
+            {
+                var bmp = new BitmapImage();
+                bmp.BeginInit();
+                bmp.DecodePixelWidth = 100;
+                bmp.CacheOption = BitmapCacheOption.OnLoad;
+                bmp.UriSource = new Uri(System.IO.Path.GetFullPath(shot.Path));
+                bmp.EndInit();
+                bmp.Freeze();
+
+                var stack = new StackPanel { Orientation = Orientation.Vertical, Margin = new Thickness(4, 2, 4, 2) };
+                stack.Children.Add(new Image { Source = bmp, Width = 88, Height = 52, Stretch = Stretch.UniformToFill });
+                stack.Children.Add(new TextBlock
+                {
+                    Text = $"#{evt.SequenceId} {evt.Stage ?? evt.Level.ToShortTag()}",
+                    FontSize = 10,
+                    FontFamily = new FontFamily("Consolas"),
+                    Foreground = new SolidColorBrush(Color.FromRgb(148, 163, 184)),
+                    HorizontalAlignment = HorizontalAlignment.Center
+                });
+
+                var btn = new Button
+                {
+                    Content = stack,
+                    Padding = new Thickness(3),
+                    Background = new SolidColorBrush(Color.FromRgb(15, 23, 42)),
+                    BorderBrush = new SolidColorBrush(Color.FromRgb(51, 65, 85)),
+                    Tag = evt.SequenceId,
+                    ToolTip = $"{evt.TimestampUtc:HH:mm:ss.fff} — {evt.Message}"
+                };
+                btn.Click += (_, _) => JumpToSequence(evt.SequenceId);
+                FilmstripPanel.Children.Add(btn);
+            }
+            catch { }
+        }
+
+        if (shown == 0)
+        {
+            FilmstripPanel.Children.Add(new TextBlock
+            {
+                Text = "No PNG screenshots attached in current view. Click 'Emit Demo' to see synchronized filmstrip.",
+                Foreground = new SolidColorBrush(Color.FromRgb(100, 116, 139)),
+                FontFamily = new FontFamily("Consolas"),
+                FontSize = 11,
+                Margin = new Thickness(8, 0, 0, 0)
+            });
+        }
+    }
+
+    private static bool TryExtractMetricValue(LogEvent evt, string metric, out double val)
+    {
+        if (metric.Equals("ElapsedMs", StringComparison.OrdinalIgnoreCase))
+        {
+            if (evt.ElapsedMs.HasValue) { val = evt.ElapsedMs.Value; return true; }
+            val = 0; return false;
+        }
+        if (evt.Properties.TryGetValue(metric, out var raw))
+        {
+            if (SharpUnitsSupport.TryExtractQuantity(raw, out var q) && q is not null)
+            {
+                val = q.SiValue;
+                return true;
+            }
+            if (raw is int i) { val = i; return true; }
+            if (raw is long l) { val = l; return true; }
+            if (raw is double d) { val = d; return true; }
+            if (raw is float f) { val = f; return true; }
+            if (raw is decimal m) { val = (double)m; return true; }
+        }
+        val = 0;
+        return false;
+    }
+
+    private void JumpToSequence(long seqId)
+    {
+        var match = _rows.FirstOrDefault(r => r.SequenceId == seqId);
+        if (match is null) return;
+        EventsGrid.SelectedItem = match;
+        EventsGrid.ScrollIntoView(match);
+        FooterStatus.Text = $"Selected event #{seqId}";
+    }
+
+    // --- Flagship v2: BubbleUp Root-Cause Divergence ---
+    private void OnBubbleUpAnalyzeClick(object sender, RoutedEventArgs e)
+    {
+        var anomalyFilter = new LogFilter { SearchQuery = BubbleUpQueryBox.Text };
+        var report = BubbleUpAnalyzer.Analyze(_allEvents, anomalyFilter);
+        var flat = new List<BubbleUpRowItem>();
+        foreach (var dim in report.Dimensions)
+        {
+            foreach (var d in dim.TopDeltas.Take(3))
+            {
+                flat.Add(new BubbleUpRowItem(dim.Field, d.Value, d.SelectionPct, d.BaselinePct, d.DeltaPct, dim.DivergenceScore));
+            }
+        }
+        BubbleUpGrid.ItemsSource = flat;
+        BubbleUpSummaryText.Text = $"Selection: {report.SelectionCount} events vs Baseline: {report.BaselineCount} events | {report.Dimensions.Count} ranked dimensions";
+    }
+
+    // --- Flagship v2: Pipe Analytics & SVG-Style Chart ---
+    private void OnAnalyticsRunClick(object sender, RoutedEventArgs e) => ExecuteAnalyticsPipe();
+    private void OnAnalyticsPresetStageClick(object sender, RoutedEventArgs e)
+    {
+        AnalyticsQueryBox.Text = "| stats count(), avg(ElapsedMs), p95(ElapsedMs) by Stage | sort count desc";
+        ExecuteAnalyticsPipe();
+    }
+    private void OnAnalyticsPresetTopClick(object sender, RoutedEventArgs e)
+    {
+        AnalyticsQueryBox.Text = "| top 10 Logger";
+        ExecuteAnalyticsPipe();
+    }
+    private void OnAnalyticsPresetTimeClick(object sender, RoutedEventArgs e)
+    {
+        AnalyticsQueryBox.Text = "level>=warn | stats count() by time(1m)";
+        ExecuteAnalyticsPipe();
+    }
+    private void OnAnalyticsChartSizeChanged(object sender, SizeChangedEventArgs e) => RenderAnalyticsChart();
+
+    private void ExecuteAnalyticsPipe()
+    {
+        var res = PipeQueryEngine.Execute(_allEvents, AnalyticsQueryBox.Text ?? string.Empty);
+        _lastPipeResult = res;
+        AnalyticsSummaryText.Text = $"Matched {res.MatchedEvents} events -> {res.Rows.Count} rows (chart: {res.ChartHint})";
+
+        var dt = new DataTable();
+        foreach (var col in res.Columns)
+            dt.Columns.Add(col, typeof(string));
+        foreach (var row in res.Rows)
+        {
+            var dr = dt.NewRow();
+            foreach (var col in res.Columns)
+            {
+                row.TryGetValue(col, out var v);
+                dr[col] = v is double d ? d.ToString("G6", CultureInfo.InvariantCulture) : Convert.ToString(v, CultureInfo.InvariantCulture) ?? "";
+            }
+            dt.Rows.Add(dr);
+        }
+        AnalyticsGrid.ItemsSource = dt.DefaultView;
+        RenderAnalyticsChart();
+    }
+
+    private void RenderAnalyticsChart()
+    {
+        AnalyticsChartCanvas.Children.Clear();
+        var res = _lastPipeResult;
+        double w = AnalyticsChartCanvas.ActualWidth;
+        double h = AnalyticsChartCanvas.ActualHeight;
+        if (res is null || res.Rows.Count == 0 || res.Columns.Count < 2 || w < 40 || h < 30) return;
+
+        string labelCol = res.Columns[0];
+        string? valueCol = res.Columns.Skip(1).FirstOrDefault(c =>
+            res.Rows.Any(r => r.TryGetValue(c, out var v) && TryToDouble(v, out _)));
+        if (valueCol is null) return;
+
+        var items = new List<(string Label, double Val)>();
+        foreach (var row in res.Rows.Take(24))
+        {
+            row.TryGetValue(labelCol, out var lObj);
+            row.TryGetValue(valueCol, out var vObj);
+            if (TryToDouble(vObj, out double v))
+                items.Add((Convert.ToString(lObj, CultureInfo.InvariantCulture) ?? "-", v));
+        }
+        if (items.Count == 0) return;
+
+        double maxV = Math.Max(1e-9, items.Max(x => x.Val));
+        const double padL = 12, padR = 12, padT = 16, padB = 22;
+        double plotW = Math.Max(10, w - padL - padR);
+        double plotH = Math.Max(10, h - padT - padB);
+
+        if (res.ChartHint == "line")
+        {
+            var poly = new Polyline { Stroke = new SolidColorBrush(Color.FromRgb(52, 211, 153)), StrokeThickness = 2 };
+            for (int i = 0; i < items.Count; i++)
+            {
+                double x = padL + (items.Count == 1 ? plotW / 2 : i * plotW / (items.Count - 1));
+                double y = padT + (1.0 - items[i].Val / maxV) * plotH;
+                poly.Points.Add(new Point(x, y));
+            }
+            AnalyticsChartCanvas.Children.Add(poly);
+        }
+        else
+        {
+            double step = plotW / items.Count;
+            double barW = Math.Max(4, step - 6);
+            for (int i = 0; i < items.Count; i++)
+            {
+                double bh = Math.Max(2, (items[i].Val / maxV) * plotH);
+                double x = padL + i * step + 3;
+                double y = padT + plotH - bh;
+                var rect = new Rectangle
+                {
+                    Width = barW,
+                    Height = bh,
+                    Fill = new SolidColorBrush(Color.FromRgb(56, 189, 248)),
+                    RadiusX = 2,
+                    RadiusY = 2,
+                    ToolTip = $"{items[i].Label}: {items[i].Val:G5}"
+                };
+                Canvas.SetLeft(rect, x);
+                Canvas.SetTop(rect, y);
+                AnalyticsChartCanvas.Children.Add(rect);
+            }
+        }
+    }
+
+    private static bool TryToDouble(object? v, out double d)
+    {
+        switch (v)
+        {
+            case double dd: d = dd; return true;
+            case int i: d = i; return true;
+            case long l: d = l; return true;
+            case float f: d = f; return true;
+            case decimal m: d = (double)m; return true;
+            case string s when double.TryParse(s, NumberStyles.Any, CultureInfo.InvariantCulture, out double p): d = p; return true;
+            default: d = 0; return false;
+        }
+    }
+
+    // --- Flagship v2: Alerts & Remote Level Control ---
+    private void RefreshAlertsAndControl()
+    {
+        if (_alertEngine is not null)
+        {
+            AlertRulesGrid.ItemsSource = _alertEngine.GetRules();
+            AlertHistoryGrid.ItemsSource = _alertEngine.GetHistory(50);
+        }
+        if (_levelControlStore is not null)
+        {
+            var snap = _levelControlStore.GetSnapshot();
+            RemoteVersionText.Text = $"v{snap.Version} ({snap.UpdatedUtc:HH:mm:ss})";
+            RemoteSpecsGrid.ItemsSource = snap.ApplicationSpecs.ToList();
+        }
+        if (_annotationStore is not null)
+        {
+            ColorRulesGrid.ItemsSource = _annotationStore.GetColorRules();
+        }
+    }
+
+    private void OnAddColorRuleClick(object sender, RoutedEventArgs e)
+    {
+        if (_annotationStore is null) return;
+        var rule = new ColorRule(
+            Id: string.Empty,
+            Name: string.IsNullOrWhiteSpace(ColorRuleNameBox.Text) ? "Highlight" : ColorRuleNameBox.Text.Trim(),
+            Query: string.IsNullOrWhiteSpace(ColorRuleQueryBox.Text) ? "level>=warn" : ColorRuleQueryBox.Text.Trim(),
+            ColorHex: string.IsNullOrWhiteSpace(ColorRuleHexBox.Text) ? "#3B1D2E" : ColorRuleHexBox.Text.Trim());
+        _annotationStore.UpsertColorRule(rule);
+        RefreshAlertsAndControl();
+        RebuildVisibleRows();
+        FooterStatus.Text = $"Added color rule '{rule.Name}'";
+    }
+
+    private void OnDeleteColorRuleClick(object sender, RoutedEventArgs e)
+    {
+        if (_annotationStore is null || ColorRulesGrid.SelectedItem is not ColorRule rule) return;
+        _annotationStore.DeleteColorRule(rule.Id);
+        RefreshAlertsAndControl();
+        RebuildVisibleRows();
+        FooterStatus.Text = $"Deleted color rule '{rule.Name}'";
+    }
+
+    private void OnAddAlertRuleClick(object sender, RoutedEventArgs e)
+    {
+        if (_alertEngine is null) return;
+        int thr = int.TryParse(AlertThreshBox.Text, out int t) && t > 0 ? t : 1;
+        var rule = new AlertRule
+        {
+            Name = string.IsNullOrWhiteSpace(AlertNameBox.Text) ? "Rule" : AlertNameBox.Text.Trim(),
+            Query = string.IsNullOrWhiteSpace(AlertQueryBox.Text) ? "level>=error" : AlertQueryBox.Text.Trim(),
+            ThresholdCount = thr,
+            WindowSeconds = 60,
+            CooldownSeconds = 30,
+            WebhookUrl = string.IsNullOrWhiteSpace(AlertWebhookBox.Text) ? null : AlertWebhookBox.Text.Trim()
+        };
+        _alertEngine.UpsertRule(rule);
+        RefreshAlertsAndControl();
+        FooterStatus.Text = $"Added alert rule '{rule.Name}'";
+    }
+
+    private void OnDeleteAlertRuleClick(object sender, RoutedEventArgs e)
+    {
+        if (_alertEngine is null || AlertRulesGrid.SelectedItem is not AlertRule rule) return;
+        _alertEngine.DeleteRule(rule.Id);
+        RefreshAlertsAndControl();
+        FooterStatus.Text = $"Deleted alert rule '{rule.Name}'";
+    }
+
+    private void OnApplyRemoteLevelClick(object sender, RoutedEventArgs e)
+    {
+        if (_levelControlStore is null) return;
+        var current = _levelControlStore.GetSnapshot();
+        var specs = new Dictionary<string, string>(current.ApplicationSpecs, StringComparer.OrdinalIgnoreCase);
+        if (!string.IsNullOrWhiteSpace(RemoteAppNameBox.Text) && !string.IsNullOrWhiteSpace(RemoteAppSpecBox.Text))
+            specs[RemoteAppNameBox.Text.Trim()] = RemoteAppSpecBox.Text.Trim();
+        _levelControlStore.Update(RemoteDefaultSpecBox.Text, specs);
+        RefreshAlertsAndControl();
+        FooterStatus.Text = "Updated remote LOGFORGE_FILTER level control";
+    }
+
+    private void OnRefreshAlertsControlClick(object sender, RoutedEventArgs e) => RefreshAlertsAndControl();
+
+    public sealed record BubbleUpRowItem(
+        string Field,
+        string Value,
+        double SelectionPct,
+        double BaselinePct,
+        double DeltaPct,
+        double DivergenceScore);
+
     public sealed class LogRowItem
     {
-        public LogRowItem(LogEvent evt) => Event = evt;
+        public LogRowItem(LogEvent evt, string? timeText = null, Brush? rowHighlightBrush = null)
+        {
+            Event = evt;
+            TimeText = timeText ?? evt.TimestampUtc.ToString("HH:mm:ss.fff", CultureInfo.InvariantCulture);
+            RowHighlightBrush = rowHighlightBrush ?? Brushes.Transparent;
+        }
         public LogEvent Event { get; }
         public long SequenceId => Event.SequenceId;
-        public string TimeText => Event.TimestampUtc.ToString("HH:mm:ss.fff", CultureInfo.InvariantCulture);
+        public string TimeText { get; }
+        public Brush RowHighlightBrush { get; }
         public string LevelTag => Event.Level.ToShortTag();
         public string MachineRun => string.IsNullOrWhiteSpace(Event.RunId) ? Event.Machine : $"{Event.Machine} / {Event.RunId}";
         public string Stage => Event.Stage ?? string.Empty;

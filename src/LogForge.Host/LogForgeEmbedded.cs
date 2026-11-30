@@ -1,10 +1,12 @@
 using System.Diagnostics;
 using System.Net;
+using LogForge.Core.Analytics;
 using LogForge.Core.Artifacts;
 using LogForge.Core.Bridges;
 using LogForge.Core.Demo;
 using LogForge.Core.Ingestion;
 using LogForge.Core.Query;
+using LogForge.Core.Security;
 using LogForge.Core.Storage;
 using LogForge.Host.Logging;
 using LogForge.Host.Web;
@@ -23,6 +25,9 @@ public sealed class LogForgeEmbeddedOptions
     public string? DataDir { get; set; }
     public long WalMaxSegmentBytes { get; set; } = 10 * 1024 * 1024;
     public int WalMaxSegments { get; set; } = 10;
+    public bool CompressRotatedWalSegments { get; set; } = false;
+    public bool TailSamplingEnabled { get; set; } = false;
+    public RedactionOptions RedactionOptions { get; } = new();
     public int MaxTcpLineBytes { get; set; } = TcpNdjsonListener.DefaultMaxLineBytes;
     public int MaxTcpConnections { get; set; } = TcpNdjsonListener.DefaultMaxConcurrentConnections;
     public LogForgeWebOptions WebOptions { get; } = new();
@@ -33,7 +38,8 @@ public sealed class LogForgeEmbeddedOptions
 
 /// <summary>
 /// Embeddable all-in-one LogForge host: owns the LogEventStore, TCP/UDP/File ingest,
-/// optional Kestrel Web UI, SavedFilterStore, and .NET ILogger/TraceSource/StaticLogger bridges.
+/// optional Kestrel Web UI, SavedFilterStore, AlertEngine, AnnotationStore, RemoteLevelControlStore,
+/// RedactionPipeline, and .NET ILogger/TraceSource/StaticLogger bridges.
 /// </summary>
 public sealed class LogForgeEmbedded : IAsyncDisposable, IDisposable
 {
@@ -44,12 +50,18 @@ public sealed class LogForgeEmbedded : IAsyncDisposable, IDisposable
     private LogForgeEmbedded(
         LogEventStore store,
         SavedFilterStore filterStore,
+        AlertEngine alertEngine,
+        AnnotationStore annotationStore,
+        RemoteLevelControlStore levelControlStore,
         LogForgeIngestService ingest,
         LogForgeWebServer? webServer,
         IDisposable? staticBridge)
     {
         Store = store;
         FilterStore = filterStore;
+        Alerts = alertEngine;
+        Annotations = annotationStore;
+        LevelControl = levelControlStore;
         _ingest = ingest;
         _webServer = webServer;
         _staticBridge = staticBridge;
@@ -57,6 +69,9 @@ public sealed class LogForgeEmbedded : IAsyncDisposable, IDisposable
 
     public LogEventStore Store { get; }
     public SavedFilterStore FilterStore { get; }
+    public AlertEngine Alerts { get; }
+    public AnnotationStore Annotations { get; }
+    public RemoteLevelControlStore LevelControl { get; }
     public string? WebUrl => _webServer?.Url;
     public int? WebPort => _webServer?.BoundPort;
     public int? OtlpGrpcPort => _webServer?.BoundOtlpGrpcPort;
@@ -74,10 +89,22 @@ public sealed class LogForgeEmbedded : IAsyncDisposable, IDisposable
             {
                 DataDir = opts.DataDir,
                 MaxSegmentBytes = opts.WalMaxSegmentBytes,
-                MaxSegments = opts.WalMaxSegments
+                MaxSegments = opts.WalMaxSegments,
+                CompressRotatedSegments = opts.CompressRotatedWalSegments,
+                TailSamplingEnabled = opts.TailSamplingEnabled
             };
 
-        var store = new LogEventStore(opts.StoreCapacity, walOpts);
+        var alertEngine = new AlertEngine();
+        var annotationStore = new AnnotationStore(string.IsNullOrWhiteSpace(opts.DataDir)
+            ? null
+            : Path.Combine(opts.DataDir, "annotations.json"));
+        var levelControl = new RemoteLevelControlStore();
+
+        var store = new LogEventStore(opts.StoreCapacity, walOpts)
+        {
+            Redactor = opts.RedactionOptions.Enabled ? new RedactionPipeline(opts.RedactionOptions) : null,
+            Alerts = alertEngine
+        };
         var filterStore = new SavedFilterStore(opts.FilterStorePath);
 
         var ingest = new LogForgeIngestService(store);
@@ -95,7 +122,7 @@ public sealed class LogForgeEmbedded : IAsyncDisposable, IDisposable
         LogForgeWebServer? web = null;
         if (opts.WebPort.HasValue)
         {
-            web = new LogForgeWebServer(store, filterStore, () => (ingest.TcpPort, ingest.UdpPort));
+            web = new LogForgeWebServer(store, filterStore, () => (ingest.TcpPort, ingest.UdpPort), alertEngine, annotationStore, levelControl);
             await web.StartAsync(opts.WebPort.Value, opts.BindAddress, opts.WebOptions, ct).ConfigureAwait(false);
         }
 
@@ -108,7 +135,7 @@ public sealed class LogForgeEmbedded : IAsyncDisposable, IDisposable
             DemoDataGenerator.EmitDemoBurst(store);
         }
 
-        return new LogForgeEmbedded(store, filterStore, ingest, web, staticBridge);
+        return new LogForgeEmbedded(store, filterStore, alertEngine, annotationStore, levelControl, ingest, web, staticBridge);
     }
 
     public static LogForgeEmbedded Start(Action<LogForgeEmbeddedOptions>? configure = null) =>

@@ -271,6 +271,42 @@ impl LogEvent {
             }
         }
 
+        // Full Serilog CLEF support: @tr, @sp, @mt + root-level CLEF properties
+        let is_clef = val.get_ci("@t").is_some()
+            || val.get_ci("@mt").is_some()
+            || val.get_ci("@l").is_some();
+        if let Some(tr) = get_str_any(val, &["@tr", "traceId", "trace_id"]) {
+            if !tr.trim().is_empty() {
+                evt.properties.entry("TraceId".into()).or_insert_with(|| JsonValue::Str(tr.to_string()));
+            }
+        }
+        if let Some(sp) = get_str_any(val, &["@sp", "spanId", "span_id"]) {
+            if !sp.trim().is_empty() {
+                evt.properties.entry("SpanId".into()).or_insert_with(|| JsonValue::Str(sp.to_string()));
+            }
+        }
+        let clef_mt = get_str_any(val, &["@mt", "messageTemplate", "message_template"]).map(|s| s.to_string());
+        if let Some(ref mt) = clef_mt {
+            if !mt.trim().is_empty() {
+                evt.properties.entry("MessageTemplate".into()).or_insert_with(|| JsonValue::Str(mt.clone()));
+            }
+        }
+        if is_clef {
+            if let Some(obj) = val.as_object() {
+                for (k, v) in obj {
+                    if !k.starts_with('@') && !is_canonical_envelope_field(k) {
+                        evt.properties.entry(k.clone()).or_insert_with(|| v.clone());
+                    }
+                }
+            }
+            let has_rendered = get_str_any(val, &["message", "msg", "@m"]).is_some();
+            if !has_rendered {
+                if let Some(ref mt) = clef_mt {
+                    evt.message = render_message_template(mt, &evt.properties);
+                }
+            }
+        }
+
         if let Some(arts_val) = get_any(val, &["artifacts", "attachments"]) {
             if let Some(arr) = arts_val.as_array() {
                 for item in arr {
@@ -508,4 +544,53 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     era * 146097 + doe - 719468
+}
+
+fn is_canonical_envelope_field(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "sequenceid" | "sequence_id" | "timestamputc" | "timestamp" | "ts" | "time" |
+        "level" | "lvl" | "severity" | "logger" | "category" | "source" | "sourcecontext" |
+        "message" | "msg" | "messagetemplate" | "message_template" | "exception" | "ex" | "error" |
+        "runid" | "run_id" | "run" | "machine" | "host" | "hostname" |
+        "application" | "app" | "service" | "servicename" | "stage" | "phase" |
+        "processid" | "pid" | "process_id" | "threadid" | "tid" | "thread_id" |
+        "elapsedms" | "elapsed_ms" | "durationms" | "duration_ms" |
+        "properties" | "props" | "fields" | "attributes" | "artifacts" | "attachments"
+    )
+}
+
+fn render_message_template(template: &str, props: &BTreeMap<String, JsonValue>) -> String {
+    let mut out = String::with_capacity(template.len() + 32);
+    let bytes = template.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'{' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                out.push('{');
+                i += 2;
+                continue;
+            }
+            if let Some(close_rel) = template[i + 1..].find('}') {
+                let close = i + 1 + close_rel;
+                let raw = template[i + 1..close].trim_start_matches('@').trim_start_matches('$');
+                let name = raw.split([':', ',']).next().unwrap_or(raw).trim();
+                if let Some((_, val)) = props.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)) {
+                    out.push_str(&val.to_display_string());
+                } else {
+                    out.push_str(&template[i..=close]);
+                }
+                i = close + 1;
+                continue;
+            }
+        } else if bytes[i] == b'}' && i + 1 < bytes.len() && bytes[i + 1] == b'}' {
+            out.push('}');
+            i += 2;
+            continue;
+        }
+        let ch = template[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }

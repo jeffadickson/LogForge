@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
+use crate::analyze::{build_waterfall, mine_patterns};
 use crate::artifacts::open_artifact;
 use crate::model::{LogArtifact, LogEvent, LogSeverity};
 use crate::query::{
@@ -24,6 +25,15 @@ pub enum TuiInputMode {
     Search,
     SavedFilters,
     SaveFilterName,
+    Waterfall,
+    Patterns,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TuiDeltaMode {
+    Clock,
+    DeltaPrev,
+    DeltaAnchor,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,6 +82,9 @@ pub struct TuiState {
     pub selected_filter_index: usize,
     pub input_buffer: String,
     pub status_message: String,
+    pub bookmarks: HashSet<u64>,
+    pub anchor_seq: Option<u64>,
+    pub delta_mode: TuiDeltaMode,
 }
 
 impl Default for TuiState {
@@ -98,6 +111,9 @@ impl Default for TuiState {
             selected_filter_index: 0,
             input_buffer: String::new(),
             status_message: "Ready".to_string(),
+            bookmarks: HashSet::new(),
+            anchor_seq: None,
+            delta_mode: TuiDeltaMode::Clock,
         }
     }
 }
@@ -283,7 +299,73 @@ pub fn render_frame(
         state.event_scroll_offset = state.event_scroll_offset.min(max_scroll);
     }
 
-    if state.input_mode == TuiInputMode::SavedFilters {
+    if state.input_mode == TuiInputMode::Waterfall {
+        let wf = build_waterfall(&filtered, state.filter.run_id.as_deref(), None);
+        let run_lbl = wf.get_ci("runId").and_then(|v| v.as_str()).unwrap_or("*");
+        let total_ms = wf.get_ci("totalDurationMs").and_then(|v| v.as_f64()).unwrap_or(0.0).max(1.0);
+        let bars = wf.get_ci("bars").and_then(|v| v.as_array()).map(|s| s.to_vec()).unwrap_or_default();
+        let gaps_len = wf.get_ci("gaps").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
+        for row in 0..body_rows {
+            if row == 0 {
+                lines.push(colorize(
+                    &pad_or_trim(&format!(" ╭─ WATERFALL Run={run_lbl} Total={total_ms:.1}ms Gaps={gaps_len} (Esc/v close)"), width),
+                    use_ansi,
+                    "\x1b[48;2;14;116;144;38;2;248;250;252;1m",
+                ));
+            } else if let Some(b) = bars.get(row - 1) {
+                let stage = b.get_ci("stage").and_then(|v| v.as_str()).unwrap_or("-");
+                let off = b.get_ci("startOffsetMs").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let dur = b.get_ci("durationMs").and_then(|v| v.as_f64()).unwrap_or(1.0);
+                let errs = b.get_ci("errorCount").and_then(|v| v.as_i64()).unwrap_or(0);
+                let bar_area = width.saturating_sub(46).max(10);
+                let sc = ((off / total_ms) * bar_area as f64).clamp(0.0, (bar_area - 1) as f64) as usize;
+                let lc = ((dur / total_ms) * bar_area as f64).clamp(1.0, (bar_area - sc) as f64) as usize;
+                let gantt = format!(
+                    "{}{}{}",
+                    " ".repeat(sc),
+                    "═".repeat(lc),
+                    " ".repeat(bar_area.saturating_sub(sc + lc))
+                );
+                let err_tag = if errs > 0 { format!("!{errs}") } else { "  ".into() };
+                let txt = format!(" {} [{gantt}] {dur:>7.1}ms {err_tag}", pad_or_trim(stage, 18));
+                let ansi = if errs > 0 { "\x1b[38;2;248;113;113;1m" } else { "\x1b[38;2;56;189;248m" };
+                lines.push(colorize(&pad_or_trim(&txt, width), use_ansi, ansi));
+            } else {
+                lines.push(" ".repeat(width));
+            }
+        }
+    } else if state.input_mode == TuiInputMode::Patterns {
+        let pats_val = mine_patterns(&filtered, body_rows.max(10));
+        let pats = pats_val.as_array().map(|s| s.to_vec()).unwrap_or_default();
+        for row in 0..body_rows {
+            if row == 0 {
+                lines.push(colorize(
+                    &pad_or_trim(&format!(" ╭─ DRAIN3 PATTERNS ({} clusters) (Esc/p close)", pats.len()), width),
+                    use_ansi,
+                    "\x1b[48;2;14;116;144;38;2;248;250;252;1m",
+                ));
+            } else if let Some(p) = pats.get(row - 1) {
+                let id = p.get_ci("patternId").and_then(|v| v.as_str()).unwrap_or("P?");
+                let cnt = p.get_ci("count").and_then(|v| v.as_i64()).unwrap_or(0);
+                let pct = p.get_ci("percentage").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let errs = p.get_ci("errorCount").and_then(|v| v.as_i64()).unwrap_or(0);
+                let is_new = p.get_ci("isNew").and_then(|v| v.as_bool()).unwrap_or(false);
+                let tpl = p.get_ci("template").and_then(|v| v.as_str()).unwrap_or("");
+                let tag = if is_new { "NEW" } else { "   " };
+                let txt = format!(" {id} {tag} {cnt:>5} ({pct:>5.1}%) err:{errs:<3} │ {tpl}");
+                let ansi = if errs > 0 {
+                    "\x1b[38;2;248;113;113;1m"
+                } else if is_new {
+                    "\x1b[38;2;251;191;36m"
+                } else {
+                    "\x1b[38;2;226;232;240m"
+                };
+                lines.push(colorize(&pad_or_trim(&txt, width), use_ansi, ansi));
+            } else {
+                lines.push(" ".repeat(width));
+            }
+        }
+    } else if state.input_mode == TuiInputMode::SavedFilters {
         let saved = filter_store.get_all();
         if !saved.is_empty() {
             state.selected_filter_index = state.selected_filter_index.min(saved.len() - 1);
@@ -365,10 +447,18 @@ pub fn render_frame(
             if evt_idx < filtered.len() {
                 let evt = &filtered[evt_idx];
                 let selected = evt_idx == state.selected_event_index;
-                let time_s = evt
-                    .timestamp_utc
-                    .get(11..23)
-                    .unwrap_or(&evt.timestamp_utc);
+                let star = if state.bookmarks.contains(&evt.sequence_id) { "★" } else { " " };
+                let time_s: String = match state.delta_mode {
+                    TuiDeltaMode::DeltaPrev if evt_idx > 0 => {
+                        format_delta_ms(evt.timestamp_epoch_ms - filtered[evt_idx - 1].timestamp_epoch_ms)
+                    }
+                    TuiDeltaMode::DeltaAnchor => state
+                        .anchor_seq
+                        .and_then(|a| filtered.iter().find(|e| e.sequence_id == a))
+                        .map(|a| format_delta_ms(evt.timestamp_epoch_ms - a.timestamp_epoch_ms))
+                        .unwrap_or_else(|| evt.timestamp_utc.get(11..23).unwrap_or(&evt.timestamp_utc).to_string()),
+                    _ => evt.timestamp_utc.get(11..23).unwrap_or(&evt.timestamp_utc).to_string(),
+                };
                 let mr = match &evt.run_id {
                     Some(r) => format!("{}/{}", evt.machine, r),
                     None => evt.machine.clone(),
@@ -394,7 +484,7 @@ pub fn render_frame(
                     "[IMG]"
                 };
                 let line_txt = format!(
-                    " {time_s} {} {} {} {:>6} {art} {grp_prefix}{}",
+                    "{star}{time_s} {} {} {} {:>6} {art} {grp_prefix}{}",
                     evt.level.short_tag(),
                     pad_or_trim(&mr, 20),
                     pad_or_trim(evt.stage.as_deref().unwrap_or("-"), 12),
@@ -439,7 +529,7 @@ pub fn render_frame(
     }
 
     // 4. Keybinding Footer
-    let footer = " [Space]Pause [f]Follow [/]Query [s/S]Filters [1-6]Lvls [a]Artifacts [g]Sidebar [m]Group [o]Open [w]Export [c]Clear [q]Quit";
+    let footer = " [Space]Pause [f]Follow [/]Query [b]Bm [u/U]JumpBm [e/E]JumpErr [t]Delta [v]Waterfall [p]Patterns [m]Group [o]Open [w]Export [q]Quit";
     lines.push(colorize(
         &pad_or_trim(footer, width),
         use_ansi,
@@ -450,6 +540,18 @@ pub fn render_frame(
         lines,
         visible_events: filtered,
         sidebar_nodes,
+    }
+}
+
+fn format_delta_ms(ms: i64) -> String {
+    let sign = if ms >= 0 { "+" } else { "-" };
+    let abs = ms.unsigned_abs();
+    if abs < 1000 {
+        format!("{sign}{abs:>7}ms")
+    } else if abs < 60_000 {
+        format!("{sign}{:>7.2}s ", abs as f64 / 1000.0)
+    } else {
+        format!("{sign}{:>7.2}m ", abs as f64 / 60_000.0)
     }
 }
 
@@ -578,6 +680,9 @@ pub fn run_tui(
     write!(stdout, "\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H")?;
     stdout.flush()?;
 
+    let mut last_payload = String::new();
+    let mut frame_buf = String::with_capacity(16 * 1024);
+
     while !stop.load(Ordering::Relaxed) {
         let (w, h) = console_size();
         let frame = render_frame(
@@ -589,15 +694,23 @@ pub fn run_tui(
             &options.title,
             true,
         );
-        write!(stdout, "\x1b[H")?;
+        // DECSET 2026 Synchronized Output: atomic tear-free frame swap on GPU terminals
+        // (Ghostty, WezTerm, Kitty, Alacritty, Windows Terminal) + unchanged-frame skip
+        frame_buf.clear();
+        frame_buf.push_str("\x1b[?2026h\x1b[H");
         for (idx, line) in frame.lines.iter().enumerate() {
+            frame_buf.push_str(line);
             if idx + 1 < frame.lines.len() {
-                writeln!(stdout, "{line}")?;
-            } else {
-                write!(stdout, "{line}")?;
+                frame_buf.push_str("\r\n");
             }
         }
-        stdout.flush()?;
+        frame_buf.push_str("\x1b[?2026l");
+        if frame_buf != last_payload {
+            stdout.write_all(frame_buf.as_bytes())?;
+            stdout.flush()?;
+            last_payload.clear();
+            last_payload.push_str(&frame_buf);
+        }
 
         for _ in 0..5 {
             if stop.load(Ordering::Relaxed) {
@@ -724,6 +837,13 @@ fn handle_key(
         return true;
     }
 
+    if matches!(state.input_mode, TuiInputMode::Waterfall | TuiInputMode::Patterns) {
+        if matches!(key, KeyEvt::Esc | KeyEvt::Char('v') | KeyEvt::Char('p')) {
+            state.input_mode = TuiInputMode::Normal;
+        }
+        return true;
+    }
+
     if state.input_mode == TuiInputMode::SavedFilters {
         let filters = filter_store.get_all();
         match key {
@@ -786,6 +906,44 @@ fn handle_key(
         KeyEvt::Char('m') => {
             state.filter.group_by = state.filter.group_by.next();
             state.status_message = format!("GroupBy: {}", state.filter.group_by.as_str());
+        }
+        KeyEvt::Char('b') => {
+            if !frame.visible_events.is_empty() {
+                let seq = frame.visible_events[state.selected_event_index.min(frame.visible_events.len() - 1)].sequence_id;
+                if !state.bookmarks.remove(&seq) {
+                    state.bookmarks.insert(seq);
+                    state.anchor_seq = Some(seq);
+                    state.status_message = format!("Bookmarked #{seq}");
+                } else {
+                    state.status_message = format!("Removed bookmark #{seq}");
+                }
+            }
+        }
+        KeyEvt::Char('u') => jump_bookmark(state, &frame.visible_events, true),
+        KeyEvt::Char('U') => jump_bookmark(state, &frame.visible_events, false),
+        KeyEvt::Char('e') => jump_error(state, &frame.visible_events, true),
+        KeyEvt::Char('E') => jump_error(state, &frame.visible_events, false),
+        KeyEvt::Char('t') => {
+            state.delta_mode = match state.delta_mode {
+                TuiDeltaMode::Clock => TuiDeltaMode::DeltaPrev,
+                TuiDeltaMode::DeltaPrev => TuiDeltaMode::DeltaAnchor,
+                TuiDeltaMode::DeltaAnchor => TuiDeltaMode::Clock,
+            };
+            state.status_message = format!("Time mode: {:?}", state.delta_mode);
+        }
+        KeyEvt::Char('v') => {
+            state.input_mode = if state.input_mode == TuiInputMode::Waterfall {
+                TuiInputMode::Normal
+            } else {
+                TuiInputMode::Waterfall
+            };
+        }
+        KeyEvt::Char('p') => {
+            state.input_mode = if state.input_mode == TuiInputMode::Patterns {
+                TuiInputMode::Normal
+            } else {
+                TuiInputMode::Patterns
+            };
         }
         KeyEvt::Char('s') => state.input_mode = TuiInputMode::SavedFilters,
         KeyEvt::Char('S') => {
@@ -870,6 +1028,48 @@ fn handle_key(
         _ => {}
     }
     true
+}
+
+fn jump_bookmark(state: &mut TuiState, visible: &[LogEvent], forward: bool) {
+    if visible.is_empty() || state.bookmarks.is_empty() {
+        state.status_message = "No bookmarks set (press b to bookmark)".into();
+        return;
+    }
+    state.is_following = false;
+    let cur = state.selected_event_index.min(visible.len() - 1);
+    for step in 1..=visible.len() {
+        let idx = if forward {
+            (cur + step) % visible.len()
+        } else {
+            (cur + visible.len() - (step % visible.len())) % visible.len()
+        };
+        if state.bookmarks.contains(&visible[idx].sequence_id) {
+            state.selected_event_index = idx;
+            state.status_message = format!("Jumped to bookmark #{}", visible[idx].sequence_id);
+            return;
+        }
+    }
+}
+
+fn jump_error(state: &mut TuiState, visible: &[LogEvent], forward: bool) {
+    if visible.is_empty() {
+        return;
+    }
+    state.is_following = false;
+    let cur = state.selected_event_index.min(visible.len() - 1);
+    for step in 1..=visible.len() {
+        let idx = if forward {
+            (cur + step) % visible.len()
+        } else {
+            (cur + visible.len() - (step % visible.len())) % visible.len()
+        };
+        if visible[idx].level >= LogSeverity::Error {
+            state.selected_event_index = idx;
+            state.status_message = format!("Jumped to error #{}", visible[idx].sequence_id);
+            return;
+        }
+    }
+    state.status_message = "No errors in current view".into();
 }
 
 fn apply_sidebar(state: &mut TuiState, nodes: &[SidebarNode]) {

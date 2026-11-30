@@ -84,6 +84,9 @@ cargo run --manifest-path rust/logforge-viewer/Cargo.toml -- web --bind 0.0.0.0 
 # Pretty Truecolor Interactive TUI
 cargo run --manifest-path rust/logforge-viewer/Cargo.toml -- tui --data-dir ./wal-rs --demo
 
+# Zero-Dependency Native Rust Desktop GUI (Win32+GDI on Windows, Cocoa+WKWebView on macOS)
+cargo run --manifest-path rust/logforge-viewer/Cargo.toml -- gui --tcp-port 4560 --udp-port 4561 --web-port 5178 --demo
+
 # Parallel Fuzz & Live Soak (Rust)
 cargo run --release --bin logforge_fuzz --manifest-path rust/logforge-viewer/Cargo.toml -- 60
 ```
@@ -96,8 +99,11 @@ dotnet run --project src/LogForge.Cli -- web --port 5177 --tcp-port 4560 --udp-p
 # Interactive TUI
 dotnet run --project src/LogForge.Cli -- tui --tcp-port 4560 --udp-port 4561 --data-dir ./wal-net --demo
 
-# Native WPF Desktop GUI (with Live Activity Sparkline, Tabbed Inspector & SharpUnits)
+# Native WPF Desktop GUI (Full v2 Parity: Sparkline, Waterfall & Diff, Timeline, Patterns, BubbleUp, Analytics, Alerts & Control)
 dotnet run --project src/LogForge.Desktop -- --tcp-port 4560 --udp-port 4561 --web-port 5177 --demo
+
+# Native macOS SwiftUI Desktop GUI (macOS 13+, zero external Swift packages)
+# swift run --package-path macos/LogForgeMac   (or ./macos/LogForgeMac/build-app.sh for LogForge.app)
 
 # Parallel Fuzz & Live Soak (.NET 11)
 dotnet run --project tests/LogForge.Tests -c Release -- --fuzz-seconds 60
@@ -105,7 +111,22 @@ dotnet run --project tests/LogForge.Tests -c Release -- --fuzz-seconds 60
 
 ---
 
+## Flagship v2 Capabilities (v2.0)
+
+LogForge v2 extends both the **.NET 11** and **Rust** engines, Web SPA (7 tabs), TUI, Desktop, and all 4 static SDKs while remaining **100% zero-dependency**:
+
+- **7-Tab Unified Web SPA**: `Events`, `Waterfall & Diff` (Run/Stage Gantt & regression diff), `Timeline` (synchronized latency/`SharpUnits` plots + PNG filmstrip), `Patterns` (Drain3-lite clustering & `isNew` flagging), `BubbleUp` (Honeycomb-style root-cause divergence), `Analytics` (pipe language: `| stats ... by ..., time(1m) | top | sort | limit | where`), and `Alerts & Control` (live alert rules + SSE/webhooks, `.lfpack` ZIP bundle export, live remote `LOGFORGE_FILTER` control).
+- **Built-In Zero-Dep MCP Server (`POST /mcp` & `mcp` stdio subcommand)**: Exposes 8 tools (`query_logs`, `run_pipe_query`, `get_error_summary`, `get_patterns`, `bubble_up`, `get_run_waterfall`, `diff_runs`, `get_artifact_metadata`) directly to AI coding agents.
+- **Universal Auto-Ingestion & Privacy**: Serilog CLEF (`@tr`/`@sp`/`@mt` rendering), `logfmt`, RFC 5424/3164 Syslog (`<PRI>`), `.gz` file tailing, and `Erase`/`Mask`/`HmacHash` PII & secret scanning (`--redact-secrets --redact-mode mask|hmac`).
+- **Compressed Indexed WAL**: Per-segment `.idx.json` + 64-bit token Bloom filter sidecars, `.ndjson.gz` rotation (`.NET --compress-wal`), and tail-sampled compaction (`--tail-sample`).
+- **SDK v2 Upgrades**: C# `Utf8FastJsonWriter`, C++20 lock-free `SpscRingBuffer` (`deferred_async`), structured message templates (`InfoTemplate`/`log_template`), HMAC/Mask redaction, and live remote level control across C#, Rust, Python, and C++20.
+
+See **[docs/FLAGSHIP_V2_FEATURES.md](docs/FLAGSHIP_V2_FEATURES.md)** for full API routes, MCP client config, CLI flags, and SDK details.
+
+---
+
 ## Documentation & Next Steps
+- **Flagship v2 Guide**: [docs/FLAGSHIP_V2_FEATURES.md](docs/FLAGSHIP_V2_FEATURES.md)
 - **Interactive Deep Dive & Browser Sandbox**: [docs/deep-dive.html](docs/deep-dive.html)
 - **Architecture, Rust vs. .NET 11 & `ILogger` Evaluation**: [docs/ARCHITECTURE_EVALUATION.md](docs/ARCHITECTURE_EVALUATION.md)
 - **RC1 Readiness & Gap Analysis**: [docs/RC1_GAP_ANALYSIS.md](docs/RC1_GAP_ANALYSIS.md)

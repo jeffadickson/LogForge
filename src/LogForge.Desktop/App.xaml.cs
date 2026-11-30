@@ -28,7 +28,14 @@ public partial class App : Application
         });
 
         var endpoints = $"TCP:{_embedded.TcpPort?.ToString() ?? "-"}  UDP:{_embedded.UdpPort?.ToString() ?? "-"}  Web:{_embedded.WebUrl ?? "-"}";
-        var window = new LogViewerWindow(_embedded.Store, _embedded.FilterStore, "LogForge Desktop", endpoints);
+        var window = new LogViewerWindow(
+            _embedded.Store,
+            _embedded.FilterStore,
+            "LogForge Desktop",
+            endpoints,
+            _embedded.Alerts,
+            _embedded.Annotations,
+            _embedded.LevelControl);
         MainWindow = window;
         window.Show();
     }

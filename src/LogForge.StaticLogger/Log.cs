@@ -1,7 +1,11 @@
 using System.Collections.Immutable;
 using System.Collections.ObjectModel;
 using System.Diagnostics;
+using System.Globalization;
+using System.Net.Http;
 using System.Runtime.CompilerServices;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using LogForge.StaticLogger.Internal;
@@ -12,16 +16,17 @@ namespace LogForge.StaticLogger;
 /// Zero-dependency static-only structured logger for C# / .NET 11.
 /// Features a lock-free volatile fast path (~1ns / 0 allocations when disabled or no sinks attached),
 /// [InterpolatedStringHandler] short-circuiting, ReadOnlySpan params, struct Scopes/Stages,
-/// compile-time [Conditional] methods, and SharpUnits SemanticQuantity emission.
+/// compile-time [Conditional] methods, Utf8FastJsonWriter, remote level control, and SharpUnits support.
 /// </summary>
 public static class Log
 {
-    private static readonly JsonSerializerOptions JsonOptions = new()
+    internal static readonly JsonSerializerOptions SharedJsonOptions = new()
     {
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
         Converters = { new JsonStringEnumConverter() }
     };
+    private static readonly JsonSerializerOptions JsonOptions = SharedJsonOptions;
 
     private sealed record SinkEntry(int Id, Action<StaticLogRecord> Callback, StaticLogLevel MinLevel, Func<StaticLogRecord, bool>? Filter);
 
@@ -44,6 +49,8 @@ public static class Log
     private static bool _btAutoDump = true;
     private static readonly Queue<StaticLogRecord> BacktraceBuffer = new();
     private static volatile int _effectiveMinLevel = (int)StaticLogLevel.Off;
+    private static CancellationTokenSource? _remoteControlCts;
+    private static Task? _remoteControlTask;
 
     public static bool Enabled
     {
@@ -74,8 +81,7 @@ public static class Log
         }
         else
         {
-            int minOrd = (int)_config.MinimumLevel;
-            if (_envDefaultLevel.HasValue) minOrd = Math.Min(minOrd, (int)_envDefaultLevel.Value);
+            int minOrd = (int)(_envDefaultLevel ?? _config.MinimumLevel);
             foreach (var v in EnvRules.Values) minOrd = Math.Min(minOrd, (int)v);
             _effectiveMinLevel = minOrd;
         }
@@ -513,6 +519,67 @@ public static class Log
         Write(StaticLogLevel.Info, message, null, null, null, null, null, fields);
     }
 
+    public static void InfoTemplate(string template, params ReadOnlySpan<LogField> fields)
+    {
+        if (!IsEnabled(StaticLogLevel.Info)) return;
+        LogTemplate(StaticLogLevel.Info, template, null, fields);
+    }
+
+    public static void WarnTemplate(string template, params ReadOnlySpan<LogField> fields)
+    {
+        if (!IsEnabled(StaticLogLevel.Warn)) return;
+        LogTemplate(StaticLogLevel.Warn, template, null, fields);
+    }
+
+    public static void ErrorTemplate(string template, Exception? exception = null, params ReadOnlySpan<LogField> fields)
+    {
+        if (!IsEnabled(StaticLogLevel.Error)) return;
+        LogTemplate(StaticLogLevel.Error, template, exception, fields);
+    }
+
+    private static void LogTemplate(StaticLogLevel level, string template, Exception? exception, ReadOnlySpan<LogField> fields)
+    {
+        var extra = new LogField[fields.Length + 1];
+        fields.CopyTo(extra);
+        extra[^1] = ("MessageTemplate", template);
+        var rendered = RenderTemplate(template, fields);
+        Write(level, rendered, exception, null, null, null, null, extra);
+    }
+
+    private static string RenderTemplate(string template, ReadOnlySpan<LogField> fields)
+    {
+        var sb = new StringBuilder(template.Length + 32);
+        int i = 0;
+        while (i < template.Length)
+        {
+            if (template[i] == '{')
+            {
+                int close = template.IndexOf('}', i + 1);
+                if (close > i + 1)
+                {
+                    var key = template[(i + 1)..close].TrimStart('@', '$').Split([':', ','])[0].Trim();
+                    object? found = null;
+                    bool hasVal = false;
+                    foreach (var f in fields)
+                    {
+                        if (string.Equals(f.Key, key, StringComparison.OrdinalIgnoreCase))
+                        {
+                            found = f.ToBoxedValue();
+                            hasVal = true;
+                            break;
+                        }
+                    }
+                    sb.Append(hasVal ? Convert.ToString(found, CultureInfo.InvariantCulture) : template.AsSpan(i, close - i + 1));
+                    i = close + 1;
+                    continue;
+                }
+            }
+            sb.Append(template[i]);
+            i++;
+        }
+        return sb.ToString();
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static void Success(string message, params ReadOnlySpan<LogField> fields)
     {
@@ -769,8 +836,69 @@ public static class Log
         dispatcher?.Flush(timeout);
     }
 
+    public static void EnableRemoteLevelControl(string controlUrl, TimeSpan? pollInterval = null, string? application = null)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(controlUrl);
+        DisableRemoteLevelControl();
+        var interval = pollInterval ?? TimeSpan.FromSeconds(5);
+        var cts = new CancellationTokenSource();
+        long lastVersion = -1;
+        string appName = application ?? _config.Application;
+        string targetUrl = string.IsNullOrWhiteSpace(appName)
+            ? controlUrl
+            : $"{controlUrl}{(controlUrl.Contains('?') ? '&' : '?')}app={Uri.EscapeDataString(appName)}";
+
+        lock (Gate)
+        {
+            _remoteControlCts = cts;
+            _remoteControlTask = Task.Run(async () =>
+            {
+                using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(3) };
+                while (!cts.IsCancellationRequested)
+                {
+                    try
+                    {
+                        var json = await http.GetStringAsync(targetUrl, cts.Token).ConfigureAwait(false);
+                        using var doc = JsonDocument.Parse(json);
+                        long ver = doc.RootElement.TryGetProperty("version", out var vp) && vp.TryGetInt64(out var v) ? v : 0;
+                        if (ver != lastVersion)
+                        {
+                            lastVersion = ver;
+                            string? spec = doc.RootElement.TryGetProperty("effectiveFilterSpec", out var ep) && ep.ValueKind == JsonValueKind.String
+                                ? ep.GetString()
+                                : null;
+                            SetFilterSpec(spec);
+                        }
+                    }
+                    catch (OperationCanceledException) { break; }
+                    catch { }
+
+                    try { await Task.Delay(interval, cts.Token).ConfigureAwait(false); }
+                    catch (OperationCanceledException) { break; }
+                }
+            }, cts.Token);
+        }
+    }
+
+    public static void DisableRemoteLevelControl()
+    {
+        CancellationTokenSource? cts;
+        lock (Gate)
+        {
+            cts = _remoteControlCts;
+            _remoteControlCts = null;
+            _remoteControlTask = null;
+        }
+        if (cts is not null)
+        {
+            try { cts.Cancel(); } catch { }
+            cts.Dispose();
+        }
+    }
+
     public static void Shutdown()
     {
+        DisableRemoteLevelControl();
         BackgroundDispatcher? dispatcher;
         lock (Gate)
         {
@@ -896,7 +1024,15 @@ public static class Log
             foreach (var key in merged.Keys.ToList())
             {
                 if (cfg.RedactKeys.Contains(key))
-                    merged[key] = "[REDACTED]";
+                {
+                    var raw = Convert.ToString(merged[key], CultureInfo.InvariantCulture) ?? string.Empty;
+                    merged[key] = cfg.RedactMode switch
+                    {
+                        StaticRedactionMode.Mask => raw.Length <= 4 ? "****" : "***" + raw[^4..],
+                        StaticRedactionMode.HmacHash => ComputeHmacToken(cfg.RedactHmacKey, raw),
+                        _ => "[REDACTED]"
+                    };
+                }
             }
         }
 
@@ -975,11 +1111,19 @@ public static class Log
 
         if (dispatcher is not null)
         {
-            var json = JsonSerializer.Serialize(record, JsonOptions);
+            var json = Utf8FastJsonWriter.SerializeToNdjsonLine(record);
             string? pretty = cfg.ConsolePretty ? FormatPretty(record) : null;
             ConsoleColor? color = cfg.ConsolePretty && cfg.ConsoleColorize ? LevelToConsoleColor(record) : null;
             dispatcher.Enqueue(json, pretty, color);
         }
+    }
+
+    private static string ComputeHmacToken(string key, string raw)
+    {
+        var keyBytes = Encoding.UTF8.GetBytes(string.IsNullOrEmpty(key) ? "logforge-default-redaction-key" : key);
+        Span<byte> hash = stackalloc byte[32];
+        HMACSHA256.HashData(keyBytes, Encoding.UTF8.GetBytes(raw), hash);
+        return "hmac:" + Convert.ToHexStringLower(hash[..8]);
     }
 
     private static string FormatPretty(StaticLogRecord r)

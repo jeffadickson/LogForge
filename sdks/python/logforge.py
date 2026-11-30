@@ -14,6 +14,8 @@ import dataclasses
 import datetime
 import functools
 import gzip
+import hashlib
+import hmac
 import inspect
 import json
 import logging
@@ -27,6 +29,7 @@ import sys
 import threading
 import time
 import traceback
+import urllib.parse
 import urllib.request
 import zipfile
 from typing import Any, Callable, Iterable, Optional
@@ -95,6 +98,8 @@ class LogConfig:
     diagnose_exceptions: bool = False
     capture_caller: bool = False
     redact_enabled: bool = True
+    redact_mode: str = "erase"
+    redact_hmac_key: Optional[str] = None
     redact_keys: tuple[str, ...] = DEFAULT_REDACT_KEYS
     sampling_initial: int = 0
     sampling_thereafter: int = 0
@@ -180,19 +185,31 @@ def _format_exception(exc: BaseException, diagnose: bool) -> str:
     return "".join(traceback.format_exception(type(exc), exc, exc.__traceback__)).strip()
 
 
-def _redact_obj(val: Any, redact_set: set[str], depth: int = 0) -> Any:
+def _format_redacted_value(raw: Any, mode: str, hmac_key: Optional[str]) -> str:
+    s = str(raw) if raw is not None else ""
+    m = (mode or "erase").lower()
+    if m == "mask":
+        return "****" if len(s) <= 4 else f"***{s[-4:]}"
+    if m in ("hmac", "hmachash", "hmac_hash"):
+        key_b = (hmac_key or "logforge-default-redaction-key").encode("utf-8")
+        digest = hmac.new(key_b, s.encode("utf-8"), hashlib.sha256).hexdigest()[:16]
+        return f"hmac:{digest}"
+    return "[REDACTED]"
+
+
+def _redact_obj(val: Any, redact_set: set[str], mode: str = "erase", hmac_key: Optional[str] = None, depth: int = 0) -> Any:
     if depth > 8:
         return val
     if isinstance(val, dict):
         out: dict[str, Any] = {}
         for k, v in val.items():
             if isinstance(k, str) and k.lower() in redact_set:
-                out[k] = "[REDACTED]"
+                out[k] = _format_redacted_value(v, mode, hmac_key)
             else:
-                out[k] = _redact_obj(v, redact_set, depth + 1)
+                out[k] = _redact_obj(v, redact_set, mode, hmac_key, depth + 1)
         return out
     if isinstance(val, list):
-        return [_redact_obj(x, redact_set, depth + 1) for x in val]
+        return [_redact_obj(x, redact_set, mode, hmac_key, depth + 1) for x in val]
     return val
 
 
@@ -845,6 +862,8 @@ class Log:
         diagnose_exceptions: bool = False,
         capture_caller: bool = False,
         redact_enabled: bool = True,
+        redact_mode: str = "erase",
+        redact_hmac_key: Optional[str] = None,
         redact_keys: tuple[str, ...] = DEFAULT_REDACT_KEYS,
         sampling_initial: int = 0,
         sampling_thereafter: int = 0,
@@ -869,6 +888,8 @@ class Log:
             diagnose_exceptions=diagnose_exceptions,
             capture_caller=capture_caller,
             redact_enabled=redact_enabled,
+            redact_mode=redact_mode,
+            redact_hmac_key=redact_hmac_key,
             redact_keys=redact_keys,
             sampling_initial=sampling_initial,
             sampling_thereafter=sampling_thereafter,
@@ -1153,6 +1174,18 @@ class Log:
         cls._emit("Info", message() if callable(message) else message, fields=fields)
 
     @classmethod
+    def log_template(cls, level: str, template: str, **fields: Any) -> None:
+        lvl_ord = _parse_level_ord(level, 2)
+        if _EFFECTIVE_MIN_LEVEL > lvl_ord:
+            return
+        rendered = template
+        for k, v in fields.items():
+            rendered = rendered.replace(f"{{{k}}}", str(v))
+        extra = dict(fields)
+        extra["MessageTemplate"] = template
+        cls._emit(level, rendered, fields=extra)
+
+    @classmethod
     def success(cls, message: Any, **fields: Any) -> None:
         if _EFFECTIVE_MIN_LEVEL > 2:
             return
@@ -1214,8 +1247,62 @@ class Log:
         """Async equivalent of Log.flush() (`Loguru logger.complete()`)."""
         return await asyncio.to_thread(cls.flush, timeout)
 
+    _remote_stop_event: Optional[threading.Event] = None
+    _remote_thread: Optional[threading.Thread] = None
+
+    @classmethod
+    def enable_remote_level_control(
+        cls,
+        control_url: str,
+        interval_sec: float = 5.0,
+        application: Optional[str] = None,
+    ) -> None:
+        cls.disable_remote_level_control()
+        stop_ev = threading.Event()
+        app_name = application or cls._config.application
+        sep = "&" if "?" in control_url else "?"
+        target = f"{control_url}{sep}app={urllib.parse.quote(app_name)}" if app_name else control_url
+
+        def _poll() -> None:
+            last_ver = -1
+            while not stop_ev.is_set():
+                try:
+                    req = urllib.request.Request(target, method="GET")
+                    with urllib.request.urlopen(req, timeout=3.0) as resp:
+                        data = json.loads(resp.read().decode("utf-8"))
+                    ver = int(data.get("version", 0))
+                    if ver != last_ver:
+                        last_ver = ver
+                        spec = data.get("effectiveFilterSpec")
+                        with cls._lock:
+                            cls._config.filter_spec = spec
+                            cls._parse_filter_spec_locked(spec)
+                            cls._recompute_effective_level()
+                except Exception:
+                    pass
+                stop_ev.wait(max(0.1, float(interval_sec)))
+
+        t = threading.Thread(target=_poll, name="logforge-py-remote-ctrl", daemon=True)
+        with cls._lock:
+            cls._remote_stop_event = stop_ev
+            cls._remote_thread = t
+        t.start()
+
+    @classmethod
+    def disable_remote_level_control(cls) -> None:
+        with cls._lock:
+            ev = cls._remote_stop_event
+            th = cls._remote_thread
+            cls._remote_stop_event = None
+            cls._remote_thread = None
+        if ev is not None:
+            ev.set()
+        if th is not None and th.is_alive():
+            th.join(timeout=1.0)
+
     @classmethod
     def shutdown(cls) -> None:
+        cls.disable_remote_level_control()
         with cls._lock:
             disp = cls._dispatcher
             cls._dispatcher = None
@@ -1340,7 +1427,12 @@ class Log:
 
         if cfg.redact_enabled and cfg.redact_keys:
             rset = {k.lower() for k in cfg.redact_keys}
-            record["properties"] = _redact_obj(record.get("properties") or {}, rset)
+            record["properties"] = _redact_obj(
+                record.get("properties") or {},
+                rset,
+                mode=cfg.redact_mode,
+                hmac_key=cfg.redact_hmac_key,
+            )
 
         if should_buffer:
             with cls._lock:

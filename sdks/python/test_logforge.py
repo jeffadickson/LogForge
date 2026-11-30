@@ -341,6 +341,77 @@ class PythonLogForgeTests(unittest.TestCase):
             self.assertGreaterEqual(len(gz_files), 1)
             self.assertLessEqual(len(gz_files), 2)
 
+    def test_v2_hmac_mask_templates_and_remote_control(self) -> None:
+        import http.server
+        import json as _json
+        import threading
+
+        # Mask redaction
+        captured: list[dict] = []
+        Log.configure(LogConfig(application="PyV2Mask", redact_enabled=True, redact_mode="mask"))
+        Log.add_sink(captured.append)
+        Log.info("mask-check", api_key="secret-xyz-9999")
+        masked_api = captured[-1]["properties"]["api_key"]
+        self.assertIn("***", masked_api)
+        self.assertTrue(masked_api.endswith("9999"))
+
+        # HMAC redaction (deterministic) + message templates
+        captured.clear()
+        Log.configure(
+            LogConfig(
+                application="PyV2Hmac",
+                minimum_level="Trace",
+                redact_enabled=True,
+                redact_mode="hmac",
+                redact_hmac_key="py-hmac-secret",
+            )
+        )
+        Log.add_sink(captured.append)
+        Log.log_template("Info", "Order {OrderId} for {User}", OrderId=55, User="bob", password="pw1")
+        Log.log_template("Info", "Order {OrderId} for {User}", OrderId=56, User="alice", password="pw1")
+        self.assertEqual(captured[0]["message"], "Order 55 for bob")
+        self.assertEqual(captured[0]["properties"]["MessageTemplate"], "Order {OrderId} for {User}")
+        h1 = captured[0]["properties"]["password"]
+        h2 = captured[1]["properties"]["password"]
+        self.assertTrue(h1.startswith("hmac:"))
+        self.assertEqual(h1, h2)
+
+        # Remote level control polling against live stdlib HTTP server
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                body = _json.dumps({"version": 2, "effectiveFilterSpec": "warn,PyV2Hmac=debug"}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+        captured.clear()
+        Log.set_filter_spec("error")
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            url = f"http://127.0.0.1:{srv.server_address[1]}/api/control/levels"
+            Log.enable_remote_level_control(url, interval_sec=0.05)
+            deadline = time.monotonic() + 2.5
+            while time.monotonic() < deadline:
+                Log.opt(logger="PyV2Hmac", record_caller=False).debug("remote-ok")
+                if any(e["message"] == "remote-ok" for e in captured):
+                    break
+                time.sleep(0.03)
+            Log.opt(logger="OtherLogger", record_caller=False).debug("remote-blocked")
+            Log.disable_remote_level_control()
+            self.assertTrue(any(e["message"] == "remote-ok" for e in captured))
+            self.assertFalse(any(e["message"] == "remote-blocked" for e in captured))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            Log.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()

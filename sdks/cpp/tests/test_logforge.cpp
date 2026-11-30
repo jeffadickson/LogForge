@@ -330,6 +330,54 @@ static void run_unit_tests() {
         }
         assert(bak_count > 0 && bak_count <= 2);
         std::filesystem::remove_all(ret_dir, ec);
+
+        // v2: Mask redaction, log_template, apply_remote_filter_json, and SPSC deferred_async
+        std::vector<logforge::LogRecord> mask_recs;
+        logforge::LogConfig mcfg;
+        mcfg.application = "CppV2Mask";
+        mcfg.redact_enabled = true;
+        mcfg.redact_mode = logforge::RedactionMode::Mask;
+        logforge::Log::clear_sinks();
+        logforge::Log::configure(mcfg);
+        logforge::Log::add_sink([&](const logforge::LogRecord& r) { mask_recs.push_back(r); });
+        logforge::Log::log_template(
+            logforge::LogLevel::Info,
+            "Deploy {Service} build {Build}",
+            {{"Service", std::string("billing")}, {"Build", int64_t(42)}, {"api_key", std::string("secret-xyz-9999")}}
+        );
+        assert(mask_recs.size() == 1);
+        assert(mask_recs[0].message == "Deploy billing build 42");
+        assert(std::get<std::string>(mask_recs[0].properties.at("MessageTemplate")) == "Deploy {Service} build {Build}");
+        const auto& masked_key = std::get<std::string>(mask_recs[0].properties.at("api_key"));
+        assert(masked_key.find("***") != std::string::npos && masked_key.ends_with("9999"));
+
+        assert(logforge::Log::apply_remote_filter_json(R"({"effectiveFilterSpec":"warn,Worker=debug"})"));
+        mask_recs.clear();
+        logforge::Log::with_logger("Worker").debug("worker-debug-visible");
+        logforge::Log::with_logger("Other").debug("other-debug-filtered");
+        assert(mask_recs.size() == 1 && mask_recs[0].message == "worker-debug-visible");
+
+        auto def_dir = std::filesystem::temp_directory_path() / "logforge_cpp_deferred_test";
+        std::filesystem::remove_all(def_dir, ec);
+        std::filesystem::create_directories(def_dir, ec);
+        auto def_file = (def_dir / "deferred.ndjson").string();
+        logforge::LogConfig dcfg;
+        dcfg.application = "CppSpsc";
+        dcfg.minimum_level = logforge::LogLevel::Info;
+        dcfg.file_path = def_file;
+        dcfg.deferred_async = true;
+        dcfg.sampling_initial = 0;
+        logforge::Log::clear_sinks();
+        logforge::Log::configure(dcfg);
+        logforge::Log::info("spsc deferred event", {{"Seq", int64_t(123)}});
+        assert(logforge::Log::flush(std::chrono::milliseconds(3000)));
+        logforge::Log::shutdown();
+
+        std::ifstream ifs(def_file);
+        std::string all((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        assert(all.find("spsc deferred event") != std::string::npos);
+        assert(all.find("\"Seq\":123") != std::string::npos);
+        std::filesystem::remove_all(def_dir, ec);
     }
 
     logforge::Log::clear_sinks();

@@ -10,11 +10,14 @@ use std::sync::Arc;
 
 use logforge::{Log, LogRecord, LogValue};
 
+use crate::alerts::{AlertEngine, AnnotationStore, RemoteLevelControlStore};
 use crate::demo::emit_demo_burst;
+use crate::gui::{run_gui, GuiOptions};
 use crate::ingest::{IngestService, TcpIngestOptions, DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_LINE_BYTES};
 use crate::json::JsonValue;
 use crate::model::{LogArtifact, LogEvent, LogSeverity};
 use crate::query::SavedFilterStore;
+use crate::redact::{RedactionConfig, RedactionPipeline};
 use crate::store::LogEventStore;
 use crate::tui::{run_tui, TuiOptions};
 use crate::wal::WalOptions;
@@ -31,6 +34,8 @@ pub struct EmbeddedOptions {
     pub data_dir: Option<PathBuf>,
     pub wal_max_segment_bytes: u64,
     pub wal_max_segments: usize,
+    pub tail_sampling_enabled: bool,
+    pub redaction_config: RedactionConfig,
     pub max_tcp_line_bytes: usize,
     pub max_tcp_connections: usize,
     pub web_options: WebServerOptions,
@@ -51,6 +56,8 @@ impl Default for EmbeddedOptions {
             data_dir: None,
             wal_max_segment_bytes: 10 * 1024 * 1024,
             wal_max_segments: 10,
+            tail_sampling_enabled: false,
+            redaction_config: RedactionConfig::default(),
             max_tcp_line_bytes: DEFAULT_MAX_LINE_BYTES,
             max_tcp_connections: DEFAULT_MAX_CONNECTIONS,
             web_options: WebServerOptions::default(),
@@ -64,6 +71,9 @@ impl Default for EmbeddedOptions {
 pub struct LogForgeEmbedded {
     store: Arc<LogEventStore>,
     filter_store: Arc<SavedFilterStore>,
+    alerts: Arc<AlertEngine>,
+    annotations: Arc<AnnotationStore>,
+    level_control: Arc<RemoteLevelControlStore>,
     ingest: IngestService,
     web: Option<WebServer>,
     bridge_active: Arc<AtomicBool>,
@@ -78,10 +88,25 @@ impl LogForgeEmbedded {
                     data_dir: dir.clone(),
                     max_segment_bytes: opts.wal_max_segment_bytes,
                     max_segments: opts.wal_max_segments,
+                    enable_segment_index: true,
+                    tail_sampling_enabled: opts.tail_sampling_enabled,
+                    tail_slow_stage_ms: 1000.0,
+                    tail_healthy_sample_rate: 10,
                 },
             )?),
             None => Arc::new(LogEventStore::new(opts.store_capacity)),
         };
+
+        let alerts = Arc::new(AlertEngine::new());
+        let annotations = Arc::new(AnnotationStore::new(
+            opts.data_dir.as_ref().map(|d| d.join("annotations.json")),
+        ));
+        let level_control = Arc::new(RemoteLevelControlStore::new());
+        if opts.redaction_config.enabled {
+            store.set_redactor(Some(Arc::new(RedactionPipeline::new(opts.redaction_config))));
+        }
+        store.set_alerts(Some(Arc::clone(&alerts)));
+
         let filter_store = Arc::new(SavedFilterStore::new(opts.filter_store_path));
 
         let ingest = IngestService::start_with_options(
@@ -96,6 +121,17 @@ impl LogForgeEmbedded {
             },
         )?;
 
+        let mut web_opts = opts.web_options;
+        if web_opts.alerts.is_none() {
+            web_opts.alerts = Some(Arc::clone(&alerts));
+        }
+        if web_opts.annotations.is_none() {
+            web_opts.annotations = Some(Arc::clone(&annotations));
+        }
+        if web_opts.level_control.is_none() {
+            web_opts.level_control = Some(Arc::clone(&level_control));
+        }
+
         let web = match opts.web_port {
             Some(p) => Some(WebServer::start_with_options(
                 Arc::clone(&store),
@@ -104,7 +140,7 @@ impl LogForgeEmbedded {
                 p,
                 ingest.tcp_port(),
                 ingest.udp_port(),
-                opts.web_options,
+                web_opts,
             )?),
             None => None,
         };
@@ -128,6 +164,9 @@ impl LogForgeEmbedded {
         Ok(Self {
             store,
             filter_store,
+            alerts,
+            annotations,
+            level_control,
             ingest,
             web,
             bridge_active,
@@ -140,6 +179,18 @@ impl LogForgeEmbedded {
 
     pub fn filter_store(&self) -> Arc<SavedFilterStore> {
         Arc::clone(&self.filter_store)
+    }
+
+    pub fn alerts(&self) -> Arc<AlertEngine> {
+        Arc::clone(&self.alerts)
+    }
+
+    pub fn annotations(&self) -> Arc<AnnotationStore> {
+        Arc::clone(&self.annotations)
+    }
+
+    pub fn level_control(&self) -> Arc<RemoteLevelControlStore> {
+        Arc::clone(&self.level_control)
     }
 
     pub fn web_url(&self) -> Option<&str> {
@@ -173,6 +224,27 @@ impl LogForgeEmbedded {
             ));
         }
         run_tui(Arc::clone(&self.store), Arc::clone(&self.filter_store), opts, None)
+    }
+
+    pub fn run_gui(&self, options: Option<GuiOptions>) -> Result<(), String> {
+        let mut opts = options.unwrap_or_default();
+        if opts.endpoints_summary.is_empty() {
+            opts.endpoints_summary = format!(
+                "TCP:{}  UDP:{}  Web:{}",
+                self.tcp_port().map(|p| p.to_string()).unwrap_or_else(|| "-".into()),
+                self.udp_port().map(|p| p.to_string()).unwrap_or_else(|| "-".into()),
+                self.web_url().unwrap_or("-")
+            );
+        }
+        if opts.web_url.is_none() {
+            opts.web_url = self.web_url().map(|s| s.to_string());
+        }
+        run_gui(
+            Arc::clone(&self.store),
+            Arc::clone(&self.alerts),
+            Arc::clone(&self.level_control),
+            opts,
+        )
     }
 }
 

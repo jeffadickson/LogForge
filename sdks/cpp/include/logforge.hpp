@@ -21,6 +21,7 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <chrono>
@@ -113,6 +114,11 @@ struct LogRecord {
     std::vector<Artifact> artifacts;
 };
 
+enum class RedactionMode {
+    Erase = 0,
+    Mask = 1
+};
+
 struct LogConfig {
     bool enabled = true;
     std::string application = "cpp-app";
@@ -131,6 +137,8 @@ struct LogConfig {
     std::optional<std::string> filter_spec;
     bool include_caller = false;
     bool redact_enabled = true;
+    RedactionMode redact_mode = RedactionMode::Erase;
+    bool deferred_async = false;
     std::vector<std::string> redact_keys = {
         "password", "passwd", "secret", "token", "api_key",
         "apikey", "authorization", "cookie", "credit_card", "ssn"
@@ -538,7 +546,13 @@ inline void redact_record_if_enabled(LogRecord& rec, const LogConfig& cfg) {
         auto lk = lower_ascii(k);
         for (const auto& rk : lower_keys) {
             if (!rk.empty() && lk == rk) {
-                v = Value(std::string("[REDACTED]"));
+                if (cfg.redact_mode == RedactionMode::Mask) {
+                    auto raw = format_value_inline(v);
+                    std::string masked = raw.size() <= 4 ? "****" : ("***" + raw.substr(raw.size() - 4));
+                    v = Value(std::move(masked));
+                } else {
+                    v = Value(std::string("[REDACTED]"));
+                }
                 break;
             }
         }
@@ -580,6 +594,42 @@ inline void rotate_and_prune_file(const std::string& path_str, size_t retention)
     }
 }
 
+// Lock-free Single-Producer Single-Consumer (SPSC) ring buffer for ultra-low-latency deferred logging
+template <typename T, size_t Capacity = 4096>
+class SpscRingBuffer {
+    static_assert((Capacity & (Capacity - 1)) == 0 && Capacity >= 2, "Capacity must be a power of 2 >= 2");
+public:
+    bool try_push(T item) {
+        const size_t head = head_.load(std::memory_order_relaxed);
+        const size_t next = (head + 1) & (Capacity - 1);
+        if (next == tail_.load(std::memory_order_acquire)) {
+            return false; // full
+        }
+        slots_[head] = std::move(item);
+        head_.store(next, std::memory_order_release);
+        return true;
+    }
+
+    bool try_pop(T& out) {
+        const size_t tail = tail_.load(std::memory_order_relaxed);
+        if (tail == head_.load(std::memory_order_acquire)) {
+            return false; // empty
+        }
+        out = std::move(slots_[tail]);
+        tail_.store((tail + 1) & (Capacity - 1), std::memory_order_release);
+        return true;
+    }
+
+    bool empty() const noexcept {
+        return tail_.load(std::memory_order_acquire) == head_.load(std::memory_order_acquire);
+    }
+
+private:
+    std::array<T, Capacity> slots_{};
+    alignas(64) std::atomic<size_t> head_{0};
+    alignas(64) std::atomic<size_t> tail_{0};
+};
+
 class Dispatcher {
 public:
     explicit Dispatcher(LogConfig cfg) : cfg_(std::move(cfg)) {
@@ -598,11 +648,20 @@ public:
         cv_.notify_one();
     }
 
+    void enqueue_deferred(LogRecord rec) {
+        if (!spsc_.try_push(std::move(rec))) {
+            // Fallback to mutex queue if SPSC ring is temporarily full
+            DispatchItem item;
+            item.json = serialize_record(rec);
+            enqueue(std::move(item));
+            return;
+        }
+        cv_.notify_one();
+    }
+
     bool flush(std::chrono::milliseconds timeout) {
         std::unique_lock<std::mutex> lk(mu_);
-        uint64_t target = enqueued_seq_ + queue_.size();
-        (void)target;
-        return cv_flushed_.wait_for(lk, timeout, [&] { return queue_.empty() && !in_flight_; });
+        return cv_flushed_.wait_for(lk, timeout, [&] { return queue_.empty() && spsc_.empty() && !in_flight_; });
     }
 
     void shutdown() {
@@ -620,14 +679,38 @@ public:
 private:
     void run() {
         while (true) {
+            LogRecord deferred_rec;
+            if (spsc_.try_pop(deferred_rec)) {
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    in_flight_ = true;
+                }
+                DispatchItem item;
+                item.json = serialize_record(deferred_rec);
+                if (cfg_.console_enabled && cfg_.console_pretty) {
+                    item.pretty = format_pretty_console(deferred_rec, cfg_.console_colorize);
+                }
+                dispatch(item);
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    in_flight_ = false;
+                    if (queue_.empty() && spsc_.empty()) cv_flushed_.notify_all();
+                }
+                continue;
+            }
+
             DispatchItem item;
             {
                 std::unique_lock<std::mutex> lk(mu_);
-                cv_.wait(lk, [&] { return stopping_ || !queue_.empty(); });
+                cv_.wait_for(lk, std::chrono::milliseconds(5), [&] {
+                    return stopping_ || !queue_.empty() || !spsc_.empty();
+                });
+                if (!spsc_.empty()) continue;
                 if (stopping_ && queue_.empty()) {
                     cv_flushed_.notify_all();
                     break;
                 }
+                if (queue_.empty()) continue;
                 item = std::move(queue_.front());
                 queue_.pop_front();
                 in_flight_ = true;
@@ -638,7 +721,7 @@ private:
             {
                 std::lock_guard<std::mutex> lk(mu_);
                 in_flight_ = false;
-                if (queue_.empty()) cv_flushed_.notify_all();
+                if (queue_.empty() && spsc_.empty()) cv_flushed_.notify_all();
             }
         }
     }
@@ -711,6 +794,7 @@ private:
     std::condition_variable cv_;
     std::condition_variable cv_flushed_;
     std::deque<DispatchItem> queue_;
+    SpscRingBuffer<LogRecord, 4096> spsc_;
     bool stopping_ = false;
     bool in_flight_ = false;
     uint64_t enqueued_seq_ = 0;
@@ -1181,6 +1265,105 @@ public:
         emit_with_caller(LogLevel::Fatal, msg, std::move(ex), std::nullopt, std::move(fields), loc);
     }
 
+    static void log_template(LogLevel level, const std::string& tmpl, std::vector<Field> fields = {},
+                             std::source_location loc = std::source_location::current()) {
+        if (!is_enabled(level)) return;
+        std::string rendered;
+        rendered.reserve(tmpl.size() + 32);
+        auto format_val = [](const Value& v) -> std::string {
+            return std::visit([](const auto& arg) -> std::string {
+                using T = std::decay_t<decltype(arg)>;
+                if constexpr (std::is_same_v<T, std::monostate>) return "null";
+                else if constexpr (std::is_same_v<T, bool>) return arg ? "true" : "false";
+                else if constexpr (std::is_same_v<T, int64_t>) return std::to_string(arg);
+                else if constexpr (std::is_same_v<T, double>) {
+                    std::ostringstream oss;
+                    oss << arg;
+                    return oss.str();
+                } else if constexpr (std::is_same_v<T, std::string>) return arg;
+                else if constexpr (std::is_same_v<T, QuantityValue>) {
+                    std::ostringstream oss;
+                    oss << arg.si_value << (arg.display_unit ? (" " + *arg.display_unit) : "");
+                    return oss.str();
+                } else return "";
+            }, v);
+        };
+        for (size_t i = 0; i < tmpl.size(); ++i) {
+            if (tmpl[i] == '{') {
+                if (i + 1 < tmpl.size() && tmpl[i + 1] == '{') {
+                    rendered.push_back('{');
+                    ++i;
+                    continue;
+                }
+                auto close = tmpl.find('}', i + 1);
+                if (close != std::string::npos) {
+                    std::string key = tmpl.substr(i + 1, close - i - 1);
+                    auto colon = key.find(':');
+                    if (colon != std::string::npos) key = key.substr(0, colon);
+                    bool found = false;
+                    for (const auto& [fk, fv] : fields) {
+                        if (fk == key) {
+                            rendered += format_val(fv);
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (!found) rendered.append(tmpl, i, close - i + 1);
+                    i = close;
+                    continue;
+                }
+            } else if (tmpl[i] == '}' && i + 1 < tmpl.size() && tmpl[i + 1] == '}') {
+                rendered.push_back('}');
+                ++i;
+                continue;
+            }
+            rendered.push_back(tmpl[i]);
+        }
+        fields.emplace_back("MessageTemplate", Value(tmpl));
+        emit_with_caller(level, rendered, std::nullopt, std::nullopt, std::move(fields), loc);
+    }
+
+    static bool apply_remote_filter_json(const std::string& json_body) {
+        auto extract_json_string = [&](const char* key) -> std::optional<std::string> {
+            std::string pattern = std::string("\"") + key + "\"";
+            auto pos = json_body.find(pattern);
+            if (pos == std::string::npos) return std::nullopt;
+            pos += pattern.size();
+            while (pos < json_body.size() && (json_body[pos] == ' ' || json_body[pos] == '\t' || json_body[pos] == '\r' || json_body[pos] == '\n' || json_body[pos] == ':')) ++pos;
+            if (pos >= json_body.size() || json_body[pos] != '"') return std::nullopt;
+            ++pos;
+            std::string out;
+            while (pos < json_body.size()) {
+                char c = json_body[pos++];
+                if (c == '\\' && pos < json_body.size()) {
+                    char esc = json_body[pos++];
+                    if (esc == 'n') out.push_back('\n');
+                    else if (esc == 'r') out.push_back('\r');
+                    else if (esc == 't') out.push_back('\t');
+                    else out.push_back(esc);
+                } else if (c == '"') {
+                    return out;
+                } else {
+                    out.push_back(c);
+                }
+            }
+            return std::nullopt;
+        };
+        if (auto spec = extract_json_string("effectiveFilterSpec")) {
+            set_filter_spec(*spec);
+            return true;
+        }
+        if (auto spec = extract_json_string("defaultFilterSpec")) {
+            set_filter_spec(*spec);
+            return true;
+        }
+        if (auto spec = extract_json_string("filterSpec")) {
+            set_filter_spec(*spec);
+            return true;
+        }
+        return false;
+    }
+
     template <typename Fn>
     static auto catch_call(Fn&& fn,
                            const std::string& context_msg = "Unhandled exception caught",
@@ -1405,14 +1588,20 @@ private:
             s.fn(rec);
         }
         if (has_dispatcher) {
-            detail::DispatchItem item;
-            item.json = detail::serialize_record(rec);
-            if (cfg.console_enabled && cfg.console_pretty) {
-                item.pretty = detail::format_pretty_console(rec, cfg.console_colorize);
-            }
             auto& st = detail::global_state();
             std::lock_guard<std::mutex> lk(st.mu);
-            if (st.dispatcher) st.dispatcher->enqueue(std::move(item));
+            if (st.dispatcher) {
+                if (cfg.deferred_async) {
+                    st.dispatcher->enqueue_deferred(rec);
+                } else {
+                    detail::DispatchItem item;
+                    item.json = detail::serialize_record(rec);
+                    if (cfg.console_enabled && cfg.console_pretty) {
+                        item.pretty = detail::format_pretty_console(rec, cfg.console_colorize);
+                    }
+                    st.dispatcher->enqueue(std::move(item));
+                }
+            }
         }
     }
 };

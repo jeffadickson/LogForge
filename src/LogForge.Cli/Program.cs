@@ -2,8 +2,10 @@ using System.Diagnostics;
 using System.Net;
 using LogForge.Core.Artifacts;
 using LogForge.Core.Demo;
+using LogForge.Core.Security;
 using LogForge.Host;
 using LogForge.Host.Logging;
+using LogForge.Host.Mcp;
 using LogForge.StaticLogger;
 using LogForge.Tui;
 using Microsoft.Extensions.Logging;
@@ -27,6 +29,7 @@ public static class Program
         {
             "web" => await RunWebAsync(rest).ConfigureAwait(false),
             "tui" => await RunTuiAsync(rest).ConfigureAwait(false),
+            "mcp" => await RunMcpAsync(rest).ConfigureAwait(false),
             "demo" => await RunDemoClientAsync(rest).ConfigureAwait(false),
             "embedded-sample" => await RunEmbeddedSampleAsync(rest).ConfigureAwait(false),
             _ => UnknownCommand(cmd)
@@ -49,12 +52,18 @@ public static class Program
               web [--port 5177] [--tcp-port 4560] [--udp-port 4561] [--otlp-grpc-port 0]
                   [--bind 127.0.0.1] [--api-token <secret>] [--cors-origin <origin>] [--allow-insecure-remote]
                   [--tls-cert <pfx>] [--tls-password <pw>] [--artifact-root <dir>] [--strict-artifacts]
-                  [--data-dir <walDir>] [--max-line-bytes 1048576] [--max-connections 128]
+                  [--data-dir <walDir>] [--compress-wal] [--tail-sample]
+                  [--redact-secrets] [--redact-mode erase|mask|hmac] [--redact-field <pattern>] [--redact-key <secret>]
+                  [--max-line-bytes 1048576] [--max-connections 128]
                   [--file <path>] [--demo] [--open]
-                  Start standalone web viewer with hardened TCP/UDP/HTTP/OTLP/Prometheus endpoints.
+                  Start standalone web viewer with hardened TCP/UDP/HTTP/OTLP/Prometheus/MCP endpoints.
 
-              tui [--tcp-port 4560] [--udp-port 4561] [--web-port 0] [--data-dir <walDir>] [--file <path>] [--demo]
+              tui [--tcp-port 4560] [--udp-port 4561] [--web-port 0] [--data-dir <walDir>]
+                  [--redact-secrets] [--redact-mode erase|mask|hmac] [--file <path>] [--demo]
                   Start interactive ANSI terminal viewer.
+
+              mcp [--data-dir <walDir>] [--file <path>] [--tcp-port 0] [--udp-port 0] [--demo]
+                  Start built-in zero-dependency MCP JSON-RPC 2.0 server over stdio for AI coding agents.
 
               demo [--host 127.0.0.1] [--tcp-port 4560] [--http-url <url>] [--count 12]
                   Send structured C# StaticLogger events + PNG/Playwright artifacts to a running LogForge collector.
@@ -96,6 +105,9 @@ public static class Program
             o.TcpPort = tcpPort > 0 ? tcpPort : null;
             o.UdpPort = udpPort > 0 ? udpPort : null;
             o.DataDir = dataDir;
+            o.CompressRotatedWalSegments = HasFlag(args, "--compress-wal");
+            o.TailSamplingEnabled = HasFlag(args, "--tail-sample");
+            ConfigureRedactionFromArgs(args, o.RedactionOptions);
             o.MaxTcpLineBytes = maxLineBytes;
             o.MaxTcpConnections = maxConns;
             o.EmitDemoData = demo;
@@ -150,6 +162,9 @@ public static class Program
             o.TcpPort = tcpPort > 0 ? tcpPort : null;
             o.UdpPort = udpPort > 0 ? udpPort : null;
             o.DataDir = dataDir;
+            o.CompressRotatedWalSegments = HasFlag(args, "--compress-wal");
+            o.TailSamplingEnabled = HasFlag(args, "--tail-sample");
+            ConfigureRedactionFromArgs(args, o.RedactionOptions);
             o.EmitDemoData = demo;
             o.TailFiles.AddRange(files);
         }, cts.Token).ConfigureAwait(false);
@@ -157,6 +172,60 @@ public static class Program
         var banner = $"TCP:{forge.TcpPort?.ToString() ?? "-"} UDP:{forge.UdpPort?.ToString() ?? "-"}";
         LogForgeTuiApp.Run(forge.Store, forge.FilterStore, new TuiOptions { StatusBanner = banner }, cts.Token);
         return 0;
+    }
+
+    private static async Task<int> RunMcpAsync(string[] args)
+    {
+        int tcpPort = ParseInt(args, "--tcp-port", 0);
+        int udpPort = ParseInt(args, "--udp-port", 0);
+        string? dataDir = ParseStringOrNull(args, "--data-dir");
+        bool demo = HasFlag(args, "--demo");
+        var files = GetAll(args, "--file");
+        var artifactRoots = GetAll(args, "--artifact-root");
+        bool strictArtifacts = HasFlag(args, "--strict-artifacts");
+
+        using var cts = new CancellationTokenSource();
+        Console.CancelKeyPress += (_, e) => { e.Cancel = true; cts.Cancel(); };
+
+        await using var forge = await LogForgeEmbedded.StartAsync(o =>
+        {
+            o.WebPort = null;
+            o.TcpPort = tcpPort > 0 ? tcpPort : null;
+            o.UdpPort = udpPort > 0 ? udpPort : null;
+            o.DataDir = dataDir;
+            o.AttachStaticLogger = false;
+            o.EmitDemoData = demo;
+            o.TailFiles.AddRange(files);
+            ConfigureRedactionFromArgs(args, o.RedactionOptions);
+        }, cts.Token).ConfigureAwait(false);
+
+        var policy = new ArtifactPolicy { RequireAllowedRoots = strictArtifacts };
+        policy.AllowedRoots.AddRange(artifactRoots);
+        var server = new LogForgeMcpServer(forge.Store, policy);
+        using var stdin = Console.OpenStandardInput();
+        using var stdout = Console.OpenStandardOutput();
+        await server.RunStdioAsync(stdin, stdout, cts.Token).ConfigureAwait(false);
+        return 0;
+    }
+
+    private static void ConfigureRedactionFromArgs(string[] args, RedactionOptions opts)
+    {
+        var extraFields = GetAll(args, "--redact-field");
+        var modeRaw = ParseStringOrNull(args, "--redact-mode");
+        var key = ParseStringOrNull(args, "--redact-key");
+        if (HasFlag(args, "--redact-secrets") || extraFields.Count > 0 || !string.IsNullOrWhiteSpace(modeRaw))
+            opts.Enabled = true;
+        if (!string.IsNullOrWhiteSpace(modeRaw))
+        {
+            opts.Mode = modeRaw.Trim().ToLowerInvariant() switch
+            {
+                "mask" => RedactionMode.Mask,
+                "hmac" or "hmachash" => RedactionMode.HmacHash,
+                _ => RedactionMode.Erase
+            };
+        }
+        if (!string.IsNullOrWhiteSpace(key)) opts.HmacKey = key;
+        foreach (var f in extraFields) opts.FieldPatterns.Add(f);
     }
 
     private static Task<int> RunDemoClientAsync(string[] args)

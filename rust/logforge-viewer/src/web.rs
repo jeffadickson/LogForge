@@ -11,9 +11,13 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use crate::alerts::{AlertEngine, AlertRule, AnnotationStore, ColorRule, RemoteLevelControlStore};
+use crate::analyze::{analyze_bubbleup, build_waterfall, diff_runs, execute_pipe_query, mine_patterns};
 use crate::artifacts::{open_artifact_with_policy, ArtifactPolicy, ArtifactValidationError};
+use crate::bundle::export_incident_bundle;
 use crate::demo::emit_demo_burst;
 use crate::json::{parse_json, JsonValue};
+use crate::mcp::McpServer;
 use crate::model::{now_utc_iso_and_ms, LogArtifact, LogSeverity};
 use crate::otlp_proto::parse_otlp_protobuf;
 use crate::protocol::{parse_otlp_json, parse_payload};
@@ -25,7 +29,7 @@ use crate::store::LogEventStore;
 
 const INDEX_HTML: &str = include_str!("ui/index.html");
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct WebServerOptions {
     pub api_token: Option<String>,
     pub cors_allowed_origins: Vec<String>,
@@ -33,6 +37,21 @@ pub struct WebServerOptions {
     pub max_body_bytes: usize,
     pub max_connections: usize,
     pub artifact_policy: ArtifactPolicy,
+    pub alerts: Option<Arc<AlertEngine>>,
+    pub annotations: Option<Arc<AnnotationStore>>,
+    pub level_control: Option<Arc<RemoteLevelControlStore>>,
+}
+
+impl std::fmt::Debug for WebServerOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WebServerOptions")
+            .field("api_token", &self.api_token.as_ref().map(|_| "***"))
+            .field("cors_allowed_origins", &self.cors_allowed_origins)
+            .field("allow_insecure_remote", &self.allow_insecure_remote)
+            .field("max_body_bytes", &self.max_body_bytes)
+            .field("max_connections", &self.max_connections)
+            .finish()
+    }
 }
 
 impl Default for WebServerOptions {
@@ -44,6 +63,9 @@ impl Default for WebServerOptions {
             max_body_bytes: 16 * 1024 * 1024,
             max_connections: 256,
             artifact_policy: ArtifactPolicy::default(),
+            alerts: None,
+            annotations: None,
+            level_control: None,
         }
     }
 }
@@ -113,7 +135,23 @@ impl WebServer {
         let url_c = url.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_c = Arc::clone(&stop);
-        let opts = Arc::new(options);
+        let mut opts_val = options;
+        let alerts_arc = opts_val
+            .alerts
+            .take()
+            .or_else(|| store.alerts())
+            .unwrap_or_else(|| Arc::new(AlertEngine::new()));
+        if store.alerts().is_none() {
+            store.set_alerts(Some(Arc::clone(&alerts_arc)));
+        }
+        opts_val.alerts = Some(alerts_arc);
+        if opts_val.annotations.is_none() {
+            opts_val.annotations = Some(Arc::new(AnnotationStore::new(None)));
+        }
+        if opts_val.level_control.is_none() {
+            opts_val.level_control = Some(Arc::new(RemoteLevelControlStore::new()));
+        }
+        let opts = Arc::new(opts_val);
         let active_conns = Arc::new(AtomicUsize::new(0));
         let max_conns = opts.max_connections.max(1);
 
@@ -382,7 +420,11 @@ fn handle_http_conn(
             continue;
         }
 
-        let is_protected = path.starts_with("/api/") || path == "/v1/logs" || path == "/metrics";
+        let is_protected = path.starts_with("/api/")
+            || path.starts_with("/ingest/")
+            || path == "/mcp"
+            || path == "/v1/logs"
+            || path == "/metrics";
         if let Some(ref expected) = options.api_token {
             if !expected.trim().is_empty() && is_protected {
                 let candidate = extract_token(
@@ -408,7 +450,7 @@ fn handle_http_conn(
         }
 
         if method == "GET" && path == "/api/stream" {
-            serve_sse(&mut writer, &store, &query, &stop, &cors_hdr);
+            serve_sse(&mut writer, &store, options.alerts.as_deref(), &query, &stop, &cors_hdr);
             return;
         }
 
@@ -679,6 +721,237 @@ fn handle_http_conn(
                 let _ = writer.write_all(ndjson.as_bytes());
                 let _ = writer.flush();
             }
+            ("GET", "/api/export/bundle") => {
+                let filter = build_filter(&query);
+                let snap = store.snapshot();
+                let res = export_incident_bundle(
+                    &snap,
+                    Some(&filter),
+                    &options.artifact_policy,
+                    options.annotations.as_deref(),
+                    "Rust",
+                );
+                let conn_str = if want_close { "close" } else { "keep-alive" };
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nContent-Disposition: attachment; filename=\"logforge-incident.lfpack\"\r\n{cors_hdr}Connection: {conn_str}\r\nContent-Length: {}\r\n\r\n",
+                    res.zip_bytes.len()
+                );
+                let _ = writer.write_all(header.as_bytes());
+                let _ = writer.write_all(&res.zip_bytes);
+                let _ = writer.flush();
+            }
+            ("POST", "/ingest/clef") => {
+                let events = parse_payload(&body_str);
+                if events.is_empty() {
+                    store.inc_dropped_parse_errors();
+                    write_error_ext(&mut writer, 400, "Bad Request", "Could not parse CLEF payload.", &cors_hdr, want_close);
+                } else {
+                    let added = store.append_batch(events);
+                    let mut obj = BTreeMap::new();
+                    obj.insert("ingested".into(), JsonValue::Int(added.len() as i64));
+                    obj.insert("latestSeq".into(), JsonValue::Int(store.latest_sequence_id() as i64));
+                    write_json_ext(&mut writer, 200, "OK", &JsonValue::Object(obj), &cors_hdr, want_close);
+                }
+            }
+            ("POST", "/api/analyze/bubbleup") => {
+                let mut aq: Option<String> = None;
+                let mut bq: Option<String> = None;
+                if let Ok(v) = parse_json(&body_str) {
+                    aq = v.get_ci("anomalyQuery").and_then(|x| x.as_str()).filter(|s| !s.trim().is_empty()).map(|s| s.to_string());
+                    bq = v.get_ci("baselineQuery").and_then(|x| x.as_str()).filter(|s| !s.trim().is_empty()).map(|s| s.to_string());
+                }
+                let af = aq.map(|q| LogFilter { search_query: Some(q), ..LogFilter::default() });
+                let bf = bq.map(|q| LogFilter { search_query: Some(q), ..LogFilter::default() });
+                let report = analyze_bubbleup(&store.snapshot(), af.as_ref(), bf.as_ref(), 12);
+                write_json_ext(&mut writer, 200, "OK", &report, &cors_hdr, want_close);
+            }
+            ("GET", "/api/analyze/waterfall") => {
+                let run_id = query.get("runId").map(|s| s.as_str()).filter(|s| !s.trim().is_empty());
+                let trace_id = query.get("traceId").map(|s| s.as_str()).filter(|s| !s.trim().is_empty());
+                let report = build_waterfall(&store.snapshot(), run_id, trace_id);
+                write_json_ext(&mut writer, 200, "OK", &report, &cors_hdr, want_close);
+            }
+            ("GET", "/api/analyze/run-diff") => {
+                let baseline = query.get("baseline").map(|s| s.trim()).unwrap_or("");
+                let target = query.get("target").map(|s| s.trim()).unwrap_or("");
+                if baseline.is_empty() || target.is_empty() {
+                    write_error_ext(&mut writer, 400, "Bad Request", "Both 'baseline' and 'target' runId params are required.", &cors_hdr, want_close);
+                } else {
+                    let report = diff_runs(&store.snapshot(), baseline, target);
+                    write_json_ext(&mut writer, 200, "OK", &report, &cors_hdr, want_close);
+                }
+            }
+            ("POST", "/api/analyze/pipe") => {
+                let pipe_q = parse_json(&body_str)
+                    .ok()
+                    .and_then(|v| v.get_ci("query").and_then(|x| x.as_str()).map(|s| s.to_string()))
+                    .unwrap_or_default();
+                let res = execute_pipe_query(&store.snapshot(), &pipe_q, None);
+                write_json_ext(&mut writer, 200, "OK", &res, &cors_hdr, want_close);
+            }
+            ("GET", "/api/analyze/patterns") => {
+                let filter = build_filter(&query);
+                let max_p = query.get("max").and_then(|s| s.parse::<usize>().ok()).filter(|&n| n > 0).unwrap_or(100).min(500);
+                let filtered = filter_events(&store.snapshot(), &filter);
+                let patterns = mine_patterns(&filtered, max_p);
+                write_json_ext(&mut writer, 200, "OK", &patterns, &cors_hdr, want_close);
+            }
+            ("GET", "/api/alerts") => {
+                let rules = options.alerts.as_ref().map(|a| a.get_rules()).unwrap_or_default();
+                let arr = JsonValue::Array(rules.iter().map(|r| r.to_json_value()).collect());
+                write_json_ext(&mut writer, 200, "OK", &arr, &cors_hdr, want_close);
+            }
+            ("POST", "/api/alerts") => {
+                let Some(ref alerts) = options.alerts else {
+                    write_error_ext(&mut writer, 500, "Error", "Alert engine unavailable.", &cors_hdr, want_close);
+                    continue;
+                };
+                match parse_json(&body_str).ok().and_then(|v| AlertRule::from_json_value(&v, alerts.next_rule_seq())) {
+                    Some(rule) => {
+                        let saved = alerts.upsert_rule(rule);
+                        write_json_ext(&mut writer, 200, "OK", &saved.to_json_value(), &cors_hdr, want_close);
+                    }
+                    None => write_error_ext(&mut writer, 400, "Bad Request", "Alert rule 'name' is required.", &cors_hdr, want_close),
+                }
+            }
+            ("DELETE", p) if p.starts_with("/api/alerts/") => {
+                let id = url_decode(&p["/api/alerts/".len()..]);
+                let deleted = options.alerts.as_ref().map(|a| a.delete_rule(&id)).unwrap_or(false);
+                if deleted {
+                    let mut o = BTreeMap::new();
+                    o.insert("deleted".into(), JsonValue::Bool(true));
+                    write_json_ext(&mut writer, 200, "OK", &JsonValue::Object(o), &cors_hdr, want_close);
+                } else {
+                    write_error_ext(&mut writer, 404, "Not Found", "Alert rule not found.", &cors_hdr, want_close);
+                }
+            }
+            ("GET", "/api/alerts/history") => {
+                let limit = query.get("limit").and_then(|s| s.parse::<usize>().ok()).filter(|&n| n > 0).unwrap_or(100).min(500);
+                let hist = options.alerts.as_ref().map(|a| a.get_history(limit)).unwrap_or_default();
+                let arr = JsonValue::Array(hist.iter().map(|t| t.to_json_value()).collect());
+                write_json_ext(&mut writer, 200, "OK", &arr, &cors_hdr, want_close);
+            }
+            ("GET", "/api/annotations") => {
+                let list = options.annotations.as_ref().map(|a| a.get_annotations()).unwrap_or_default();
+                let arr = JsonValue::Array(list.iter().map(|x| x.to_json_value()).collect());
+                write_json_ext(&mut writer, 200, "OK", &arr, &cors_hdr, want_close);
+            }
+            ("POST", "/api/annotations") => {
+                let Some(ref anns) = options.annotations else {
+                    write_error_ext(&mut writer, 500, "Error", "Annotation store unavailable.", &cors_hdr, want_close);
+                    continue;
+                };
+                match parse_json(&body_str).ok() {
+                    Some(v) => {
+                        let seq = v.get_ci("sequenceId").and_then(|x| x.as_i64()).unwrap_or(0);
+                        if seq <= 0 {
+                            write_error_ext(&mut writer, 400, "Bad Request", "Valid 'sequenceId' is required.", &cors_hdr, want_close);
+                        } else {
+                            let bm = v.get_ci("bookmarked").and_then(|x| x.as_bool()).unwrap_or(false);
+                            let note = v.get_ci("note").and_then(|x| x.as_str()).map(|s| s.to_string());
+                            let saved = anns.upsert_annotation(seq as u64, bm, note);
+                            write_json_ext(&mut writer, 200, "OK", &saved.to_json_value(), &cors_hdr, want_close);
+                        }
+                    }
+                    None => write_error_ext(&mut writer, 400, "Bad Request", "Invalid JSON.", &cors_hdr, want_close),
+                }
+            }
+            ("DELETE", p) if p.starts_with("/api/annotations/") => {
+                let seq = p["/api/annotations/".len()..].parse::<u64>().unwrap_or(0);
+                let deleted = options.annotations.as_ref().map(|a| a.delete_annotation(seq)).unwrap_or(false);
+                if deleted {
+                    let mut o = BTreeMap::new();
+                    o.insert("deleted".into(), JsonValue::Bool(true));
+                    write_json_ext(&mut writer, 200, "OK", &JsonValue::Object(o), &cors_hdr, want_close);
+                } else {
+                    write_error_ext(&mut writer, 404, "Not Found", "Annotation not found.", &cors_hdr, want_close);
+                }
+            }
+            ("GET", "/api/color-rules") => {
+                let list = options.annotations.as_ref().map(|a| a.get_color_rules()).unwrap_or_default();
+                let arr = JsonValue::Array(list.iter().map(|x| x.to_json_value()).collect());
+                write_json_ext(&mut writer, 200, "OK", &arr, &cors_hdr, want_close);
+            }
+            ("POST", "/api/color-rules") => {
+                let Some(ref anns) = options.annotations else {
+                    write_error_ext(&mut writer, 500, "Error", "Annotation store unavailable.", &cors_hdr, want_close);
+                    continue;
+                };
+                match parse_json(&body_str).ok() {
+                    Some(v) => {
+                        let q = v.get_ci("query").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+                        if q.is_empty() {
+                            write_error_ext(&mut writer, 400, "Bad Request", "Color rule 'query' is required.", &cors_hdr, want_close);
+                        } else {
+                            let id = v.get_ci("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                            let name = v.get_ci("name").and_then(|x| x.as_str()).unwrap_or(&q).to_string();
+                            let color_hex = v.get_ci("colorHex").and_then(|x| x.as_str()).unwrap_or("#38bdf8").to_string();
+                            let saved = anns.upsert_color_rule(ColorRule { id, name, query: q, color_hex });
+                            write_json_ext(&mut writer, 200, "OK", &saved.to_json_value(), &cors_hdr, want_close);
+                        }
+                    }
+                    None => write_error_ext(&mut writer, 400, "Bad Request", "Invalid JSON.", &cors_hdr, want_close),
+                }
+            }
+            ("DELETE", p) if p.starts_with("/api/color-rules/") => {
+                let id = url_decode(&p["/api/color-rules/".len()..]);
+                let deleted = options.annotations.as_ref().map(|a| a.delete_color_rule(&id)).unwrap_or(false);
+                if deleted {
+                    let mut o = BTreeMap::new();
+                    o.insert("deleted".into(), JsonValue::Bool(true));
+                    write_json_ext(&mut writer, 200, "OK", &JsonValue::Object(o), &cors_hdr, want_close);
+                } else {
+                    write_error_ext(&mut writer, 404, "Not Found", "Color rule not found.", &cors_hdr, want_close);
+                }
+            }
+            ("GET", "/api/control/levels") => {
+                let app = query.get("app").map(|s| s.as_str()).filter(|s| !s.trim().is_empty());
+                let snap = options
+                    .level_control
+                    .as_ref()
+                    .map(|lc| lc.snapshot_json(app))
+                    .unwrap_or(JsonValue::Object(BTreeMap::new()));
+                write_json_ext(&mut writer, 200, "OK", &snap, &cors_hdr, want_close);
+            }
+            ("POST", "/api/control/levels") => {
+                let Some(ref lc) = options.level_control else {
+                    write_error_ext(&mut writer, 500, "Error", "Level control unavailable.", &cors_hdr, want_close);
+                    continue;
+                };
+                let mut def_spec = None;
+                let mut app_specs: Option<BTreeMap<String, String>> = None;
+                if let Ok(v) = parse_json(&body_str) {
+                    def_spec = v.get_ci("defaultFilterSpec").and_then(|x| x.as_str()).map(|s| s.to_string());
+                    if let Some(obj) = v.get_ci("applicationSpecs").and_then(|x| x.as_object()) {
+                        let mut m = BTreeMap::new();
+                        for (k, val) in obj {
+                            if let Some(s) = val.as_str() {
+                                m.insert(k.clone(), s.to_string());
+                            }
+                        }
+                        app_specs = Some(m);
+                    }
+                }
+                let updated = lc.update(def_spec, app_specs);
+                write_json_ext(&mut writer, 200, "OK", &updated, &cors_hdr, want_close);
+            }
+            ("POST", "/mcp") => {
+                let mcp = McpServer::new(Arc::clone(&store), options.artifact_policy.clone());
+                let resp = mcp.handle_json_rpc(&body_str);
+                if resp.is_empty() {
+                    write_response_ext(&mut writer, 204, "No Content", "text/plain", b"", &cors_hdr, want_close);
+                } else {
+                    write_response_ext(
+                        &mut writer,
+                        200,
+                        "OK",
+                        "application/json; charset=utf-8",
+                        resp.as_bytes(),
+                        &cors_hdr,
+                        want_close,
+                    );
+                }
+            }
             _ => write_error_ext(&mut writer, 404, "Not Found", "Unknown endpoint.", &cors_hdr, want_close),
         }
 
@@ -736,6 +1009,7 @@ impl<'a> Drop for SseGuard<'a> {
 fn serve_sse(
     writer: &mut TcpStream,
     store: &LogEventStore,
+    alerts: Option<&AlertEngine>,
     query: &BTreeMap<String, String>,
     stop: &Arc<AtomicBool>,
     cors_hdr: &str,
@@ -752,6 +1026,7 @@ fn serve_sse(
 
     let mut last_seq = query.get("afterSeq").and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
     let rx = store.subscribe();
+    let alert_rx = alerts.map(|a| a.subscribe());
     if last_seq > 0 {
         for evt in store.events_after(last_seq, None) {
             let frame = format!("id: {}\ndata: {}\n\n", evt.sequence_id, evt.to_ndjson_line());
@@ -763,9 +1038,19 @@ fn serve_sse(
         let _ = writer.flush();
     }
 
+    let mut idle_ticks = 0u32;
     while !stop.load(Ordering::Relaxed) {
-        match rx.recv_timeout(Duration::from_secs(5)) {
+        if let Some(ref arx) = alert_rx {
+            while let Ok(trig) = arx.try_recv() {
+                let frame = format!("event: alert\ndata: {}\n\n", trig.to_json_value().to_json_string());
+                if writer.write_all(frame.as_bytes()).is_err() || writer.flush().is_err() {
+                    return;
+                }
+            }
+        }
+        match rx.recv_timeout(Duration::from_millis(250)) {
             Ok(evt) => {
+                idle_ticks = 0;
                 if evt.sequence_id <= last_seq {
                     continue;
                 }
@@ -776,8 +1061,12 @@ fn serve_sse(
                 }
             }
             Err(RecvTimeoutError::Timeout) => {
-                if writer.write_all(b": keepalive\n\n").is_err() || writer.flush().is_err() {
-                    break;
+                idle_ticks += 1;
+                if idle_ticks >= 20 {
+                    idle_ticks = 0;
+                    if writer.write_all(b": keepalive\n\n").is_err() || writer.flush().is_err() {
+                        break;
+                    }
                 }
             }
             Err(RecvTimeoutError::Disconnected) => break,

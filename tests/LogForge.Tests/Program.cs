@@ -1,5 +1,6 @@
 using System.Collections.ObjectModel;
 using System.Diagnostics;
+using System.IO.Compression;
 using System.Net;
 using System.Net.Http;
 using System.Net.Http.Json;
@@ -8,6 +9,7 @@ using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
+using LogForge.Core.Analytics;
 using LogForge.Core.Artifacts;
 using LogForge.Core.Bridges;
 using LogForge.Core.Demo;
@@ -15,10 +17,12 @@ using LogForge.Core.Ingestion;
 using LogForge.Core.Models;
 using LogForge.Core.Protocol;
 using LogForge.Core.Query;
+using LogForge.Core.Security;
 using LogForge.Core.Storage;
 using LogForge.Core.Units;
 using LogForge.Host;
 using LogForge.Host.Logging;
+using LogForge.Host.Mcp;
 using LogForge.Host.Web;
 using LogForge.SharpUnits;
 using LogForge.StaticLogger;
@@ -74,7 +78,14 @@ public static class Program
             ("WebServer_Tls_Https_And_PrometheusMetrics", TestWebTlsAndPrometheusAsync),
             ("OtlpProtobuf_Http_And_Grpc_Export", TestOtlpProtobufAndGrpcAsync),
             ("CSharp_StaticLogger_Loguru_Backtrace_Sampling_Redaction", TestStaticLoggerFlagshipFeaturesAsync),
-            ("CSharp_StaticLogger_FileRetention_And_Gzip", TestStaticLoggerFileRetentionGzipAsync)
+            ("CSharp_StaticLogger_FileRetention_And_Gzip", TestStaticLoggerFileRetentionGzipAsync),
+            ("V2_RedactionPipeline_EraseMaskHmacAndSecrets", TestV2RedactionPipelineAsync),
+            ("V2_UniversalIngestion_ClefLogfmtSyslogAndGzipTailer", TestV2UniversalIngestionAsync),
+            ("V2_DiskWalStore_CompressedIndexedAndTailSampling", TestV2DiskWalIndexedTailSampleAsync),
+            ("V2_Analytics_BubbleUpWaterfallPipeAndDrainPatterns", TestV2AnalyticsSuiteAsync),
+            ("V2_Alerts_Annotations_LevelControl_And_IncidentBundle", TestV2AlertsAnnotationsAndBundleAsync),
+            ("V2_WebServer_Routes_Auth_And_McpServer", TestV2WebRoutesAndMcpAsync),
+            ("V2_CSharpSdk_FastWriterTemplatesHmacAndRemoteControl", TestV2CSharpSdkFeaturesAsync)
         };
 
         int failed = 0;
@@ -1153,5 +1164,482 @@ public static class Program
             if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
         }
         return Task.CompletedTask;
+    }
+
+    private static Task TestV2RedactionPipelineAsync()
+    {
+        var baseEvt = new LogEvent
+        {
+            TimestampUtc = DateTimeOffset.UtcNow,
+            Level = LogSeverity.Info,
+            Logger = "SecurityTest",
+            Machine = "M1",
+            Message = "Secret token ghp_1234567890abcdefghij123456 jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig12345 aws AKIA1234567890ABCDEF",
+            Properties = new Dictionary<string, object?>
+            {
+                ["password"] = "hunter2",
+                ["api_key"] = "key-xyz-9999",
+                ["safe"] = "visible"
+            }
+        };
+
+        var erase = new RedactionPipeline(new RedactionOptions { Enabled = true, Mode = RedactionMode.Erase });
+        var e1 = erase.Apply(baseEvt);
+        Assert(e1.Properties["password"]?.ToString() == "[REDACTED]", "Erase mode failed on password.");
+        Assert(e1.Properties["safe"]?.ToString() == "visible", "Erase mode should preserve non-sensitive property.");
+        Assert(!e1.Message.Contains("ghp_1234567890") && !e1.Message.Contains("eyJhbGci") && !e1.Message.Contains("AKIA1234567890"),
+            $"Secret scanner missed token in message: {e1.Message}");
+
+        var mask = new RedactionPipeline(new RedactionOptions { Enabled = true, Mode = RedactionMode.Mask });
+        var e2 = mask.Apply(baseEvt);
+        var maskedApi = e2.Properties["api_key"]?.ToString() ?? "";
+        Assert(maskedApi.Contains("***") && maskedApi.EndsWith("9999", StringComparison.Ordinal), $"Mask failed: {maskedApi}");
+
+        var hmac = new RedactionPipeline(new RedactionOptions { Enabled = true, Mode = RedactionMode.HmacHash, HmacKey = "cs-hmac-key" });
+        var e3a = hmac.Apply(baseEvt);
+        var e3b = hmac.Apply(baseEvt);
+        var h1 = e3a.Properties["password"]?.ToString() ?? "";
+        var h2 = e3b.Properties["password"]?.ToString() ?? "";
+        Assert(h1.StartsWith("hmac:", StringComparison.Ordinal) && h1 == h2, $"HmacHash deterministic check failed: {h1}");
+        return Task.CompletedTask;
+    }
+
+    private static async Task TestV2UniversalIngestionAsync()
+    {
+        var clef = """{"@t":"2026-01-01T00:00:00Z","@mt":"Order {Id} failed","@l":"Error","@tr":"abc123","@sp":"def456","Id":42}""";
+        Assert(LogEventSerializer.TryParsePayload(clef, out var clefEvts) && clefEvts.Count == 1, "CLEF parse failed.");
+        Assert(clefEvts[0].Level == LogSeverity.Error && clefEvts[0].Message == "Order 42 failed", "CLEF template render failed.");
+        Assert(clefEvts[0].Properties["TraceId"]?.ToString() == "abc123" && clefEvts[0].Properties["SpanId"]?.ToString() == "def456",
+            "CLEF @tr/@sp mapping failed.");
+
+        var logfmt = """ts=2026-01-01T00:00:00Z level=warn logger=DiskMon msg="disk slow" latency_ms=150""";
+        Assert(LogEventSerializer.TryParsePayload(logfmt, out var lfEvts) && lfEvts.Count == 1, "logfmt parse failed.");
+        Assert(lfEvts[0].Level == LogSeverity.Warn && lfEvts[0].Message == "disk slow" && lfEvts[0].Logger == "DiskMon",
+            "logfmt field mapping failed.");
+
+        var rfc5424 = "<131>1 2026-01-01T00:00:00Z dbhost pg 123 - - Connection pool exhausted";
+        Assert(LogEventSerializer.TryParsePayload(rfc5424, out var s5424) && s5424.Count == 1, "RFC 5424 syslog parse failed.");
+        Assert(s5424[0].Level == LogSeverity.Error && s5424[0].Machine == "dbhost" && s5424[0].Logger == "pg",
+            "RFC 5424 field mapping failed.");
+
+        var rfc3164 = "<36>Jan  1 00:00:00 edgebox sshd[99]: Failed password";
+        Assert(LogEventSerializer.TryParsePayload(rfc3164, out var s3164) && s3164.Count == 1, "RFC 3164 syslog parse failed.");
+        Assert(s3164[0].Machine == "edgebox" && s3164[0].Message.Contains("Failed password"), "RFC 3164 mapping failed.");
+
+        // Gzip tailer test
+        var dir = Path.Combine(Path.GetTempPath(), $"lf-gz-tail-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(dir);
+        try
+        {
+            var gzPath = Path.Combine(dir, "app.ndjson.gz");
+            await using (var fs = File.Create(gzPath))
+            await using (var gz = new GZipStream(fs, CompressionLevel.Fastest))
+            await using (var sw = new StreamWriter(gz, new UTF8Encoding(false)))
+            {
+                await sw.WriteLineAsync("""{"timestampUtc":"2026-01-01T00:00:01Z","level":"Info","logger":"Gz","message":"gz-line-1"}""");
+                await sw.WriteLineAsync("""{"timestampUtc":"2026-01-01T00:00:02Z","level":"Error","logger":"Gz","message":"gz-line-2"}""");
+            }
+
+            var store = new LogEventStore(100);
+            await using var tailer = new NdjsonFileTailer(store, gzPath, TimeSpan.FromMilliseconds(30));
+            tailer.Start();
+            var swWait = Stopwatch.StartNew();
+            while (store.Count < 2 && swWait.ElapsedMilliseconds < 2500)
+                await Task.Delay(30);
+            Assert(store.Count == 2 && store.GetSnapshot().Any(e => e.Message == "gz-line-2"), "NdjsonFileTailer .gz ingestion failed.");
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    private static Task TestV2DiskWalIndexedTailSampleAsync()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), $"lf-wal-v2-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(dir);
+        try
+        {
+            using var wal = new DiskWalStore(new DiskWalOptions
+            {
+                DataDir = dir,
+                MaxSegmentBytes = 1024,
+                MaxSegments = 16,
+                CompressRotatedSegments = true,
+                EnableSegmentIndex = true,
+                TailSamplingEnabled = false,
+                TailHealthySampleRate = 5
+            });
+
+            var baseTs = DateTimeOffset.UtcNow;
+            var batch = new List<LogEvent>();
+            for (int i = 0; i < 36; i++)
+            {
+                bool isErr = i == 17;
+                batch.Add(new LogEvent
+                {
+                    SequenceId = i + 1,
+                    TimestampUtc = baseTs.AddMilliseconds(i * 10),
+                    Level = isErr ? LogSeverity.Error : LogSeverity.Debug,
+                    Logger = "WalWorker",
+                    RunId = isErr ? "run-err" : "run-healthy",
+                    Message = isErr
+                        ? "cs_wal_needle_crash happened"
+                        : $"healthy debug wal padding payload {i:000} " + new string('P', 60)
+                });
+            }
+            wal.AppendBatch(batch);
+
+            Assert(wal.GetSegmentIndexes().Count >= 1, "Expected WAL segment indexes.");
+            Assert(Directory.GetFiles(dir, "*.idx.json").Length >= 1, "Expected .idx.json sidecar files.");
+            Assert(Directory.GetFiles(dir, "*.ndjson.gz").Length >= 1, "Expected compressed .ndjson.gz rotated segment.");
+
+            var hits = wal.QueryIndexed(new LogFilter { SearchQuery = "cs_wal_needle_crash" }, 50);
+            Assert(hits.Count == 1 && hits[0].Level == LogSeverity.Error, $"QueryIndexed expected 1 hit, got {hits.Count}.");
+
+            int beforeCount = wal.ReplayAll().Count;
+            int removed = wal.CompactWithTailSampling();
+            var after = wal.ReplayAll();
+            Assert(removed > 0 && after.Count < beforeCount, "CompactWithTailSampling should reduce healthy Debug volume.");
+            Assert(after.Any(e => e.Level == LogSeverity.Error && e.Message.Contains("cs_wal_needle_crash")),
+                "Error event must survive tail-sampling compaction.");
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        }
+        return Task.CompletedTask;
+    }
+
+    private static Task TestV2AnalyticsSuiteAsync()
+    {
+        var baseTs = DateTimeOffset.Parse("2026-01-01T00:00:00Z");
+        var events = new List<LogEvent>();
+        for (int i = 0; i < 8; i++)
+        {
+            events.Add(new LogEvent
+            {
+                SequenceId = i + 1,
+                TimestampUtc = baseTs.AddMilliseconds(i * 100),
+                Level = LogSeverity.Info,
+                Machine = "WIN-01",
+                Logger = "Pipeline",
+                RunId = "run-a",
+                Stage = i < 4 ? "Fetch" : "Encode",
+                ElapsedMs = i == 7 ? 50.0 : 20.0,
+                Message = $"User {100 + i} processed",
+                Properties = new Dictionary<string, object?>
+                {
+                    ["Codec"] = "h264",
+                    ["Distance"] = new Dictionary<string, object?> { ["kind"] = "Length", ["siValue"] = 100.0 + i, ["displayUnit"] = "m" }
+                }
+            });
+        }
+        for (int i = 0; i < 6; i++)
+        {
+            bool isErr = i >= 2;
+            events.Add(new LogEvent
+            {
+                SequenceId = 20 + i,
+                TimestampUtc = baseTs.AddSeconds(5).AddMilliseconds(i * 200),
+                Level = isErr ? LogSeverity.Error : LogSeverity.Info,
+                Machine = "WIN-02",
+                Logger = "Pipeline",
+                RunId = "run-b",
+                Stage = "Encode",
+                ElapsedMs = isErr ? 250.0 : 40.0,
+                Message = $"User {200 + i} failed on gpu",
+                Properties = new Dictionary<string, object?>
+                {
+                    ["Codec"] = "av1",
+                    ["Distance"] = new Dictionary<string, object?> { ["kind"] = "Length", ["siValue"] = 500.0 + i, ["displayUnit"] = "m" }
+                }
+            });
+        }
+
+        // BubbleUp
+        var bu = BubbleUpAnalyzer.Analyze(events, null);
+        Assert(bu.SelectionCount == 4 && bu.BaselineCount >= 8, "BubbleUp counts mismatch.");
+        Assert(bu.Dimensions.Any(d => d.Field.Equals("Codec", StringComparison.OrdinalIgnoreCase)), "BubbleUp missed Codec divergence.");
+
+        // Waterfall & DiffRuns
+        var wf = WaterfallAnalyzer.BuildWaterfall(events, "run-a");
+        Assert(wf.RunId == "run-a" && wf.Bars.Count > 0, "Waterfall bars missing.");
+        var diff = WaterfallAnalyzer.DiffRuns(events, "run-a", "run-b");
+        Assert(diff.Stages.Any(s => s.Stage == "Encode" && s.Status == "NewError"), "DiffRuns did not flag Encode regression.");
+
+        // PipeQueryEngine
+        var stats = PipeQueryEngine.Execute(events, "level>=Info | stats count(), avg(Distance) as avgDist by Logger | sort count desc | limit 5");
+        Assert(stats.ChartHint == "bar" && stats.Rows.Count == 1 && Convert.ToInt32(stats.Rows[0]["count"]) == 14, "Pipe stats failed.");
+        Assert(Convert.ToDouble(stats.Rows[0]["avgDist"]) > 150.0, "Pipe SharpUnits siValue avg failed.");
+
+        var timeSeries = PipeQueryEngine.Execute(events, "| stats count() by time(1s) | where count>=1");
+        Assert(timeSeries.ChartHint == "line" && timeSeries.TimeBucketMs == 1000 && timeSeries.Rows.Count >= 2, "Pipe time() bucket query failed.");
+
+        var top = PipeQueryEngine.Execute(events, "| top 2 Machine");
+        Assert(top.Rows.Count == 2, "Pipe top query failed.");
+
+        // DrainPatternMiner
+        var pats = DrainPatternMiner.Mine(events, 20);
+        Assert(pats.Count > 0 && pats.Any(p => p.Template.Contains("<*>")) && pats.Any(p => p.IsNew), "Drain pattern mining failed.");
+        return Task.CompletedTask;
+    }
+
+    private static async Task TestV2AlertsAnnotationsAndBundleAsync()
+    {
+        // Minimal TCP webhook listener to verify non-blocking HTTP POST webhook without HttpListener ACL issues
+        using var webhookListener = new TcpListener(IPAddress.Loopback, 0);
+        webhookListener.Start();
+        int whPort = ((IPEndPoint)webhookListener.LocalEndpoint).Port;
+        string? receivedWebhook = null;
+        var whDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                using var client = await webhookListener.AcceptTcpClientAsync().ConfigureAwait(false);
+                using var stream = client.GetStream();
+                using var sr = new StreamReader(stream, Encoding.UTF8, leaveOpen: true);
+                int contentLen = 0;
+                while (true)
+                {
+                    var line = await sr.ReadLineAsync().ConfigureAwait(false);
+                    if (string.IsNullOrEmpty(line)) break;
+                    if (line.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase))
+                        int.TryParse(line["Content-Length:".Length..].Trim(), out contentLen);
+                }
+                if (contentLen > 0)
+                {
+                    var buf = new char[contentLen];
+                    int read = 0;
+                    while (read < contentLen)
+                        read += await sr.ReadAsync(buf.AsMemory(read, contentLen - read)).ConfigureAwait(false);
+                    receivedWebhook = new string(buf);
+                }
+                var resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"u8.ToArray();
+                await stream.WriteAsync(resp).ConfigureAwait(false);
+            }
+            catch { }
+            finally { whDone.TrySetResult(); }
+        });
+
+        var alerts = new AlertEngine();
+        alerts.UpsertRule(new AlertRule
+        {
+            Id = "err-rule",
+            Name = "ErrorSpike",
+            Query = "level>=error",
+            ThresholdCount = 1,
+            WindowSeconds = 60,
+            CooldownSeconds = 60,
+            WebhookUrl = $"http://127.0.0.1:{whPort}/hook"
+        });
+
+        var now = DateTimeOffset.UtcNow;
+        var errEvt = new LogEvent { SequenceId = 1, TimestampUtc = now, Level = LogSeverity.Error, Logger = "Api", Message = "Boom 1" };
+        var errEvt2 = new LogEvent { SequenceId = 2, TimestampUtc = now.AddSeconds(1), Level = LogSeverity.Error, Logger = "Api", Message = "Boom 2" };
+        Assert(alerts.Evaluate(errEvt).Count == 1, "First matching event should trigger alert.");
+        Assert(alerts.Evaluate(errEvt2).Count == 0, "Cooldown should suppress immediate second alert.");
+        await Task.WhenAny(whDone.Task, Task.Delay(3000));
+        Assert(!string.IsNullOrEmpty(receivedWebhook) && receivedWebhook.Contains("ErrorSpike"), $"Webhook payload missing: {receivedWebhook}");
+
+        // Annotations & RemoteLevelControl
+        var anns = new AnnotationStore();
+        anns.UpsertAnnotation(1, true, "check stack");
+        anns.UpsertColorRule(new ColorRule("", "WarnRow", "level>=warn", "#ffcc00"));
+        Assert(anns.GetAnnotations().Count == 1 && anns.GetColorRules().Count == 1, "AnnotationStore failed.");
+
+        var lc = new RemoteLevelControlStore();
+        lc.Update("warn", new Dictionary<string, string> { ["WorkerA"] = "debug" });
+        Assert(lc.ResolveForApplication("WorkerA") == "debug" && lc.ResolveForApplication("Other") == "warn", "RemoteLevelControlStore failed.");
+
+        // Incident Bundle Exporter (.lfpack ZIP + ArtifactPolicy)
+        var dir = Path.Combine(Path.GetTempPath(), $"lf-bnd-{Guid.NewGuid():N}");
+        var outsidePath = Path.Combine(Path.GetTempPath(), $"lf-outside-{Guid.NewGuid():N}.png");
+        Directory.CreateDirectory(dir);
+        try
+        {
+            var insidePath = Path.Combine(dir, "inside.png");
+            await File.WriteAllBytesAsync(insidePath, "\x89PNG\r\n\x1a\n"u8.ToArray());
+            await File.WriteAllBytesAsync(outsidePath, "\x89PNG\r\n\x1a\n"u8.ToArray());
+
+            var policy = new ArtifactPolicy { RequireAllowedRoots = true };
+            policy.AllowedRoots.Add(dir);
+
+            var evt = new LogEvent
+            {
+                SequenceId = 1,
+                TimestampUtc = now,
+                Level = LogSeverity.Error,
+                Logger = "Media",
+                Message = "Export test",
+                Artifacts = new LogArtifact[]
+                {
+                    new LogArtifact(LogArtifact.KindScreenshot, insidePath, "Inside"),
+                    new LogArtifact(LogArtifact.KindScreenshot, outsidePath, "Outside")
+                }
+            };
+
+            using var ms = new MemoryStream();
+            var res = IncidentBundleExporter.ExportToStream(ms, new[] { evt }, null, policy, anns);
+            Assert(res.EventCount == 1 && res.BundledArtifacts == 1 && res.Warnings.Count >= 1,
+                $"Expected 1 bundled artifact + outside warning, got bundled={res.BundledArtifacts}, warnings={res.Warnings.Count}.");
+
+            ms.Position = 0;
+            using var zip = new ZipArchive(ms, ZipArchiveMode.Read);
+            Assert(zip.GetEntry("manifest.json") is not null && zip.GetEntry("events.ndjson") is not null, "Bundle missing manifest/events.");
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+            if (File.Exists(outsidePath)) File.Delete(outsidePath);
+        }
+    }
+
+    private static async Task TestV2WebRoutesAndMcpAsync()
+    {
+        await using var forge = await LogForgeEmbedded.StartAsync(opts =>
+        {
+            opts.WebPort = 0;
+            opts.TcpPort = null;
+            opts.UdpPort = null;
+            opts.AttachStaticLogger = false;
+            opts.WebOptions.ApiToken = "cs-v2-tok";
+        });
+        using var http = new HttpClient { BaseAddress = new Uri(forge.WebUrl!) };
+
+        // Auth guard check
+        var unauthMcp = await http.PostAsJsonAsync("/mcp", new { jsonrpc = "2.0", id = 1, method = "initialize" });
+        Assert(unauthMcp.StatusCode == HttpStatusCode.Unauthorized, "Expected 401 on unauthenticated /mcp.");
+        var unauthPat = await http.GetAsync("/api/analyze/patterns");
+        Assert(unauthPat.StatusCode == HttpStatusCode.Unauthorized, "Expected 401 on unauthenticated /api/analyze/patterns.");
+
+        http.DefaultRequestHeaders.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", "cs-v2-tok");
+
+        // Alert rule + CLEF ingest + alert history
+        var alResp = await http.PostAsJsonAsync("/api/alerts", new { name = "CsErrRule", query = "level>=error", thresholdCount = 1, windowSeconds = 60, cooldownSeconds = 1 });
+        alResp.EnsureSuccessStatusCode();
+
+        var clefResp = await http.PostAsync("/ingest/clef", new StringContent(
+            """{"@t":"2026-01-01T00:00:00Z","@mt":"Job {Id} failed","@l":"Error","@tr":"t1","@sp":"s1","Id":77}""",
+            Encoding.UTF8, "application/json"));
+        clefResp.EnsureSuccessStatusCode();
+
+        forge.Store.Append(new LogEvent
+        {
+            TimestampUtc = DateTimeOffset.UtcNow,
+            Level = LogSeverity.Info,
+            Logger = "StageRunner",
+            RunId = "run-cs-1",
+            Stage = "Render",
+            ElapsedMs = 35.0,
+            Message = "Job 88 finished"
+        });
+
+        var histArr = await http.GetFromJsonAsync<JsonElement>("/api/alerts/history");
+        Assert(histArr.GetArrayLength() >= 1, "Alert history should record fired rule.");
+
+        // Annotations & ColorRules
+        (await http.PostAsJsonAsync("/api/annotations", new { sequenceId = 1, bookmarked = true, note = "triage" })).EnsureSuccessStatusCode();
+        (await http.PostAsJsonAsync("/api/color-rules", new { name = "ErrHex", query = "level>=error", colorHex = "#ff4444" })).EnsureSuccessStatusCode();
+        var anns = await http.GetFromJsonAsync<JsonElement>("/api/annotations");
+        Assert(anns.GetArrayLength() >= 1, "GET /api/annotations empty.");
+
+        // Remote level control
+        (await http.PostAsJsonAsync("/api/control/levels", new { defaultFilterSpec = "warn,Job=trace" })).EnsureSuccessStatusCode();
+        var lcJson = await http.GetFromJsonAsync<JsonElement>("/api/control/levels");
+        Assert(lcJson.GetProperty("effectiveFilterSpec").GetString() == "warn,Job=trace", "GET /api/control/levels mismatch.");
+
+        // Analytics routes
+        var wfJson = await http.GetFromJsonAsync<JsonElement>("/api/analyze/waterfall");
+        Assert(wfJson.GetProperty("bars").GetArrayLength() >= 1, "GET /api/analyze/waterfall missing bars.");
+        var pipeResp = await http.PostAsJsonAsync("/api/analyze/pipe", new { query = "| stats count() by Level" });
+        pipeResp.EnsureSuccessStatusCode();
+        var patJson = await http.GetFromJsonAsync<JsonElement>("/api/analyze/patterns");
+        Assert(patJson.GetArrayLength() >= 1, "GET /api/analyze/patterns empty.");
+
+        // Bundle route
+        var bndBytes = await http.GetByteArrayAsync("/api/export/bundle");
+        Assert(bndBytes.Length > 4 && bndBytes[0] == (byte)'P' && bndBytes[1] == (byte)'K', "Bundle route did not return ZIP.");
+
+        // MCP HTTP: tools/list -> 8 tools, tools/call
+        var mcpList = await http.PostAsJsonAsync("/mcp", new { jsonrpc = "2.0", id = 2, method = "tools/list" });
+        var mcpListDoc = await mcpList.Content.ReadFromJsonAsync<JsonElement>();
+        Assert(mcpListDoc.GetProperty("result").GetProperty("tools").GetArrayLength() == 8, "Expected 8 MCP tools.");
+
+        var mcpCall = await http.PostAsJsonAsync("/mcp", new
+        {
+            jsonrpc = "2.0",
+            id = 3,
+            method = "tools/call",
+            @params = new { name = "query_logs", arguments = new { query = "failed", limit = 10 } }
+        });
+        var mcpCallDoc = await mcpCall.Content.ReadFromJsonAsync<JsonElement>();
+        Assert(mcpCallDoc.GetProperty("result").TryGetProperty("content", out _), "MCP tools/call result missing content.");
+
+        // MCP stdio transport check
+        var mcpServer = new LogForgeMcpServer(forge.Store);
+        var inBytes = Encoding.UTF8.GetBytes("""{"jsonrpc":"2.0","id":10,"method":"ping"}""" + "\n");
+        using var inStream = new MemoryStream(inBytes);
+        using var outStream = new MemoryStream();
+        await mcpServer.RunStdioAsync(inStream, outStream);
+        var stdioOut = Encoding.UTF8.GetString(outStream.ToArray());
+        Assert(stdioOut.Contains("\"ok\":true"), $"MCP stdio output unexpected: {stdioOut}");
+    }
+
+    private static async Task TestV2CSharpSdkFeaturesAsync()
+    {
+        await using var forge = await LogForgeEmbedded.StartAsync(opts =>
+        {
+            opts.WebPort = 0;
+            opts.TcpPort = null;
+            opts.UdpPort = null;
+            opts.AttachStaticLogger = false;
+        });
+        using var http = new HttpClient { BaseAddress = new Uri(forge.WebUrl!) };
+        (await http.PostAsJsonAsync("/api/control/levels", new { defaultFilterSpec = "warn,Templated=info" })).EnsureSuccessStatusCode();
+
+        Log.ClearSinks();
+        var records = new List<StaticLogRecord>();
+        Log.AddSink(r => { lock (records) records.Add(r); });
+        Log.Configure(c =>
+        {
+            c.Application = "CsSdkV2";
+            c.MinimumLevel = StaticLogLevel.Trace;
+            c.RedactEnabled = true;
+            c.RedactMode = StaticRedactionMode.HmacHash;
+            c.RedactHmacKey = "sdk-v2-hmac";
+        });
+
+        Log.InfoTemplate("Processed item {ItemId} for {User}", ("ItemId", 99), ("User", "alice"), ("password", "secret-val"));
+        Log.WarnTemplate("Slow op {Ms}ms", ("Ms", 123));
+
+        lock (records)
+        {
+            Assert(records.Count == 2, $"Expected 2 templated records, got {records.Count}.");
+            Assert(records[0].Message == "Processed item 99 for alice", $"Rendered template mismatch: {records[0].Message}");
+            Assert(records[0].Properties["MessageTemplate"]?.ToString() == "Processed item {ItemId} for {User}", "MessageTemplate property missing.");
+            var h = records[0].Properties["password"]?.ToString() ?? "";
+            Assert(h.StartsWith("hmac:", StringComparison.Ordinal), $"C# SDK HmacHash redaction failed: {h}");
+
+            var fastJson = Utf8FastJsonWriter.SerializeToNdjsonLine(records[0]);
+            using var doc = JsonDocument.Parse(fastJson);
+            Assert(doc.RootElement.GetProperty("message").GetString() == "Processed item 99 for alice", "Utf8FastJsonWriter message mismatch.");
+        }
+
+        // Remote level control polling
+        var controlUrl = $"{forge.WebUrl!.TrimEnd('/')}/api/control/levels";
+        Log.EnableRemoteLevelControl(controlUrl, TimeSpan.FromMilliseconds(50), application: "Templated");
+        var sw = Stopwatch.StartNew();
+        while (!Log.IsEnabled(StaticLogLevel.Info) || Log.IsEnabled(StaticLogLevel.Debug))
+        {
+            if (sw.ElapsedMilliseconds > 2500) break;
+            await Task.Delay(40);
+        }
+        Log.DisableRemoteLevelControl();
+        Assert(!Log.IsEnabled(StaticLogLevel.Debug) && Log.IsEnabled(StaticLogLevel.Info), "Remote level control did not apply 'Templated=info'.");
+
+        Log.ClearSinks();
+        Log.Shutdown();
     }
 }

@@ -1,7 +1,10 @@
 <UserControl x:Class="LogForge.Desktop.Controls.LogViewerControl"
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-             Background="#0B1120" Foreground="#E2E8F0">
+             Background="#0B1120" Foreground="#E2E8F0"
+             UseLayoutRounding="True"
+             TextOptions.TextFormattingMode="Display"
+             TextOptions.TextRenderingMode="ClearType">
     <UserControl.Resources>
         <Style TargetType="Button">
             <Setter Property="Background" Value="#172033"/>
@@ -50,9 +53,12 @@
                 <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
                     <ToggleButton x:Name="FollowToggle" Content="Follow: ON" IsChecked="True" Checked="OnFollowChanged" Unchecked="OnFollowChanged"/>
                     <ToggleButton x:Name="PauseToggle" Content="Pause" Checked="OnPauseChanged" Unchecked="OnPauseChanged"/>
+                    <Button x:Name="BtnDeltaMode" Content="Time: UTC" Click="OnDeltaModeClick" ToolTip="Cycle Clock / Delta Prev / Delta Anchor"/>
+                    <Button Content="Bookmark" Click="OnToggleBookmarkClick"/>
                     <Button Content="Emit Demo" Click="OnDemoClick"/>
                     <Button Content="Open File" Click="OnOpenFileClick"/>
                     <Button Content="Export NDJSON" Click="OnExportClick"/>
+                    <Button Content="Export .lfpack" Click="OnExportBundleClick"/>
                     <Button Content="Clear" Click="OnClearClick" Foreground="#FCA5A5"/>
                 </StackPanel>
             </DockPanel>
@@ -145,7 +151,26 @@
                           HeadersVisibility="Column" SelectionMode="Single"
                           EnableRowVirtualization="True" EnableColumnVirtualization="True"
                           VirtualizingStackPanel.IsVirtualizing="True"
+                          VirtualizingPanel.VirtualizationMode="Recycling"
+                          VirtualizingPanel.ScrollUnit="Pixel"
                           SelectionChanged="OnEventSelectionChanged">
+                    <DataGrid.RowStyle>
+                        <Style TargetType="DataGridRow">
+                            <Setter Property="Background" Value="{Binding RowHighlightBrush}"/>
+                        </Style>
+                    </DataGrid.RowStyle>
+                    <DataGrid.ContextMenu>
+                        <ContextMenu>
+                            <MenuItem Header="Filter by RunId" Click="OnCtxFilterRunClick"/>
+                            <MenuItem Header="Filter by Stage" Click="OnCtxFilterStageClick"/>
+                            <MenuItem Header="Exclude Logger" Click="OnCtxExcludeLoggerClick"/>
+                            <Separator/>
+                            <MenuItem Header="Toggle Bookmark" Click="OnToggleBookmarkClick"/>
+                            <MenuItem Header="Set as Δanchor" Click="OnCtxSetAnchorClick"/>
+                            <Separator/>
+                            <MenuItem Header="Copy Message" Click="OnCtxCopyMessageClick"/>
+                        </ContextMenu>
+                    </DataGrid.ContextMenu>
                     <DataGrid.ColumnHeaderStyle>
                         <Style TargetType="DataGridColumnHeader">
                             <Setter Property="Background" Value="#0F172A"/>
@@ -189,6 +214,11 @@
                             </Grid.ColumnDefinitions>
                             <DockPanel Grid.Column="0" Margin="8">
                                 <TextBlock DockPanel.Dock="Top" Text="MESSAGE &amp; EXCEPTION" FontSize="11" FontWeight="Bold" Foreground="#94A3B8" Margin="0,0,0,4"/>
+                                <DockPanel DockPanel.Dock="Bottom" Margin="0,6,0,0">
+                                    <TextBlock Text="Note:" Foreground="#94A3B8" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                                    <Button DockPanel.Dock="Right" Content="Save Note" Click="OnSaveNoteClick"/>
+                                    <TextBox x:Name="EventNoteBox" Background="#090E1A" Foreground="#E2E8F0" BorderBrush="#263248" Padding="5,2" Margin="0,0,4,0"/>
+                                </DockPanel>
                                 <TextBox x:Name="InspectorMessage" IsReadOnly="True" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto"
                                          Background="#090E1A" Foreground="#E2E8F0" BorderBrush="#1E293B" FontFamily="Consolas" Padding="6"/>
                             </DockPanel>
@@ -234,6 +264,249 @@
                             <TextBox x:Name="RawJsonBox" IsReadOnly="True" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto"
                                      Background="#090E1A" Foreground="#E2E8F0" BorderBrush="#1E293B" FontFamily="Consolas" Padding="6"/>
                         </DockPanel>
+                    </TabItem>
+                    <TabItem Header="Waterfall &amp; Diff">
+                        <Grid Background="#111827" Margin="8">
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="*"/>
+                            </Grid.RowDefinitions>
+                            <DockPanel Grid.Row="0" Margin="0,0,0,6">
+                                <TextBlock x:Name="WaterfallSummaryText" Text="Select a RunId or emit events to view stage waterfall."
+                                           Foreground="#7DD3FC" FontFamily="Consolas" VerticalAlignment="Center" Margin="0,0,10,0"/>
+                                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                                    <TextBlock Text="Base:" Foreground="#94A3B8" VerticalAlignment="Center" Margin="4,0"/>
+                                    <ComboBox x:Name="DiffBaselineCombo" Width="130" Margin="2,0"/>
+                                    <TextBlock Text="Target:" Foreground="#94A3B8" VerticalAlignment="Center" Margin="4,0"/>
+                                    <ComboBox x:Name="DiffTargetCombo" Width="130" Margin="2,0"/>
+                                    <Button Content="Diff Runs" Click="OnRunDiffClick"/>
+                                </StackPanel>
+                            </DockPanel>
+                            <Grid Grid.Row="1">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="1.2*"/>
+                                    <ColumnDefinition Width="6"/>
+                                    <ColumnDefinition Width="1*"/>
+                                </Grid.ColumnDefinitions>
+                                <DataGrid x:Name="WaterfallGrid" Grid.Column="0" AutoGenerateColumns="False" IsReadOnly="True"
+                                          Background="#090E1A" Foreground="#E2E8F0" RowBackground="#090E1A" AlternatingRowBackground="#0F172A"
+                                          HeadersVisibility="Column" GridLinesVisibility="Horizontal" HorizontalGridLinesBrush="#1E293B">
+                                    <DataGrid.Columns>
+                                        <DataGridTextColumn Header="Stage" Binding="{Binding Stage}" Width="140"/>
+                                        <DataGridTextColumn Header="Offset (ms)" Binding="{Binding StartOffsetMs}" Width="85"/>
+                                        <DataGridTextColumn Header="Duration (ms)" Binding="{Binding DurationMs}" Width="95"/>
+                                        <DataGridTextColumn Header="Events" Binding="{Binding EventCount}" Width="60"/>
+                                        <DataGridTextColumn Header="Errors" Binding="{Binding ErrorCount}" Width="60"/>
+                                        <DataGridTextColumn Header="Logger" Binding="{Binding Logger}" Width="*"/>
+                                    </DataGrid.Columns>
+                                </DataGrid>
+                                <GridSplitter Grid.Column="1" Width="6" HorizontalAlignment="Stretch" Background="#1E293B"/>
+                                <DockPanel Grid.Column="2">
+                                    <TextBlock x:Name="RunDiffSummaryText" DockPanel.Dock="Top" Text="Run-vs-Run Diff (select two runs &amp; click Diff Runs)"
+                                               Foreground="#94A3B8" FontFamily="Consolas" FontSize="11" Margin="0,0,0,4"/>
+                                    <DataGrid x:Name="RunDiffGrid" AutoGenerateColumns="False" IsReadOnly="True"
+                                              Background="#090E1A" Foreground="#E2E8F0" RowBackground="#090E1A" AlternatingRowBackground="#0F172A"
+                                              HeadersVisibility="Column" GridLinesVisibility="Horizontal" HorizontalGridLinesBrush="#1E293B">
+                                        <DataGrid.Columns>
+                                            <DataGridTextColumn Header="Stage" Binding="{Binding Stage}" Width="110"/>
+                                            <DataGridTextColumn Header="Base ms" Binding="{Binding BaselineAvgMs, StringFormat=F1}" Width="65"/>
+                                            <DataGridTextColumn Header="Tgt ms" Binding="{Binding TargetAvgMs, StringFormat=F1}" Width="65"/>
+                                            <DataGridTextColumn Header="Delta ms" Binding="{Binding DeltaMs, StringFormat=+0.0;-0.0;0.0}" Width="70"/>
+                                            <DataGridTextColumn Header="Errs" Binding="{Binding TargetErrors}" Width="45"/>
+                                            <DataGridTextColumn Header="Status" Binding="{Binding Status}" Width="*"/>
+                                        </DataGrid.Columns>
+                                    </DataGrid>
+                                </DockPanel>
+                            </Grid>
+                        </Grid>
+                    </TabItem>
+                    <TabItem Header="Timeline">
+                        <Grid Background="#111827" Margin="8">
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="*"/>
+                                <RowDefinition Height="86"/>
+                            </Grid.RowDefinitions>
+                            <DockPanel Grid.Row="0" Margin="0,0,0,6">
+                                <TextBlock Text="Metric / SharpUnits:" Foreground="#94A3B8" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                                <ComboBox x:Name="TimelineMetricCombo" Width="180" SelectionChanged="OnTimelineMetricChanged"/>
+                                <Button Content="Refresh" Click="OnTimelineRefreshClick" Margin="6,0,0,0"/>
+                                <TextBlock x:Name="TimelineSummaryText" Text="Click plot points or filmstrip thumbnails to jump to event."
+                                           Foreground="#7DD3FC" FontFamily="Consolas" FontSize="11" VerticalAlignment="Center" Margin="12,0,0,0"/>
+                            </DockPanel>
+                            <Border Grid.Row="1" Background="#090E1A" BorderBrush="#1E293B" BorderThickness="1" CornerRadius="4">
+                                <Canvas x:Name="TimelineCanvas" ClipToBounds="True" SizeChanged="OnTimelineSizeChanged" MouseLeftButtonDown="OnTimelineCanvasClick"/>
+                            </Border>
+                            <ScrollViewer Grid.Row="2" HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled" Margin="0,6,0,0"
+                                          Background="#090E1A">
+                                <StackPanel x:Name="FilmstripPanel" Orientation="Horizontal" VerticalAlignment="Center" Margin="4"/>
+                            </ScrollViewer>
+                        </Grid>
+                    </TabItem>
+                    <TabItem Header="Patterns">
+                        <DockPanel Background="#111827" Margin="8">
+                            <DataGrid x:Name="PatternsGrid" AutoGenerateColumns="False" IsReadOnly="True"
+                                      Background="#090E1A" Foreground="#E2E8F0" RowBackground="#090E1A" AlternatingRowBackground="#0F172A"
+                                      HeadersVisibility="Column" GridLinesVisibility="Horizontal" HorizontalGridLinesBrush="#1E293B">
+                                <DataGrid.Columns>
+                                    <DataGridTextColumn Header="ID" Binding="{Binding PatternId}" Width="60"/>
+                                    <DataGridTextColumn Header="Count" Binding="{Binding Count}" Width="65"/>
+                                    <DataGridTextColumn Header="%" Binding="{Binding Percentage}" Width="60"/>
+                                    <DataGridTextColumn Header="Errors" Binding="{Binding ErrorCount}" Width="65"/>
+                                    <DataGridTextColumn Header="New" Binding="{Binding IsNew}" Width="55"/>
+                                    <DataGridTextColumn Header="Template" Binding="{Binding Template}" Width="*"/>
+                                </DataGrid.Columns>
+                            </DataGrid>
+                        </DockPanel>
+                    </TabItem>
+                    <TabItem Header="BubbleUp">
+                        <DockPanel Background="#111827" Margin="8">
+                            <DockPanel DockPanel.Dock="Top" Margin="0,0,0,6">
+                                <TextBlock Text="Anomaly Query:" Foreground="#94A3B8" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                                <Button DockPanel.Dock="Right" Content="Analyze BubbleUp" Click="OnBubbleUpAnalyzeClick"/>
+                                <TextBox x:Name="BubbleUpQueryBox" Text="level>=error" Background="#090E1A" Foreground="#E2E8F0"
+                                         BorderBrush="#263248" FontFamily="Consolas" Padding="6,3" Margin="0,0,6,0"/>
+                            </DockPanel>
+                            <TextBlock x:Name="BubbleUpSummaryText" DockPanel.Dock="Top" Text="Compares anomalous events against baseline across all fields &amp; properties."
+                                       Foreground="#7DD3FC" FontFamily="Consolas" FontSize="11" Margin="0,0,0,4"/>
+                            <DataGrid x:Name="BubbleUpGrid" AutoGenerateColumns="False" IsReadOnly="True"
+                                      Background="#090E1A" Foreground="#E2E8F0" RowBackground="#090E1A" AlternatingRowBackground="#0F172A"
+                                      HeadersVisibility="Column" GridLinesVisibility="Horizontal" HorizontalGridLinesBrush="#1E293B">
+                                <DataGrid.Columns>
+                                    <DataGridTextColumn Header="Field" Binding="{Binding Field}" Width="140"/>
+                                    <DataGridTextColumn Header="Value" Binding="{Binding Value}" Width="*"/>
+                                    <DataGridTextColumn Header="Sel %" Binding="{Binding SelectionPct, StringFormat=F1}" Width="68"/>
+                                    <DataGridTextColumn Header="Base %" Binding="{Binding BaselinePct, StringFormat=F1}" Width="68"/>
+                                    <DataGridTextColumn Header="Delta %" Binding="{Binding DeltaPct, StringFormat=+0.0;-0.0;0.0}" Width="76"/>
+                                    <DataGridTextColumn Header="Divergence" Binding="{Binding DivergenceScore, StringFormat=F3}" Width="88"/>
+                                </DataGrid.Columns>
+                            </DataGrid>
+                        </DockPanel>
+                    </TabItem>
+                    <TabItem Header="Analytics">
+                        <Grid Background="#111827" Margin="8">
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="*"/>
+                            </Grid.RowDefinitions>
+                            <DockPanel Grid.Row="0" Margin="0,0,0,4">
+                                <TextBlock Text="Pipe:" Foreground="#94A3B8" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                                    <Button Content="Run" Click="OnAnalyticsRunClick"/>
+                                    <Button Content="By Stage" Click="OnAnalyticsPresetStageClick"/>
+                                    <Button Content="Top Loggers" Click="OnAnalyticsPresetTopClick"/>
+                                    <Button Content="Errors/min" Click="OnAnalyticsPresetTimeClick"/>
+                                </StackPanel>
+                                <TextBox x:Name="AnalyticsQueryBox" Text="| stats count(), avg(ElapsedMs), p95(ElapsedMs) by Stage | sort count desc"
+                                         Background="#090E1A" Foreground="#E2E8F0" BorderBrush="#263248" FontFamily="Consolas" Padding="6,3" Margin="0,0,6,0"/>
+                            </DockPanel>
+                            <TextBlock x:Name="AnalyticsSummaryText" Grid.Row="1" Text="Seq/LogsQL-inspired pipe analytics with SharpUnits SI extraction."
+                                       Foreground="#7DD3FC" FontFamily="Consolas" FontSize="11" Margin="0,0,0,4"/>
+                            <Grid Grid.Row="2">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="1.2*"/>
+                                    <ColumnDefinition Width="6"/>
+                                    <ColumnDefinition Width="1*"/>
+                                </Grid.ColumnDefinitions>
+                                <DataGrid x:Name="AnalyticsGrid" Grid.Column="0" AutoGenerateColumns="True" IsReadOnly="True"
+                                          Background="#090E1A" Foreground="#E2E8F0" RowBackground="#090E1A" AlternatingRowBackground="#0F172A"
+                                          HeadersVisibility="Column" GridLinesVisibility="Horizontal" HorizontalGridLinesBrush="#1E293B"/>
+                                <GridSplitter Grid.Column="1" Width="6" HorizontalAlignment="Stretch" Background="#1E293B"/>
+                                <Border Grid.Column="2" Background="#090E1A" BorderBrush="#1E293B" BorderThickness="1" CornerRadius="4">
+                                    <Canvas x:Name="AnalyticsChartCanvas" ClipToBounds="True" SizeChanged="OnAnalyticsChartSizeChanged"/>
+                                </Border>
+                            </Grid>
+                        </Grid>
+                    </TabItem>
+                    <TabItem Header="Alerts &amp; Control">
+                        <Grid Background="#111827" Margin="8">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="1.2*"/>
+                                <ColumnDefinition Width="8"/>
+                                <ColumnDefinition Width="1*"/>
+                            </Grid.ColumnDefinitions>
+                            <Grid Grid.Column="0">
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto"/>
+                                    <RowDefinition Height="*"/>
+                                    <RowDefinition Height="*"/>
+                                </Grid.RowDefinitions>
+                                <WrapPanel Grid.Row="0" Margin="0,0,0,4">
+                                    <TextBox x:Name="AlertNameBox" Width="110" Text="Error Spike" Background="#090E1A" Foreground="#E2E8F0" BorderBrush="#263248" Padding="4,2" Margin="0,0,4,0" ToolTip="Rule Name"/>
+                                    <TextBox x:Name="AlertQueryBox" Width="115" Text="level>=error" Background="#090E1A" Foreground="#E2E8F0" BorderBrush="#263248" FontFamily="Consolas" Padding="4,2" Margin="0,0,4,0" ToolTip="Alert Query"/>
+                                    <TextBox x:Name="AlertThreshBox" Width="40" Text="3" Background="#090E1A" Foreground="#E2E8F0" BorderBrush="#263248" Padding="4,2" Margin="0,0,4,0" ToolTip="Threshold Count"/>
+                                    <TextBox x:Name="AlertWebhookBox" Width="120" Text="" Background="#090E1A" Foreground="#E2E8F0" BorderBrush="#263248" Padding="4,2" Margin="0,0,4,0" ToolTip="Optional Webhook URL"/>
+                                    <Button Content="Add Rule" Click="OnAddAlertRuleClick"/>
+                                    <Button Content="Delete" Click="OnDeleteAlertRuleClick"/>
+                                </WrapPanel>
+                                <DataGrid x:Name="AlertRulesGrid" Grid.Row="1" AutoGenerateColumns="False" IsReadOnly="True" Margin="0,0,0,4"
+                                          Background="#090E1A" Foreground="#E2E8F0" RowBackground="#090E1A" AlternatingRowBackground="#0F172A"
+                                          HeadersVisibility="Column" GridLinesVisibility="Horizontal" HorizontalGridLinesBrush="#1E293B">
+                                    <DataGrid.Columns>
+                                        <DataGridTextColumn Header="Rule" Binding="{Binding Name}" Width="120"/>
+                                        <DataGridTextColumn Header="Query" Binding="{Binding Query}" Width="*"/>
+                                        <DataGridTextColumn Header="Thr" Binding="{Binding ThresholdCount}" Width="45"/>
+                                        <DataGridTextColumn Header="Win(s)" Binding="{Binding WindowSeconds}" Width="55"/>
+                                    </DataGrid.Columns>
+                                </DataGrid>
+                                <DataGrid x:Name="AlertHistoryGrid" Grid.Row="2" AutoGenerateColumns="False" IsReadOnly="True"
+                                          Background="#090E1A" Foreground="#FCA5A5" RowBackground="#090E1A" AlternatingRowBackground="#0F172A"
+                                          HeadersVisibility="Column" GridLinesVisibility="Horizontal" HorizontalGridLinesBrush="#1E293B">
+                                    <DataGrid.Columns>
+                                        <DataGridTextColumn Header="Time" Binding="{Binding TriggeredUtc, StringFormat=HH:mm:ss}" Width="70"/>
+                                        <DataGridTextColumn Header="Rule" Binding="{Binding RuleName}" Width="110"/>
+                                        <DataGridTextColumn Header="Count" Binding="{Binding MatchCount}" Width="50"/>
+                                        <DataGridTextColumn Header="Message" Binding="{Binding Message}" Width="*"/>
+                                    </DataGrid.Columns>
+                                </DataGrid>
+                            </Grid>
+                            <GridSplitter Grid.Column="1" Width="8" HorizontalAlignment="Stretch" Background="#1E293B"/>
+                            <DockPanel Grid.Column="2">
+                                <TextBlock DockPanel.Dock="Top" Text="REMOTE LEVEL CONTROL (LOGFORGE_FILTER)" FontSize="11" FontWeight="Bold" Foreground="#94A3B8" Margin="0,0,0,4"/>
+                                <StackPanel DockPanel.Dock="Top" Margin="0,0,0,6">
+                                    <DockPanel Margin="0,0,0,4">
+                                        <TextBlock Text="Default:" Foreground="#94A3B8" Width="56" VerticalAlignment="Center"/>
+                                        <TextBox x:Name="RemoteDefaultSpecBox" Text="info" Background="#090E1A" Foreground="#E2E8F0" BorderBrush="#263248" FontFamily="Consolas" Padding="4,2"/>
+                                    </DockPanel>
+                                    <DockPanel Margin="0,0,0,4">
+                                        <TextBlock Text="App:" Foreground="#94A3B8" Width="56" VerticalAlignment="Center"/>
+                                        <TextBox x:Name="RemoteAppNameBox" Width="105" Text="" Background="#090E1A" Foreground="#E2E8F0" BorderBrush="#263248" Padding="4,2" Margin="0,0,4,0" ToolTip="Application name"/>
+                                        <TextBox x:Name="RemoteAppSpecBox" Text="debug" Background="#090E1A" Foreground="#E2E8F0" BorderBrush="#263248" FontFamily="Consolas" Padding="4,2" ToolTip="LOGFORGE_FILTER spec"/>
+                                    </DockPanel>
+                                    <StackPanel Orientation="Horizontal">
+                                        <Button Content="Apply Level Control" Click="OnApplyRemoteLevelClick"/>
+                                        <Button Content="Refresh" Click="OnRefreshAlertsControlClick"/>
+                                        <TextBlock x:Name="RemoteVersionText" Text="v1" Foreground="#7DD3FC" FontFamily="Consolas" VerticalAlignment="Center" Margin="8,0,0,0"/>
+                                    </StackPanel>
+                                </StackPanel>
+                                <DataGrid x:Name="RemoteSpecsGrid" AutoGenerateColumns="False" IsReadOnly="True" MaxHeight="90" DockPanel.Dock="Top" Margin="0,0,0,6"
+                                          Background="#090E1A" Foreground="#E2E8F0" RowBackground="#090E1A" AlternatingRowBackground="#0F172A"
+                                          HeadersVisibility="Column" GridLinesVisibility="Horizontal" HorizontalGridLinesBrush="#1E293B">
+                                    <DataGrid.Columns>
+                                        <DataGridTextColumn Header="Application" Binding="{Binding Key}" Width="130"/>
+                                        <DataGridTextColumn Header="Filter Spec" Binding="{Binding Value}" Width="*"/>
+                                    </DataGrid.Columns>
+                                </DataGrid>
+                                <TextBlock DockPanel.Dock="Top" Text="CUSTOM ROW COLOR RULES" FontSize="11" FontWeight="Bold" Foreground="#94A3B8" Margin="0,2,0,4"/>
+                                <WrapPanel DockPanel.Dock="Top" Margin="0,0,0,4">
+                                    <TextBox x:Name="ColorRuleNameBox" Width="85" Text="Slow" Background="#090E1A" Foreground="#E2E8F0" BorderBrush="#263248" Padding="4,2" Margin="0,0,4,0"/>
+                                    <TextBox x:Name="ColorRuleQueryBox" Width="115" Text="ElapsedMs>500" Background="#090E1A" Foreground="#E2E8F0" BorderBrush="#263248" FontFamily="Consolas" Padding="4,2" Margin="0,0,4,0"/>
+                                    <TextBox x:Name="ColorRuleHexBox" Width="68" Text="#3B1D2E" Background="#090E1A" Foreground="#E2E8F0" BorderBrush="#263248" FontFamily="Consolas" Padding="4,2" Margin="0,0,4,0"/>
+                                    <Button Content="Add" Click="OnAddColorRuleClick"/>
+                                    <Button Content="Del" Click="OnDeleteColorRuleClick"/>
+                                </WrapPanel>
+                                <DataGrid x:Name="ColorRulesGrid" AutoGenerateColumns="False" IsReadOnly="True"
+                                          Background="#090E1A" Foreground="#E2E8F0" RowBackground="#090E1A" AlternatingRowBackground="#0F172A"
+                                          HeadersVisibility="Column" GridLinesVisibility="Horizontal" HorizontalGridLinesBrush="#1E293B">
+                                    <DataGrid.Columns>
+                                        <DataGridTextColumn Header="Name" Binding="{Binding Name}" Width="90"/>
+                                        <DataGridTextColumn Header="Query" Binding="{Binding Query}" Width="*"/>
+                                        <DataGridTextColumn Header="Color" Binding="{Binding ColorHex}" Width="75"/>
+                                    </DataGrid.Columns>
+                                </DataGrid>
+                            </DockPanel>
+                        </Grid>
                     </TabItem>
                 </TabControl>
             </Grid>

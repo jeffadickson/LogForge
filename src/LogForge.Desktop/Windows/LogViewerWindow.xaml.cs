@@ -1,4 +1,5 @@
 using System.Windows;
+using LogForge.Core.Analytics;
 using LogForge.Core.Query;
 using LogForge.Core.Storage;
 
@@ -12,12 +13,19 @@ public partial class LogViewerWindow : Window
         Closed += (_, _) => ViewerControl.Detach();
     }
 
-    public LogViewerWindow(LogEventStore store, SavedFilterStore? filterStore = null, string? title = null, string? endpointsSummary = null)
+    public LogViewerWindow(
+        LogEventStore store,
+        SavedFilterStore? filterStore = null,
+        string? title = null,
+        string? endpointsSummary = null,
+        AlertEngine? alertEngine = null,
+        AnnotationStore? annotationStore = null,
+        RemoteLevelControlStore? levelControlStore = null)
         : this()
     {
         if (!string.IsNullOrWhiteSpace(title))
             Title = title;
-        ViewerControl.Attach(store, filterStore ?? new SavedFilterStore(), endpointsSummary);
+        ViewerControl.Attach(store, filterStore ?? new SavedFilterStore(), endpointsSummary, alertEngine, annotationStore, levelControlStore);
     }
 
     /// <summary>
@@ -27,9 +35,12 @@ public partial class LogViewerWindow : Window
         LogEventStore store,
         SavedFilterStore? filterStore = null,
         string? title = null,
-        string? endpointsSummary = null)
+        string? endpointsSummary = null,
+        AlertEngine? alertEngine = null,
+        AnnotationStore? annotationStore = null,
+        RemoteLevelControlStore? levelControlStore = null)
     {
-        var win = new LogViewerWindow(store, filterStore, title, endpointsSummary);
+        var win = new LogViewerWindow(store, filterStore, title, endpointsSummary, alertEngine, annotationStore, levelControlStore);
         win.Show();
         return win;
     }

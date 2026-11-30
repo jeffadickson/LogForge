@@ -1,3 +1,4 @@
+using System.IO.Compression;
 using System.Text;
 using LogForge.Core.Protocol;
 using LogForge.Core.Storage;
@@ -5,8 +6,8 @@ using LogForge.Core.Storage;
 namespace LogForge.Core.Ingestion;
 
 /// <summary>
-/// Tails an NDJSON or Chainsaw XML log file, ingesting existing and newly appended lines
-/// and resetting cleanly if the file is truncated or rotated.
+/// Tails NDJSON, Serilog CLEF, Chainsaw XML, logfmt, Syslog, or .gz compressed log files,
+/// ingesting existing and newly appended lines and resetting cleanly on truncation/rotation.
 /// </summary>
 public sealed class NdjsonFileTailer : IAsyncDisposable
 {
@@ -37,7 +38,9 @@ public sealed class NdjsonFileTailer : IAsyncDisposable
     private async Task TailLoopAsync(CancellationToken ct)
     {
         long offset = 0;
+        long lastGzLength = -1;
         string remainder = string.Empty;
+        bool isGzip = _filePath.EndsWith(".gz", StringComparison.OrdinalIgnoreCase);
 
         while (!ct.IsCancellationRequested)
         {
@@ -45,34 +48,53 @@ public sealed class NdjsonFileTailer : IAsyncDisposable
             {
                 if (File.Exists(_filePath))
                 {
-                    await using var fs = new FileStream(_filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-                    if (fs.Length < offset)
+                    if (isGzip)
                     {
-                        offset = 0;
-                        remainder = string.Empty;
-                    }
-
-                    if (fs.Length > offset)
-                    {
-                        fs.Seek(offset, SeekOrigin.Begin);
-                        using var reader = new StreamReader(fs, Encoding.UTF8, detectEncodingFromByteOrderMarks: offset == 0, bufferSize: 8192, leaveOpen: true);
-                        var chunk = await reader.ReadToEndAsync(ct).ConfigureAwait(false);
-                        offset = fs.Position;
-
-                        var combined = remainder + chunk;
-                        int lastNewline = combined.LastIndexOf('\n');
-                        if (lastNewline >= 0)
+                        var len = new FileInfo(_filePath).Length;
+                        if (len != lastGzLength && len > 0)
                         {
-                            var complete = combined[..(lastNewline + 1)];
-                            remainder = combined[(lastNewline + 1)..];
-                            if (LogEventSerializer.TryParsePayload(complete, out var events))
+                            await using var fs = new FileStream(_filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                            await using var gz = new GZipStream(fs, CompressionMode.Decompress);
+                            using var reader = new StreamReader(gz, Encoding.UTF8);
+                            var content = await reader.ReadToEndAsync(ct).ConfigureAwait(false);
+                            lastGzLength = len;
+                            if (LogEventSerializer.TryParsePayload(content, out var events))
                             {
                                 _store.AppendRange(events);
                             }
                         }
-                        else
+                    }
+                    else
+                    {
+                        await using var fs = new FileStream(_filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                        if (fs.Length < offset)
                         {
-                            remainder = combined;
+                            offset = 0;
+                            remainder = string.Empty;
+                        }
+
+                        if (fs.Length > offset)
+                        {
+                            fs.Seek(offset, SeekOrigin.Begin);
+                            using var reader = new StreamReader(fs, Encoding.UTF8, detectEncodingFromByteOrderMarks: offset == 0, bufferSize: 8192, leaveOpen: true);
+                            var chunk = await reader.ReadToEndAsync(ct).ConfigureAwait(false);
+                            offset = fs.Position;
+
+                            var combined = remainder + chunk;
+                            int lastNewline = combined.LastIndexOf('\n');
+                            if (lastNewline >= 0)
+                            {
+                                var complete = combined[..(lastNewline + 1)];
+                                remainder = combined[(lastNewline + 1)..];
+                                if (LogEventSerializer.TryParsePayload(complete, out var events))
+                                {
+                                    _store.AppendRange(events);
+                                }
+                            }
+                            else
+                            {
+                                remainder = combined;
+                            }
                         }
                     }
                 }

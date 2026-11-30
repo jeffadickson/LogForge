@@ -1,14 +1,17 @@
 using System.Runtime.CompilerServices;
 using System.Threading.Channels;
+using LogForge.Core.Analytics;
 using LogForge.Core.Models;
 using LogForge.Core.Protocol;
 using LogForge.Core.Query;
+using LogForge.Core.Security;
 
 namespace LogForge.Core.Storage;
 
 /// <summary>
 /// Thread-safe bounded ring buffer with monotonic SequenceId assignment,
-/// optional disk-backed segmented WAL, pause-safe snapshots, backpressure metrics, and live subscriptions.
+/// optional disk-backed segmented WAL, pause-safe snapshots, backpressure metrics,
+/// optional PII/secret redaction pipeline, live alert evaluation, and live subscriptions.
 /// </summary>
 public sealed class LogEventStore : IDisposable
 {
@@ -16,6 +19,8 @@ public sealed class LogEventStore : IDisposable
     private readonly LogEvent[] _buffer;
     private readonly List<Channel<LogEvent>> _subscribers = new();
     private readonly DiskWalStore? _wal;
+    private RedactionPipeline? _redactor;
+    private AlertEngine? _alerts;
     private int _startIndex;
     private int _count;
     private long _nextSequenceId = 1;
@@ -66,6 +71,9 @@ public sealed class LogEventStore : IDisposable
     public int ActiveSseConnections => Volatile.Read(ref _activeSseConnections);
     public long WalBytesWritten => _wal?.BytesWritten ?? 0;
     public long WalCorruptLinesSkipped => _wal?.CorruptLinesSkipped ?? 0;
+    public RedactionPipeline? Redactor { get => Volatile.Read(ref _redactor); set => Volatile.Write(ref _redactor, value); }
+    public AlertEngine? Alerts { get => Volatile.Read(ref _alerts); set => Volatile.Write(ref _alerts, value); }
+    public DiskWalStore? Wal => _wal;
 
     public void IncrementDroppedOversized() => Interlocked.Increment(ref _droppedOversized);
     public void IncrementDroppedConnection() => Interlocked.Increment(ref _droppedConnections);
@@ -113,6 +121,10 @@ public sealed class LogEventStore : IDisposable
     public LogEvent Append(LogEvent evt)
     {
         ArgumentNullException.ThrowIfNull(evt);
+        var redactor = Volatile.Read(ref _redactor);
+        if (redactor is { Enabled: true })
+            evt = redactor.Apply(evt);
+
         LogEvent assigned;
         List<Channel<LogEvent>>? snapshotSubscribers = null;
 
@@ -132,6 +144,7 @@ public sealed class LogEventStore : IDisposable
         }
 
         _wal?.AppendBatch([assigned]);
+        Volatile.Read(ref _alerts)?.Evaluate(assigned);
 
         if (snapshotSubscribers is not null)
         {
@@ -147,14 +160,22 @@ public sealed class LogEventStore : IDisposable
     public IReadOnlyList<LogEvent> AppendRange(IEnumerable<LogEvent> events)
     {
         ArgumentNullException.ThrowIfNull(events);
+        var redactor = Volatile.Read(ref _redactor);
         var added = new List<LogEvent>();
         List<Channel<LogEvent>>? snapshotSubscribers = null;
 
+        var prepped = new List<LogEvent>();
+        foreach (var evt in events)
+        {
+            if (evt is null) continue;
+            prepped.Add(redactor is { Enabled: true } ? redactor.Apply(evt) : evt);
+        }
+        if (prepped.Count == 0) return added;
+
         lock (_gate)
         {
-            foreach (var evt in events)
+            foreach (var evt in prepped)
             {
-                if (evt is null) continue;
                 var assigned = evt with
                 {
                     SequenceId = _nextSequenceId++,
@@ -171,7 +192,15 @@ public sealed class LogEventStore : IDisposable
         }
 
         if (added.Count > 0)
+        {
             _wal?.AppendBatch(added);
+            var alerts = Volatile.Read(ref _alerts);
+            if (alerts is not null)
+            {
+                foreach (var item in added)
+                    alerts.Evaluate(item);
+            }
+        }
 
         if (snapshotSubscribers is not null)
         {

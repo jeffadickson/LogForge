@@ -685,7 +685,7 @@ fn compare_values(lower_key: &str, actual: Option<&JsonValue>, op: &str, expecte
     }
 }
 
-fn extract_quantity(v: &JsonValue) -> Option<(String, f64, Option<String>)> {
+pub fn extract_quantity(v: &JsonValue) -> Option<(String, f64, Option<String>)> {
     let kind = v.get_ci("kind")?.as_str()?.to_string();
     let si = v.get_ci("siValue")?.as_f64()?;
     let du = v.get_ci("displayUnit").and_then(|x| x.as_str()).map(|s| s.to_string());

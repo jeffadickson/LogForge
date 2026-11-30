@@ -130,6 +130,8 @@ public sealed class LogConfig
     public string? FilterSpec { get; set; }
     public bool IncludeCaller { get; set; } = false;
     public bool RedactEnabled { get; set; } = true;
+    public StaticRedactionMode RedactMode { get; set; } = StaticRedactionMode.Erase;
+    public string RedactHmacKey { get; set; } = "logforge-default-redaction-key";
     public HashSet<string> RedactKeys { get; } = new(StringComparer.OrdinalIgnoreCase)
     {
         "password", "passwd", "secret", "token", "api_key", "apikey",
@@ -137,4 +139,11 @@ public sealed class LogConfig
     };
     public int SamplingInitial { get; set; } = 0;
     public int SamplingThereafter { get; set; } = 0;
+}
+
+public enum StaticRedactionMode
+{
+    Erase = 0,
+    Mask = 1,
+    HmacHash = 2
 }

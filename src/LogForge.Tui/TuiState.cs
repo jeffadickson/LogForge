@@ -8,7 +8,16 @@ public enum TuiInputMode
     Normal = 0,
     Search = 1,
     SavedFilters = 2,
-    SaveFilterName = 3
+    SaveFilterName = 3,
+    Waterfall = 4,
+    Patterns = 5
+}
+
+public enum TuiDeltaMode
+{
+    Clock = 0,
+    DeltaPrev = 1,
+    DeltaAnchor = 2
 }
 
 public enum TuiFocusPane
@@ -48,4 +57,7 @@ public sealed class TuiState
 
     public string InputBuffer { get; set; } = string.Empty;
     public string StatusMessage { get; set; } = "Ready";
+    public HashSet<long> Bookmarks { get; } = new();
+    public long? AnchorSequenceId { get; set; }
+    public TuiDeltaMode DeltaMode { get; set; } = TuiDeltaMode.Clock;
 }

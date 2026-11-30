@@ -55,14 +55,13 @@
       height: 100vh;
     }
     header {
-      display: flex; align-items: center; gap: 8px; padding: 0 14px;
+      display: flex; align-items: center; gap: 7px; padding: 0 14px;
       background: linear-gradient(180deg, rgba(15,23,42,0.92), rgba(11,17,32,0.88));
       backdrop-filter: blur(8px);
       border-bottom: 1px solid var(--border);
+      overflow-x: auto;
     }
-    html[data-theme="light"] header {
-      background: rgba(255,255,255,0.92);
-    }
+    html[data-theme="light"] header { background: rgba(255,255,255,0.92); }
     .brand {
       display: flex; align-items: center; gap: 8px;
       font-weight: 800; font-size: 15px; letter-spacing: 0.3px; color: var(--text-hi);
@@ -88,7 +87,7 @@
     .pill.engine { color: var(--accent); border-color: rgba(56, 189, 248, 0.35); background: var(--accent-dim); }
     .pill.err { color: var(--red); border-color: rgba(248, 113, 113, 0.4); background: rgba(248, 113, 113, 0.1); }
     .spacer { flex: 1; }
-    button, select, input {
+    button, select, input, textarea {
       font-family: inherit; font-size: 12px; color: var(--text);
       background: var(--panel-alt); border: 1px solid var(--border);
       border-radius: 6px; padding: 5px 9px; outline: none;
@@ -104,9 +103,7 @@
       background: var(--panel); border-bottom: 1px solid var(--border);
       padding: 6px 14px; display: flex; flex-direction: column; gap: 6px;
     }
-    .toolbar-row {
-      display: flex; align-items: center; gap: 7px; flex-wrap: wrap;
-    }
+    .toolbar-row { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
     .lvl-group { display: flex; gap: 4px; align-items: center; }
     .lvl-btn {
       padding: 3px 7px; font-size: 11px; font-weight: 700; font-family: var(--mono);
@@ -120,10 +117,7 @@
     .lvl-ERR.on { color: #f87171; border-color: #dc2626; background: rgba(220, 38, 38, 0.2); }
     .lvl-FTL.on { color: #f472b6; border-color: #db2777; background: rgba(219, 39, 119, 0.22); }
     .quick-btn { padding: 3px 7px; font-size: 11px; color: var(--muted); }
-    .query-input {
-      flex: 1; min-width: 240px; font-family: var(--mono);
-      background: var(--bg); border-color: var(--border);
-    }
+    .query-input { flex: 1; min-width: 240px; font-family: var(--mono); background: var(--bg); border-color: var(--border); }
     .query-input:focus { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-dim); }
     .chip-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
     .qchip {
@@ -157,7 +151,21 @@
     }
     .badge.err { background: rgba(248, 113, 113, 0.18); border-color: rgba(248, 113, 113, 0.4); color: var(--red); }
 
-    .main-pane { display: grid; grid-template-rows: auto 1fr 290px; min-height: 0; min-width: 0; }
+    .main-pane { display: flex; flex-direction: column; min-height: 0; min-width: 0; }
+    .view-tabs {
+      display: flex; align-items: center; gap: 6px; padding: 6px 14px;
+      background: var(--bg-elev); border-bottom: 1px solid var(--border); overflow-x: auto;
+    }
+    .vtab {
+      padding: 4px 11px; font-size: 11.5px; font-weight: 600; border-radius: 6px;
+      background: transparent; border: 1px solid transparent; color: var(--muted);
+    }
+    .vtab.active { background: var(--accent-dim); border-color: rgba(56, 189, 248, 0.45); color: var(--accent); }
+
+    .view-panel { display: none; flex: 1; min-height: 0; flex-direction: column; overflow: auto; }
+    .view-panel.active { display: flex; }
+    #viewEvents.active { display: grid; grid-template-rows: auto 1fr 270px; overflow: hidden; }
+
     .spark-bar {
       background: var(--bg-elev); border-bottom: 1px solid var(--border);
       padding: 6px 14px; display: flex; align-items: center; gap: 12px;
@@ -173,6 +181,7 @@
       background: var(--bg-elev); color: var(--muted); font-size: 11px; font-weight: 600;
       padding: 7px 10px; border-bottom: 1px solid var(--border); white-space: nowrap;
     }
+    th.clickable { cursor: pointer; color: var(--accent); }
     tbody tr { border-bottom: 1px solid rgba(148, 163, 184, 0.12); cursor: pointer; }
     tbody tr:hover { background: rgba(56, 189, 248, 0.06); }
     tbody tr.selected { background: var(--accent-dim); }
@@ -181,7 +190,9 @@
     tbody tr:not(.virt-spacer) { height: 27px; }
     tbody tr.virt-spacer td { padding: 0; border: none; height: 0; }
     td { padding: 4px 10px; vertical-align: middle; white-space: nowrap; }
-    td.msg-cell { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 560px; }
+    td.msg-cell { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 520px; }
+    .bm-star { color: var(--muted); cursor: pointer; font-size: 13px; margin-right: 4px; }
+    .bm-star.on { color: var(--amber); }
     .mono { font-family: var(--mono); }
     .sev-pill {
       display: inline-block; padding: 1px 6px; border-radius: 4px;
@@ -202,19 +213,11 @@
     .chip.img { background: rgba(56, 189, 248, 0.18); color: var(--accent); border: 1px solid rgba(56, 189, 248, 0.35); }
     .chip.trace { background: rgba(192, 132, 252, 0.18); color: var(--purple); border: 1px solid rgba(192, 132, 252, 0.35); }
 
-    .inspector {
-      display: flex; flex-direction: column;
-      background: var(--panel); border-top: 1px solid var(--border); min-height: 0;
-    }
-    .insp-tabs {
-      display: flex; align-items: center; gap: 6px; padding: 6px 14px;
-      border-bottom: 1px solid var(--border); background: var(--bg-elev);
-    }
+    .inspector { display: flex; flex-direction: column; background: var(--panel); border-top: 1px solid var(--border); min-height: 0; }
+    .insp-tabs { display: flex; align-items: center; gap: 6px; padding: 6px 14px; border-bottom: 1px solid var(--border); background: var(--bg-elev); }
     .tab-btn { padding: 3px 10px; font-size: 11.5px; border-radius: 5px; }
     .tab-btn.active { background: var(--accent-dim); color: var(--accent); border-color: rgba(56, 189, 248, 0.45); }
-    .insp-body {
-      flex: 1; padding: 10px 14px; overflow: auto; min-height: 0;
-    }
+    .insp-body { flex: 1; padding: 10px 14px; overflow: auto; min-height: 0; }
     .overview-grid { display: grid; grid-template-columns: 1.2fr 1fr; gap: 12px; }
     pre.box {
       margin: 0; padding: 9px; border-radius: 6px; background: var(--bg); border: 1px solid var(--border);
@@ -226,14 +229,34 @@
     .props-table td:first-child { color: var(--accent); width: 28%; }
     .prop-act { padding: 1px 6px; font-size: 10.5px; margin-left: 3px; }
     .artifacts-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 10px; }
-    .artifact-card {
-      padding: 10px; border-radius: 8px; background: var(--bg); border: 1px solid var(--border);
-    }
+    .artifact-card { padding: 10px; border-radius: 8px; background: var(--bg); border: 1px solid var(--border); }
     .artifact-img {
       width: 100%; max-height: 150px; object-fit: contain; border-radius: 4px;
       margin-top: 6px; cursor: zoom-in; background: #020617;
     }
     .artifact-actions { display: flex; gap: 6px; margin-top: 8px; flex-wrap: wrap; }
+
+    .pane-pad { padding: 14px 16px; display: flex; flex-direction: column; gap: 12px; }
+    .card { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 12px; }
+    .card-title { font-weight: 700; font-size: 13px; color: var(--text-hi); margin-bottom: 8px; display: flex; align-items: center; gap: 8px; }
+    .row-flex { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .wf-svg { width: 100%; display: block; background: var(--bg); border: 1px solid var(--border); border-radius: 6px; }
+    .filmstrip { display: flex; gap: 8px; overflow-x: auto; padding: 6px 2px; }
+    .film-card {
+      flex: 0 0 auto; width: 148px; padding: 5px; border-radius: 6px;
+      background: var(--bg); border: 1px solid var(--border); cursor: pointer;
+    }
+    .film-card.active { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-dim); }
+    .film-card img { width: 100%; height: 82px; object-fit: cover; border-radius: 4px; background: #020617; }
+    .bar-bg { height: 8px; background: var(--bg); border-radius: 4px; overflow: hidden; border: 1px solid var(--border); }
+    .bar-fill { height: 100%; }
+    .ctx-menu {
+      position: fixed; z-index: 250; display: none; min-width: 210px;
+      background: var(--panel); border: 1px solid var(--border-hi); border-radius: 8px;
+      box-shadow: var(--shadow); padding: 4px;
+    }
+    .ctx-item { padding: 6px 10px; border-radius: 5px; cursor: pointer; font-size: 12px; }
+    .ctx-item:hover { background: var(--accent-dim); color: var(--accent); }
 
     footer {
       display: flex; align-items: center; justify-content: space-between;
@@ -252,7 +275,7 @@
     .modal img { max-width: 95vw; max-height: 90vh; border: 1px solid var(--border); border-radius: 8px; }
     .help-card {
       background: var(--panel); border: 1px solid var(--border-hi); border-radius: 10px;
-      padding: 18px 22px; max-width: 520px; width: 100%; box-shadow: var(--shadow);
+      padding: 18px 22px; max-width: 580px; width: 100%; box-shadow: var(--shadow);
     }
     .help-card h3 { margin: 0 0 10px; color: var(--text-hi); }
     .help-card kbd {
@@ -274,11 +297,14 @@
     <span id="countsPill" class="pill mono">0 events</span>
     <span id="errRatePill" class="pill err">0% err</span>
     <span id="p95Pill" class="pill mono">P95 -</span>
+    <span id="alertBadgePill" class="pill" style="cursor:pointer;" title="View Alerts">Alerts: 0</span>
     <div class="spacer"></div>
     <button id="btnFollow" class="active" title="Auto-scroll to newest events (f)">Follow: ON</button>
     <button id="btnPause" title="Freeze view without dropping events (Space)">Pause</button>
     <button id="btnDemo" class="primary">Emit Demo</button>
     <button id="btnExport">Export NDJSON</button>
+    <button id="btnExportBundle" title="Export self-contained .lfpack incident bundle">Export .lfpack</button>
+    <button id="btnColorRules" title="Row color-coding rules">Colors</button>
     <button id="btnClear" class="danger">Clear</button>
     <button id="btnToken" title="Set API Bearer Token">Token</button>
     <button id="btnTheme" title="Toggle Dark/Light theme">Theme</button>
@@ -298,7 +324,7 @@
         <button class="quick-btn" id="btnLvlWarnPlus">Warn+</button>
         <button class="quick-btn" id="btnLvlErrPlus">Err+</button>
       </div>
-      <input id="queryInput" class="query-input" placeholder='Query (/): ClipNumber=42 ElapsedMs>500 OR level>=warn regex:/timeout/i has:screenshot' />
+      <input id="queryInput" class="query-input" placeholder='Query (/): ClipNumber=42 OR level>=warn | stats count(), p95(ElapsedMs) by Stage' />
       <select id="timeSelect" title="Time window">
         <option value="0">All Time</option>
         <option value="60000">Last 1m</option>
@@ -328,6 +354,7 @@
       <span class="qchip" data-q="SupplyVoltage>3000mV">SupplyVoltage&gt;3000mV</span>
       <span class="qchip" data-q="level>=warn">level&gt;=warn</span>
       <span class="qchip" data-q="has:error">has:error</span>
+      <span class="qchip" data-pipe="level>=info | stats count(), p95(ElapsedMs) by Machine, Stage">pipe: stats by Stage</span>
       <span class="qchip" id="btnClearQuery" style="color:var(--red);">Reset All Filters</span>
     </div>
   </div>
@@ -365,64 +392,202 @@
     </aside>
 
     <div class="main-pane">
-      <div class="spark-bar" id="sparkBar">
-        <span style="font-size:11px;font-weight:700;color:var(--muted);text-transform:uppercase;">Activity</span>
-        <svg id="sparkSvg" class="spark-svg" viewBox="0 0 480 42" preserveAspectRatio="none"></svg>
-        <button id="btnToggleSpark" style="padding:2px 7px;font-size:11px;">Hide Chart</button>
+      <div class="view-tabs" id="viewTabs">
+        <button class="vtab active" data-view="events">Events</button>
+        <button class="vtab" data-view="waterfall">Waterfall &amp; Diff</button>
+        <button class="vtab" data-view="timeline">Timeline (SharpUnits + Shots)</button>
+        <button class="vtab" data-view="patterns">Patterns (Drain3)</button>
+        <button class="vtab" data-view="bubbleup">BubbleUp</button>
+        <button class="vtab" data-view="analytics">Analytics (| pipe)</button>
+        <button class="vtab" data-view="alerts">Alerts &amp; Control</button>
+        <div class="spacer"></div>
+        <span id="pinnedColsBar" style="display:flex;gap:4px;align-items:center;"></span>
       </div>
 
-      <div class="table-wrap" id="tableWrap">
-        <table>
-          <thead>
-            <tr>
-              <th>#</th>
-              <th>Time (UTC)</th>
-              <th>Lvl</th>
-              <th>Machine / Run</th>
-              <th>Stage</th>
-              <th style="text-align:right">ms</th>
-              <th>Logger</th>
-              <th>Message</th>
-              <th>Artifacts</th>
-            </tr>
-          </thead>
-          <tbody id="eventsBody"></tbody>
-        </table>
+      <!-- 1. EVENTS VIEW -->
+      <div id="viewEvents" class="view-panel active">
+        <div class="spark-bar" id="sparkBar">
+          <span style="font-size:11px;font-weight:700;color:var(--muted);text-transform:uppercase;">Activity</span>
+          <svg id="sparkSvg" class="spark-svg" viewBox="0 0 480 42" preserveAspectRatio="none"></svg>
+          <button id="btnJumpErr" style="padding:2px 7px;font-size:11px;" title="Next Error (e)">Next Err</button>
+          <button id="btnJumpBm" style="padding:2px 7px;font-size:11px;" title="Next Bookmark (u)">Next ★</button>
+          <button id="btnToggleSpark" style="padding:2px 7px;font-size:11px;">Hide Chart</button>
+        </div>
+
+        <div class="table-wrap" id="tableWrap">
+          <table>
+            <thead id="eventsHead"></thead>
+            <tbody id="eventsBody"></tbody>
+          </table>
+        </div>
+
+        <section class="inspector">
+          <div class="insp-tabs">
+            <button class="tab-btn active" data-tab="overview">Overview</button>
+            <button class="tab-btn" data-tab="props">Properties</button>
+            <button class="tab-btn" data-tab="json">Raw JSON</button>
+            <button class="tab-btn" data-tab="artifacts">Artifacts (<span id="artCountBadge">0</span>)</button>
+            <div class="spacer"></div>
+            <div id="inspQuickActions" style="display:flex;gap:6px;"></div>
+          </div>
+          <div class="insp-body" id="inspBody">
+            <div style="color:var(--muted);">Select an event row to inspect structured properties, raw JSON, screenshots, and Playwright traces.</div>
+          </div>
+        </section>
       </div>
 
-      <section class="inspector">
-        <div class="insp-tabs">
-          <button class="tab-btn active" data-tab="overview">Overview</button>
-          <button class="tab-btn" data-tab="props">Properties</button>
-          <button class="tab-btn" data-tab="json">Raw JSON</button>
-          <button class="tab-btn" data-tab="artifacts">Artifacts (<span id="artCountBadge">0</span>)</button>
-          <div class="spacer"></div>
-          <div id="inspQuickActions" style="display:flex;gap:6px;"></div>
+      <!-- 2. WATERFALL & RUN DIFF VIEW -->
+      <div id="viewWaterfall" class="view-panel pane-pad">
+        <div class="card">
+          <div class="card-title">
+            <span>Run / Stage Gantt Waterfall</span>
+            <select id="wfRunSelect"></select>
+            <button id="btnRefreshWf" class="primary">Refresh</button>
+            <span id="wfMeta" class="mono" style="font-size:11px;color:var(--muted);"></span>
+          </div>
+          <div id="wfBody"></div>
         </div>
-        <div class="insp-body" id="inspBody">
-          <div style="color:var(--muted);">Select an event row to inspect structured properties, raw JSON, screenshots, and Playwright traces.</div>
+        <div class="card">
+          <div class="card-title">
+            <span>Run-vs-Run Regression Diff</span>
+            <span style="font-size:11px;color:var(--muted);">Baseline:</span>
+            <select id="diffBaseSelect"></select>
+            <span style="font-size:11px;color:var(--muted);">Target:</span>
+            <select id="diffTargetSelect"></select>
+            <button id="btnRunDiff" class="primary">Compare Runs</button>
+          </div>
+          <div id="diffBody"></div>
         </div>
-      </section>
+      </div>
+
+      <!-- 3. MULTIMODAL TIMELINE SCRUBBER -->
+      <div id="viewTimeline" class="view-panel pane-pad">
+        <div class="card">
+          <div class="card-title">
+            <span>Multimodal Synchronized Timeline (SharpUnits + Screenshots + Logs)</span>
+            <span id="tlCursorReadout" class="mono" style="font-size:11px;color:var(--accent);"></span>
+          </div>
+          <div style="margin-bottom:8px;">
+            <input id="tlScrubber" type="range" min="0" max="1000" value="0" style="width:100%;" />
+          </div>
+          <svg id="tlSvg" class="wf-svg" height="220"></svg>
+          <div style="margin-top:10px;display:grid;grid-template-columns:1fr 320px;gap:12px;">
+            <div>
+              <div style="font-size:11px;font-weight:700;color:var(--muted);margin-bottom:4px;">SCREENSHOT FILMSTRIP</div>
+              <div id="tlFilmstrip" class="filmstrip"></div>
+              <div style="font-size:11px;font-weight:700;color:var(--muted);margin:8px 0 4px;">NEAREST EVENTS AT CURSOR</div>
+              <div id="tlNearestEvents"></div>
+            </div>
+            <div class="card" style="padding:8px;">
+              <div style="font-size:11px;font-weight:700;color:var(--muted);margin-bottom:6px;">ACTIVE FRAME PREVIEW</div>
+              <div id="tlPreviewBox" style="color:var(--muted);font-size:11.5px;">Move scrubber or click a thumbnail.</div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 4. DRAIN3 PATTERNS VIEW -->
+      <div id="viewPatterns" class="view-panel pane-pad">
+        <div class="card">
+          <div class="card-title">
+            <span>Drain3-Lite Mined Log Patterns</span>
+            <button id="btnRefreshPatterns" class="primary">Mine Patterns</button>
+            <span id="patMeta" class="mono" style="font-size:11px;color:var(--muted);"></span>
+          </div>
+          <div id="patternsBody"></div>
+        </div>
+      </div>
+
+      <!-- 5. BUBBLEUP ANOMALY DIFF VIEW -->
+      <div id="viewBubbleup" class="view-panel pane-pad">
+        <div class="card">
+          <div class="card-title"><span>Honeycomb-Style BubbleUp Root-Cause Diff</span></div>
+          <div class="row-flex" style="margin-bottom:10px;">
+            <input id="buAnomalyInput" style="flex:1;min-width:220px;" class="mono" value="level>=error" placeholder="Anomaly query (e.g. level>=error or ElapsedMs>500)" />
+            <input id="buBaselineInput" style="flex:1;min-width:200px;" class="mono" placeholder="Optional baseline query (default: complement)" />
+            <button id="btnRunBubbleUp" class="primary">Analyze Divergence</button>
+            <button class="quick-btn" onclick="runBuPreset('level>=error')">Preset: Errors</button>
+            <button class="quick-btn" onclick="runBuPreset('ElapsedMs>500')">Preset: Slow &gt;500ms</button>
+          </div>
+          <div id="bubbleupBody"></div>
+        </div>
+      </div>
+
+      <!-- 6. PIPE ANALYTICS VIEW -->
+      <div id="viewAnalytics" class="view-panel pane-pad">
+        <div class="card">
+          <div class="card-title"><span>Pipe Analytics Query (| stats, top, sort, limit, where, time())</span></div>
+          <div class="row-flex" style="margin-bottom:10px;">
+            <input id="pipeQueryInput" style="flex:1;" class="mono" value="level>=info | stats count(), avg(ElapsedMs), p95(ElapsedMs) by Machine, Stage" />
+            <button id="btnRunPipe" class="primary">Run Pipe Query</button>
+            <button class="quick-btn" onclick="runPipePreset('has:quantity | stats avg(SupplyVoltage), min(SupplyVoltage), max(RailCurrent) by Stage')">SharpUnits Stats</button>
+            <button class="quick-btn" onclick="runPipePreset('| stats count() by time(1m), Level')">Time Series</button>
+            <button class="quick-btn" onclick="runPipePreset('level>=warn | top 10 Logger')">Top Error Loggers</button>
+          </div>
+          <div id="pipeBody"></div>
+        </div>
+      </div>
+
+      <!-- 7. ALERTS & LIVE REMOTE LEVEL CONTROL -->
+      <div id="viewAlerts" class="view-panel pane-pad">
+        <div class="card">
+          <div class="card-title"><span>Live Remote Level Control (LOGFORGE_FILTER)</span></div>
+          <div class="row-flex">
+            <input id="ctrlDefaultSpec" style="flex:1;" class="mono" placeholder="e.g. Info,LiveBarn.Capture=Trace,Health=Warn" />
+            <button id="btnPushLevels" class="primary">Push Live Override</button>
+            <span id="ctrlMeta" class="mono" style="font-size:11px;color:var(--muted);"></span>
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-title"><span>Live Alert Watchers</span></div>
+          <div class="row-flex" style="margin-bottom:10px;">
+            <input id="alName" placeholder="Rule name" style="width:160px;" />
+            <input id="alQuery" placeholder="Query (e.g. level>=error)" value="level>=error" style="flex:1;" class="mono" />
+            <input id="alThresh" type="number" value="1" min="1" style="width:70px;" title="Threshold count" />
+            <input id="alWin" type="number" value="60" min="1" style="width:70px;" title="Window sec" />
+            <input id="alWebhook" placeholder="Optional webhook URL (http://...)" style="flex:1;" />
+            <button id="btnAddAlert" class="primary">+ Add Rule</button>
+          </div>
+          <div id="alertsRulesBody" style="margin-bottom:10px;"></div>
+          <div class="card-title" style="margin-top:8px;"><span>Recent Alert Triggers</span></div>
+          <div id="alertsHistoryBody"></div>
+        </div>
+      </div>
     </div>
   </div>
 
   <footer>
-    <span id="footerLeft">LogForge Flagship ready · Press ? for shortcuts</span>
+    <span id="footerLeft">LogForge v2 Flagship ready · Press ? for shortcuts</span>
     <span id="footerRight">SSE connecting...</span>
   </footer>
 </div>
 
+<div id="ctxMenu" class="ctx-menu"></div>
 <div id="toast" class="toast"></div>
 <div id="imgModal" class="modal" onclick="this.style.display='none'">
   <img id="modalImg" src="" alt="Screenshot preview" />
 </div>
 <div id="helpModal" class="modal" onclick="if(event.target===this)this.style.display='none'">
   <div class="help-card">
-    <h3>LogForge Keyboard &amp; Query Shortcuts</h3>
+    <h3>LogForge v2 Keyboard &amp; Query Shortcuts</h3>
     <p><kbd>/</kbd> Focus query bar &nbsp; <kbd>Space</kbd> Pause / Resume &nbsp; <kbd>f</kbd> Toggle Follow</p>
+    <p><kbd>m</kbd> Bookmark row &nbsp; <kbd>u</kbd>/<kbd>U</kbd> Next/Prev Bookmark &nbsp; <kbd>e</kbd>/<kbd>E</kbd> Next/Prev Error</p>
     <p><kbd>j</kbd>/<kbd>↓</kbd> Next event &nbsp; <kbd>k</kbd>/<kbd>↑</kbd> Previous event &nbsp; <kbd>Esc</kbd> Close modals</p>
     <p><strong>Query syntax:</strong> <code>ClipNumber=42 ElapsedMs&gt;500 OR level&gt;=warn regex:/timeout/i has:screenshot -Logger~Health</code></p>
+    <p><strong>Pipe analytics:</strong> <code>level&gt;=info | stats count(), p95(ElapsedMs) by Stage | sort desc</code></p>
     <button onclick="document.getElementById('helpModal').style.display='none'" class="primary">Close</button>
+  </div>
+</div>
+<div id="colorRulesModal" class="modal" onclick="if(event.target===this)this.style.display='none'">
+  <div class="help-card">
+    <h3>Row Color-Coding Rules</h3>
+    <div class="row-flex" style="margin-bottom:10px;">
+      <input id="crQuery" placeholder="Query (e.g. Stage=Upload)" style="flex:1;" class="mono" />
+      <input id="crColor" type="color" value="#0ea5e9" style="width:44px;padding:2px;height:30px;" />
+      <button id="btnAddColorRule" class="primary">Add</button>
+    </div>
+    <div id="colorRulesList" style="max-height:220px;overflow:auto;margin-bottom:12px;"></div>
+    <button onclick="document.getElementById('colorRulesModal').style.display='none'">Close</button>
   </div>
 </div>
 
@@ -446,6 +611,13 @@ const state = {
   lastSeq: 0,
   savedFilters: [],
   activeTab: 'overview',
+  activeView: 'events',
+  timeMode: 0, // 0=clock, 1=deltaPrev, 2=deltaAnchor
+  anchorSeq: null,
+  annotations: new Map(),
+  colorRules: [],
+  pinnedCols: [],
+  alertCount: 0,
   apiToken: new URLSearchParams(location.search).get('token') || localStorage.getItem('logforge_api_token') || ''
 };
 
@@ -457,17 +629,14 @@ function authUrl(url) {
 
 async function apiFetch(url, opts = {}) {
   const headers = new Headers(opts.headers || {});
-  if (state.apiToken) {
-    headers.set('Authorization', `Bearer ${state.apiToken}`);
-  }
+  if (state.apiToken) headers.set('Authorization', `Bearer ${state.apiToken}`);
   const res = await fetch(url, { ...opts, headers });
-  if (res.status === 401) {
-    showToast('401 Unauthorized — click "Token" in header to configure Bearer token.');
-  }
+  if (res.status === 401) showToast('401 Unauthorized — click "Token" in header to configure Bearer token.');
   return res;
 }
 
 const els = {
+  head: document.getElementById('eventsHead'),
   body: document.getElementById('eventsBody'),
   tableWrap: document.getElementById('tableWrap'),
   liveDot: document.getElementById('liveDot'),
@@ -477,6 +646,7 @@ const els = {
   countsPill: document.getElementById('countsPill'),
   errRatePill: document.getElementById('errRatePill'),
   p95Pill: document.getElementById('p95Pill'),
+  alertBadgePill: document.getElementById('alertBadgePill'),
   btnFollow: document.getElementById('btnFollow'),
   btnPause: document.getElementById('btnPause'),
   queryInput: document.getElementById('queryInput'),
@@ -492,61 +662,65 @@ const els = {
   inspBody: document.getElementById('inspBody'),
   inspQuickActions: document.getElementById('inspQuickActions'),
   artCountBadge: document.getElementById('artCountBadge'),
+  pinnedColsBar: document.getElementById('pinnedColsBar'),
+  ctxMenu: document.getElementById('ctxMenu'),
   footerLeft: document.getElementById('footerLeft'),
   footerRight: document.getElementById('footerRight'),
   toast: document.getElementById('toast'),
   imgModal: document.getElementById('imgModal'),
   modalImg: document.getElementById('modalImg'),
-  helpModal: document.getElementById('helpModal')
+  helpModal: document.getElementById('helpModal'),
+  colorRulesModal: document.getElementById('colorRulesModal')
 };
 
 function showToast(msg) {
   els.toast.textContent = msg;
   els.toast.style.display = 'block';
   clearTimeout(showToast._t);
-  showToast._t = setTimeout(() => { els.toast.style.display = 'none'; }, 3200);
+  showToast._t = setTimeout(() => { els.toast.style.display = 'none'; }, 3400);
 }
-
 function esc(v) {
   return String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
-
 function fmtTime(ts) {
   if (!ts) return '';
   const d = new Date(ts);
-  if (isNaN(d)) return ts;
-  return d.toISOString().substring(11, 23);
+  return isNaN(d) ? ts : d.toISOString().substring(11, 23);
 }
-
+function fmtDeltaMs(ms) {
+  const s = ms >= 0 ? '+' : '-';
+  const a = Math.abs(ms);
+  if (a < 1000) return `${s}${a.toFixed(1)}ms`;
+  if (a < 60000) return `${s}${(a / 1000).toFixed(2)}s`;
+  return `${s}${(a / 60000).toFixed(2)}m`;
+}
+function splitUnquotedPipes(q) {
+  const out = []; let cur = '', inQ = false;
+  for (let i = 0; i < q.length; i++) {
+    if (q[i] === '"') { inQ = !inQ; cur += q[i]; }
+    else if (!inQ && q[i] === '|') { out.push(cur); cur = ''; }
+    else cur += q[i];
+  }
+  out.push(cur);
+  return out;
+}
 function splitOrBranches(q) {
-  const branches = [];
-  let start = 0, inQuotes = false;
+  const branches = []; let start = 0, inQuotes = false;
   for (let i = 0; i < q.length; i++) {
     if (q[i] === '"') inQuotes = !inQuotes;
     else if (!inQuotes && q.slice(i, i + 4) === ' OR ') {
       branches.push(q.slice(start, i));
-      start = i + 4;
-      i += 3;
+      start = i + 4; i += 3;
     }
   }
   branches.push(q.slice(start));
   return branches;
 }
 
-function matchesClientFilter(evt) {
-  if (!state.activeLevels.has(evt.level)) return false;
-  if (state.machineFilter && (evt.machine || '').toLowerCase() !== state.machineFilter.toLowerCase()) return false;
-  if (state.runFilter && (evt.runId || '').toLowerCase() !== state.runFilter.toLowerCase()) return false;
-  if (state.stageFilter && (evt.stage || '').toLowerCase() !== state.stageFilter.toLowerCase()) return false;
-  if (state.loggerFilter && !(evt.logger || '').toLowerCase().includes(state.loggerFilter.toLowerCase())) return false;
-  if (state.onlyArtifacts && (!evt.artifacts || evt.artifacts.length === 0)) return false;
-  if (state.sinceMs > 0 && evt.timestampUtc) {
-    const t = Date.parse(evt.timestampUtc);
-    if (!isNaN(t) && (Date.now() - t) > state.sinceMs) return false;
-  }
-  if (!state.query.trim()) return true;
-
-  const branches = splitOrBranches(state.query.trim());
+function matchesQueryString(evt, rawQuery) {
+  const q = splitUnquotedPipes(rawQuery || '')[0].trim();
+  if (!q) return true;
+  const branches = splitOrBranches(q);
   for (const branch of branches) {
     const tokens = branch.trim().match(/"[^"]+"|\S+/g) || [];
     if (tokens.length === 0) continue;
@@ -560,6 +734,20 @@ function matchesClientFilter(evt) {
     if (allOk) return true;
   }
   return false;
+}
+
+function matchesClientFilter(evt) {
+  if (!state.activeLevels.has(evt.level)) return false;
+  if (state.machineFilter && (evt.machine || '').toLowerCase() !== state.machineFilter.toLowerCase()) return false;
+  if (state.runFilter && (evt.runId || '').toLowerCase() !== state.runFilter.toLowerCase()) return false;
+  if (state.stageFilter && (evt.stage || '').toLowerCase() !== state.stageFilter.toLowerCase()) return false;
+  if (state.loggerFilter && !(evt.logger || '').toLowerCase().includes(state.loggerFilter.toLowerCase())) return false;
+  if (state.onlyArtifacts && (!evt.artifacts || evt.artifacts.length === 0)) return false;
+  if (state.sinceMs > 0 && evt.timestampUtc) {
+    const t = Date.parse(evt.timestampUtc);
+    if (!isNaN(t) && (Date.now() - t) > state.sinceMs) return false;
+  }
+  return matchesQueryString(evt, state.query);
 }
 
 function extractQuantity(val) {
@@ -681,14 +869,15 @@ function matchToken(evt, tok) {
 }
 
 function resolveField(evt, key) {
-  if (key === 'run' || key === 'runid') return evt.runId;
-  if (key === 'machine' || key === 'host') return evt.machine;
-  if (key === 'stage') return evt.stage;
-  if (key === 'elapsed' || key === 'elapsedms') return evt.elapsedMs;
-  if (key === 'logger') return evt.logger;
+  const kl = key.toLowerCase();
+  if (kl === 'run' || kl === 'runid') return evt.runId;
+  if (kl === 'machine' || kl === 'host') return evt.machine;
+  if (kl === 'stage') return evt.stage;
+  if (kl === 'elapsed' || kl === 'elapsedms') return evt.elapsedMs;
+  if (kl === 'logger') return evt.logger;
   const props = evt.properties || {};
   for (const pk of Object.keys(props)) {
-    if (pk.toLowerCase() === key) return props[pk];
+    if (pk.toLowerCase() === kl) return props[pk];
   }
   return undefined;
 }
@@ -727,10 +916,8 @@ function updateStatsAndSparkline(filtered) {
   } else {
     els.p95Pill.textContent = 'P95 -';
   }
-
   els.countsPill.textContent = `${filtered.length} / ${state.events.length} events`;
 
-  // Render 24-bucket SVG histogram for filtered events
   const buckets = 24;
   const arr = Array.from({ length: buckets }, () => ({ inf: 0, wrn: 0, err: 0 }));
   if (filtered.length > 0) {
@@ -757,12 +944,37 @@ function updateStatsAndSparkline(filtered) {
     const hErr = (b.err / maxTot) * 38;
     let y = 40;
     let rects = '';
-    if (b.inf > 0) { y -= hInf; rects += `<rect x="${x}" y="${y.toFixed(1)}" width="${w}" height="${hInf.toFixed(1)}" rx="1.5" fill="#34d399" opacity="0.82"><title>Info/Debug: ${b.inf}</title></rect>`; }
-    if (b.wrn > 0) { y -= hWrn; rects += `<rect x="${x}" y="${y.toFixed(1)}" width="${w}" height="${hWrn.toFixed(1)}" rx="1.5" fill="#fbbf24" opacity="0.9"><title>Warn: ${b.wrn}</title></rect>`; }
-    if (b.err > 0) { y -= hErr; rects += `<rect x="${x}" y="${y.toFixed(1)}" width="${w}" height="${hErr.toFixed(1)}" rx="1.5" fill="#f87171" opacity="0.95"><title>Error/Fatal: ${b.err}</title></rect>`; }
+    if (b.inf > 0) { y -= hInf; rects += `<rect x="${x}" y="${y.toFixed(1)}" width="${w}" height="${hInf.toFixed(1)}" rx="1.5" fill="#34d399" opacity="0.82"></rect>`; }
+    if (b.wrn > 0) { y -= hWrn; rects += `<rect x="${x}" y="${y.toFixed(1)}" width="${w}" height="${hWrn.toFixed(1)}" rx="1.5" fill="#fbbf24" opacity="0.9"></rect>`; }
+    if (b.err > 0) { y -= hErr; rects += `<rect x="${x}" y="${y.toFixed(1)}" width="${w}" height="${hErr.toFixed(1)}" rx="1.5" fill="#f87171" opacity="0.95"></rect>`; }
     if (tot === 0) rects += `<rect x="${x}" y="38.5" width="${w}" height="1.5" fill="#334155" opacity="0.45"/>`;
     return rects;
   }).join('');
+}
+
+function renderTableHeader() {
+  const timeLbl = state.timeMode === 1 ? 'Δ prev (UTC)' : (state.timeMode === 2 ? 'Δ anchor' : 'Time (UTC)');
+  const pinnedThs = state.pinnedCols.map(c => `<th>${esc(c)}</th>`).join('');
+  els.head.innerHTML = `<tr>
+    <th>#</th>
+    <th id="thTime" class="clickable" title="Click to toggle Clock / Δprev / Δanchor">${timeLbl} ▾</th>
+    <th>Lvl</th>
+    <th>Machine / Run</th>
+    <th>Stage</th>
+    <th style="text-align:right">ms</th>
+    <th>Logger</th>
+    ${pinnedThs}
+    <th>Message</th>
+    <th>Artifacts</th>
+  </tr>`;
+  document.getElementById('thTime').onclick = () => {
+    state.timeMode = (state.timeMode + 1) % 3;
+    renderTableHeader();
+    renderVirtualWindow();
+  };
+  els.pinnedColsBar.innerHTML = state.pinnedCols.map(c =>
+    `<span class="qchip" onclick="togglePinColumn(${JSON.stringify(c)})" title="Unpin column">${esc(c)} ×</span>`
+  ).join('');
 }
 
 const ROW_HEIGHT = 27;
@@ -773,8 +985,12 @@ function renderTable() {
   updateStatsAndSparkline(filtered);
 
   const flat = [];
+  let prevTs = null;
   if (state.groupBy === 'None') {
-    for (const evt of filtered) flat.push({ kind: 'evt', evt });
+    for (const evt of filtered) {
+      flat.push({ kind: 'evt', evt, prevTs });
+      prevTs = evt.timestampUtc;
+    }
   } else {
     const groups = new Map();
     for (const evt of filtered) {
@@ -785,7 +1001,10 @@ function renderTable() {
     for (const [gk, items] of groups.entries()) {
       const errs = items.filter(x => x.level === 'Error' || x.level === 'Fatal').length;
       flat.push({ kind: 'group', gk, count: items.length, errs });
-      for (const evt of items) flat.push({ kind: 'evt', evt });
+      for (const evt of items) {
+        flat.push({ kind: 'evt', evt, prevTs });
+        prevTs = evt.timestampUtc;
+      }
     }
   }
   state.flatItems = flat;
@@ -799,6 +1018,7 @@ function renderTable() {
 function renderVirtualWindow() {
   const flat = state.flatItems;
   const total = flat.length;
+  const colSpan = 9 + state.pinnedCols.length;
   if (total === 0) {
     els.body.innerHTML = '';
     return;
@@ -812,38 +1032,67 @@ function renderVirtualWindow() {
   const topPad = start * ROW_HEIGHT;
   const botPad = (total - end) * ROW_HEIGHT;
   const parts = [];
-  if (topPad > 0) parts.push(`<tr class="virt-spacer"><td colspan="9" style="height:${topPad}px"></td></tr>`);
+  if (topPad > 0) parts.push(`<tr class="virt-spacer"><td colspan="${colSpan}" style="height:${topPad}px"></td></tr>`);
   for (let i = start; i < end; i++) {
     const item = flat[i];
     if (item.kind === 'group') {
-      parts.push(`<tr class="group-row"><td colspan="9">${esc(item.gk)} <span class="badge">${item.count}</span>${item.errs ? ` <span class="badge err">${item.errs} err</span>` : ''}</td></tr>`);
+      parts.push(`<tr class="group-row"><td colspan="${colSpan}">${esc(item.gk)} <span class="badge">${item.count}</span>${item.errs ? ` <span class="badge err">${item.errs} err</span>` : ''}</td></tr>`);
     } else {
-      parts.push(renderEventRow(item.evt));
+      parts.push(renderEventRow(item.evt, item.prevTs));
     }
   }
-  if (botPad > 0) parts.push(`<tr class="virt-spacer"><td colspan="9" style="height:${botPad}px"></td></tr>`);
+  if (botPad > 0) parts.push(`<tr class="virt-spacer"><td colspan="${colSpan}" style="height:${botPad}px"></td></tr>`);
   els.body.innerHTML = parts.join('');
 }
 
-function renderEventRow(evt) {
+function rowCustomStyle(evt) {
+  for (const r of state.colorRules) {
+    if (matchesQueryString(evt, r.query)) {
+      return `style="box-shadow: inset 3px 0 0 ${esc(r.colorHex)}; background: ${esc(r.colorHex)}18;"`;
+    }
+  }
+  return '';
+}
+
+function renderEventRow(evt, prevTs) {
   const sel = evt.sequenceId === state.selectedSeq ? 'selected' : '';
+  const ann = state.annotations.get(evt.sequenceId);
+  const isBm = !!(ann && ann.bookmarked);
+  let timeCell = fmtTime(evt.timestampUtc);
+  if (state.timeMode === 1 && prevTs) {
+    const d = Date.parse(evt.timestampUtc) - Date.parse(prevTs);
+    if (!Number.isNaN(d)) timeCell = fmtDeltaMs(d);
+  } else if (state.timeMode === 2 && state.anchorSeq) {
+    const anch = state.events.find(x => x.sequenceId === state.anchorSeq);
+    if (anch) {
+      const d = Date.parse(evt.timestampUtc) - Date.parse(anch.timestampUtc);
+      if (!Number.isNaN(d)) timeCell = fmtDeltaMs(d);
+    }
+  }
   const mr = evt.runId ? `${evt.machine || ''} / ${evt.runId}` : (evt.machine || '');
   const ms = evt.elapsedMs != null ? evt.elapsedMs.toFixed(1) : '';
   const latCls = evt.elapsedMs >= 1000 ? 'lat-hot' : (evt.elapsedMs >= 500 ? 'lat-slow' : '');
+  const pinnedCells = state.pinnedCols.map(c => {
+    const fv = resolveField(evt, c);
+    const q = extractQuantity(fv);
+    const txt = q ? `${q.siValue}${q.displayUnit || ''}` : (fv ?? '');
+    return `<td class="mono">${esc(txt)}</td>`;
+  }).join('');
   const chips = (evt.artifacts || []).map(a =>
     a.kind === 'screenshot' ? '<span class="chip img">IMG</span>' :
     a.kind === 'playwright_trace' ? '<span class="chip trace">TRACE</span>' :
     `<span class="chip">${esc(a.kind)}</span>`
   ).join('');
-  return `<tr class="${sel}" data-seq="${evt.sequenceId}">
-    <td class="mono" style="color:var(--muted)">${evt.sequenceId}</td>
-    <td class="mono">${fmtTime(evt.timestampUtc)}</td>
+  return `<tr class="${sel}" data-seq="${evt.sequenceId}" ${rowCustomStyle(evt)}>
+    <td class="mono" style="color:var(--muted)"><span class="bm-star ${isBm ? 'on' : ''}" onclick="event.stopPropagation();toggleBookmark(${evt.sequenceId})" title="Bookmark (m)">${isBm ? '★' : '☆'}</span>${evt.sequenceId}</td>
+    <td class="mono">${esc(timeCell)}</td>
     <td><span class="sev-pill sev-${esc(evt.level)}">${esc(evt.level)}</span></td>
     <td class="mono">${esc(mr)}</td>
     <td class="mono" style="color:var(--purple)">${esc(evt.stage || '')}</td>
     <td class="mono ${latCls}" style="text-align:right">${esc(ms)}</td>
     <td class="mono" style="color:var(--muted)">${esc(evt.logger)}</td>
-    <td class="msg-cell">${esc(evt.message)}</td>
+    ${pinnedCells}
+    <td class="msg-cell">${ann && ann.note ? `<span class="badge" title="${esc(ann.note)}">📝</span> ` : ''}${esc(evt.message)}</td>
     <td>${chips}</td>
   </tr>`;
 }
@@ -859,10 +1108,18 @@ function renderInspector() {
 
   const arts = evt.artifacts || [];
   els.artCountBadge.textContent = arts.length;
+  const ann = state.annotations.get(evt.sequenceId);
+  const isBm = !!(ann && ann.bookmarked);
 
-  const qBtns = [];
-  if (evt.runId) qBtns.push(`<button class="quick-btn" onclick="filterByRun('${esc(evt.runId)}')">Filter Run: ${esc(evt.runId)}</button>`);
-  if (evt.stage) qBtns.push(`<button class="quick-btn" onclick="filterByStage('${esc(evt.stage)}')">Filter Stage: ${esc(evt.stage)}</button>`);
+  const qBtns = [
+    `<button class="quick-btn ${isBm ? 'warn' : ''}" onclick="toggleBookmark(${evt.sequenceId})">${isBm ? '★ Bookmarked' : '☆ Bookmark'}</button>`,
+    `<button class="quick-btn" onclick="setDeltaAnchor(${evt.sequenceId})">Set Δ Anchor</button>`
+  ];
+  if (evt.runId) {
+    qBtns.push(`<button class="quick-btn" onclick="filterByRun('${esc(evt.runId)}')">Filter Run</button>`);
+    qBtns.push(`<button class="quick-btn" onclick="openRunWaterfall('${esc(evt.runId)}')">Waterfall</button>`);
+  }
+  if (evt.stage) qBtns.push(`<button class="quick-btn" onclick="filterByStage('${esc(evt.stage)}')">Filter Stage</button>`);
   els.inspQuickActions.innerHTML = qBtns.join('');
 
   if (state.activeTab === 'overview') {
@@ -874,6 +1131,10 @@ function renderInspector() {
       <div>
         <pre class="box">${esc(evt.message || '')}</pre>
         ${evt.exception ? `<pre class="box err-box">${esc(evt.exception)}</pre>` : ''}
+        <div class="row-flex" style="margin-top:8px;">
+          <input id="noteInput" style="flex:1;" value="${esc(ann?.note || '')}" placeholder="Add persistent triage note for #${evt.sequenceId}..." />
+          <button class="primary" onclick="saveNote(${evt.sequenceId})">Save Note</button>
+        </div>
       </div>
       <div>
         <table class="props-table">
@@ -899,9 +1160,10 @@ function renderInspector() {
         return `<tr>
           <td>${esc(k)}</td>
           <td>${formatPropHtml(v)}</td>
-          <td style="width:110px;text-align:right;white-space:nowrap;">
+          <td style="width:175px;text-align:right;white-space:nowrap;">
             <button class="prop-act" onclick='appendQueryToken(${JSON.stringify(token)})' title="Include in query">+</button>
             <button class="prop-act" onclick='appendQueryToken(${JSON.stringify("-" + token)})' title="Exclude from query">-</button>
+            <button class="prop-act" onclick='togglePinColumn(${JSON.stringify(k)})' title="Pin as table column">Pin</button>
             <button class="prop-act" onclick='copyText(${JSON.stringify(valStr)})' title="Copy value">Copy</button>
           </td>
         </tr>`;
@@ -953,16 +1215,66 @@ function selectEvent(seq) {
   renderInspector();
 }
 
-window.filterByRun = r => { state.runFilter = r; renderFacets(); renderTable(); };
-window.filterByStage = s => { state.stageFilter = s; renderFacets(); renderTable(); };
+window.toggleBookmark = async seq => {
+  const cur = state.annotations.get(seq);
+  const nextBm = !(cur && cur.bookmarked);
+  const note = cur ? cur.note : null;
+  if (nextBm) state.anchorSeq = seq;
+  const res = await apiFetch('/api/annotations', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ sequenceId: seq, bookmarked: nextBm, note })
+  });
+  if (res.ok) {
+    const saved = await res.json();
+    if (!saved.bookmarked && !saved.note) state.annotations.delete(seq);
+    else state.annotations.set(seq, saved);
+  }
+  renderVirtualWindow();
+  renderInspector();
+};
+window.saveNote = async seq => {
+  const inp = document.getElementById('noteInput');
+  const note = inp ? inp.value : '';
+  const cur = state.annotations.get(seq);
+  const bookmarked = cur ? cur.bookmarked : true;
+  const res = await apiFetch('/api/annotations', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ sequenceId: seq, bookmarked, note })
+  });
+  if (res.ok) {
+    const saved = await res.json();
+    state.annotations.set(seq, saved);
+    showToast(`Saved note on #${seq}`);
+    renderVirtualWindow();
+    renderInspector();
+  }
+};
+window.setDeltaAnchor = seq => {
+  state.anchorSeq = seq;
+  state.timeMode = 2;
+  renderTableHeader();
+  renderVirtualWindow();
+  showToast(`Δ anchor set to #${seq}`);
+};
+window.togglePinColumn = col => {
+  const idx = state.pinnedCols.findIndex(c => c.toLowerCase() === col.toLowerCase());
+  if (idx >= 0) state.pinnedCols.splice(idx, 1);
+  else state.pinnedCols.push(col);
+  renderTableHeader();
+  renderVirtualWindow();
+};
+window.filterByRun = r => { state.runFilter = r; switchView('events'); renderFacets(); renderTable(); };
+window.filterByStage = s => { state.stageFilter = s; switchView('events'); renderFacets(); renderTable(); };
+window.openRunWaterfall = r => { switchView('waterfall'); loadWaterfall(r); };
 window.appendQueryToken = tok => {
   state.query = (state.query ? state.query.trim() + ' ' : '') + tok;
   els.queryInput.value = state.query;
+  switchView('events');
   renderTable();
 };
-window.copyText = txt => {
-  navigator.clipboard?.writeText(txt).then(() => showToast('Copied to clipboard'));
-};
+window.copyText = txt => { navigator.clipboard?.writeText(txt).then(() => showToast('Copied to clipboard')); };
 window.openModal = url => { els.modalImg.src = url; els.imgModal.style.display = 'flex'; };
 window.openArtifact = async (seq, index) => {
   const res = await apiFetch(`/api/artifacts/open?seq=${seq}&index=${index}`, { method: 'POST' });
@@ -970,12 +1282,395 @@ window.openArtifact = async (seq, index) => {
   showToast(data.message || (data.success ? 'Opened artifact' : 'Failed to open artifact'));
 };
 
-function renderFacets() {
-  // Machine / Run tree
-  const byMachine = new Map();
-  const stageMap = new Map();
-  const loggerMap = new Map();
+function switchView(view) {
+  state.activeView = view;
+  document.querySelectorAll('#viewTabs .vtab').forEach(b => b.classList.toggle('active', b.dataset.view === view));
+  const map = {
+    events: 'viewEvents', waterfall: 'viewWaterfall', timeline: 'viewTimeline',
+    patterns: 'viewPatterns', bubbleup: 'viewBubbleup', analytics: 'viewAnalytics', alerts: 'viewAlerts'
+  };
+  for (const [k, id] of Object.entries(map)) {
+    document.getElementById(id).classList.toggle('active', k === view);
+  }
+  if (view === 'waterfall') loadWaterfall();
+  else if (view === 'timeline') renderMultimodalTimeline();
+  else if (view === 'patterns') loadPatterns();
+  else if (view === 'bubbleup') runBubbleUp();
+  else if (view === 'analytics') runPipeQuery();
+  else if (view === 'alerts') loadAlertsAndControl();
+}
 
+// --- WATERFALL & RUN DIFF ---
+async function loadWaterfall(explicitRun) {
+  const sel = document.getElementById('wfRunSelect');
+  const runId = explicitRun !== undefined ? explicitRun : (sel.value || state.runFilter || '');
+  const res = await apiFetch(`/api/analyze/waterfall${runId ? `?runId=${encodeURIComponent(runId)}` : ''}`);
+  if (!res.ok) return;
+  const wf = await res.json();
+  const runs = wf.availableRuns || [];
+  const optsHtml = runs.map(r => `<option value="${esc(r)}">${esc(r)}</option>`).join('');
+  sel.innerHTML = optsHtml || '<option value="">(no runs)</option>';
+  if (wf.runId) sel.value = wf.runId;
+
+  const baseSel = document.getElementById('diffBaseSelect');
+  const targSel = document.getElementById('diffTargetSelect');
+  if (!baseSel.dataset.pop || baseSel.options.length !== runs.length) {
+    baseSel.innerHTML = optsHtml;
+    targSel.innerHTML = optsHtml;
+    baseSel.dataset.pop = '1';
+    if (runs.length >= 2) { baseSel.value = runs[1]; targSel.value = runs[0]; }
+  }
+
+  document.getElementById('wfMeta').textContent = wf.runId
+    ? `Run: ${wf.runId} | Total: ${wf.totalDurationMs}ms | Bars: ${(wf.bars || []).length} | Dead-air gaps: ${(wf.gaps || []).length}`
+    : 'No RunId events yet';
+
+  const bars = wf.bars || [];
+  const gaps = wf.gaps || [];
+  if (!bars.length) {
+    document.getElementById('wfBody').innerHTML = '<div style="color:var(--muted);">No stage/span bars found for this run.</div>';
+    return;
+  }
+  const rowH = 26, padTop = 26, labelW = 190, chartW = 760, rightPad = 90;
+  const totalW = labelW + chartW + rightPad;
+  const svgH = padTop + bars.length * rowH + 14;
+  const totMs = Math.max(1, wf.totalDurationMs || 1);
+
+  let svg = `<svg class="wf-svg" viewBox="0 0 ${totalW} ${svgH}" height="${Math.min(420, svgH)}">`;
+  for (let t = 0; t <= 4; t++) {
+    const gx = labelW + (t / 4) * chartW;
+    const msLbl = ((t / 4) * totMs).toFixed(0) + 'ms';
+    svg += `<line x1="${gx}" y1="18" x2="${gx}" y2="${svgH}" stroke="#1e293b" stroke-dasharray="3,3"/>`;
+    svg += `<text x="${gx + 2}" y="14" fill="#94a3b8" font-size="10" font-family="monospace">${msLbl}</text>`;
+  }
+  for (const g of gaps) {
+    const gx = labelW + (g.startOffsetMs / totMs) * chartW;
+    const gw = Math.max(2, (g.durationMs / totMs) * chartW);
+    svg += `<rect x="${gx}" y="20" width="${gw}" height="${svgH - 28}" fill="rgba(251,191,36,0.09)" stroke="rgba(251,191,36,0.35)" stroke-dasharray="2,2"><title>Dead-air gap: ${g.durationMs}ms (${esc(g.betweenStages)})</title></rect>`;
+  }
+  bars.forEach((b, idx) => {
+    const y = padTop + idx * rowH;
+    const bx = labelW + (b.startOffsetMs / totMs) * chartW;
+    const bw = Math.max(4, (b.durationMs / totMs) * chartW);
+    const fill = b.errorCount > 0 ? '#f87171' : (b.warnCount > 0 ? '#fbbf24' : '#38bdf8');
+    const icons = `${b.artifactCount > 0 ? ' 📷' : ''}${b.errorCount > 0 ? ' ✖' : ''}`;
+    svg += `<g style="cursor:pointer" onclick="filterByRunAndStage(${JSON.stringify(wf.runId || '')}, ${JSON.stringify(b.stage)})">
+      <text x="8" y="${y + 16}" fill="#e2e8f0" font-size="11.5" font-family="monospace">${esc(b.stage.slice(0, 22))}</text>
+      <rect x="${bx}" y="${y + 4}" width="${bw}" height="18" rx="4" fill="${fill}" opacity="0.88">
+        <title>${esc(b.stage)}: ${b.durationMs}ms (offset +${b.startOffsetMs}ms, ${b.eventCount} events, ${b.errorCount} errs)</title>
+      </rect>
+      <text x="${bx + bw + 6}" y="${y + 16}" fill="#94a3b8" font-size="10.5" font-family="monospace">${b.durationMs}ms${icons}</text>
+    </g>`;
+  });
+  svg += '</svg>';
+  document.getElementById('wfBody').innerHTML = svg;
+}
+window.filterByRunAndStage = (r, s) => {
+  state.runFilter = r || null;
+  state.stageFilter = s || null;
+  switchView('events');
+  renderFacets();
+  renderTable();
+};
+
+async function runDiffComparison() {
+  const b = document.getElementById('diffBaseSelect').value;
+  const t = document.getElementById('diffTargetSelect').value;
+  if (!b || !t) return;
+  const res = await apiFetch(`/api/analyze/run-diff?baseline=${encodeURIComponent(b)}&target=${encodeURIComponent(t)}`);
+  if (!res.ok) return;
+  const diff = await res.json();
+  const rows = (diff.stages || []).map(r => {
+    const cls = r.status === 'Regression' || r.status === 'NewError' ? 'sev-Error' : (r.status === 'Improved' ? 'sev-Info' : 'sev-Trace');
+    return `<tr>
+      <td class="mono">${esc(r.stage)}</td>
+      <td class="mono">${r.baselineAvgMs} ms</td>
+      <td class="mono">${r.targetAvgMs} ms</td>
+      <td class="mono">${r.deltaMs >= 0 ? '+' : ''}${r.deltaMs} ms (${r.ratio}x)</td>
+      <td class="mono">${r.baselineErrors} → ${r.targetErrors}</td>
+      <td><span class="sev-pill ${cls}">${esc(r.status)}</span></td>
+    </tr>`;
+  }).join('');
+  document.getElementById('diffBody').innerHTML = `
+    <div class="mono" style="font-size:11.5px;margin-bottom:6px;color:var(--muted);">
+      Total: ${diff.baselineTotalMs}ms → ${diff.targetTotalMs}ms (${diff.totalDeltaMs >= 0 ? '+' : ''}${diff.totalDeltaMs}ms)
+    </div>
+    <table class="props-table">
+      <thead><tr><th>Stage</th><th>Baseline Avg</th><th>Target Avg</th><th>Delta / Ratio</th><th>Errors</th><th>Status</th></tr></thead>
+      <tbody>${rows}</tbody>
+    </table>`;
+}
+
+// --- MULTIMODAL TIMELINE SCRUBBER ---
+function renderMultimodalTimeline() {
+  const filtered = state.events.filter(matchesClientFilter);
+  const svg = document.getElementById('tlSvg');
+  const film = document.getElementById('tlFilmstrip');
+  if (!filtered.length) {
+    svg.innerHTML = '';
+    film.innerHTML = '<div style="color:var(--muted);">No events in current filter.</div>';
+    return;
+  }
+  const times = filtered.map(e => Date.parse(e.timestampUtc) || 0);
+  const minT = Math.min(...times);
+  const maxT = Math.max(minT + 1, Math.max(...times));
+
+  const seriesMap = new Map();
+  const palette = ['#38bdf8', '#34d399', '#fbbf24', '#c084fc', '#f87171'];
+  for (let i = 0; i < filtered.length; i++) {
+    const e = filtered[i], t = times[i];
+    if (e.elapsedMs != null) {
+      if (!seriesMap.has('ElapsedMs')) seriesMap.set('ElapsedMs', { unit: 'ms', pts: [] });
+      seriesMap.get('ElapsedMs').pts.push({ t, v: e.elapsedMs, seq: e.sequenceId });
+    }
+    for (const [k, raw] of Object.entries(e.properties || {})) {
+      const q = extractQuantity(raw);
+      if (q) {
+        if (!seriesMap.has(k)) seriesMap.set(k, { unit: q.displayUnit || q.kind, pts: [] });
+        seriesMap.get(k).pts.push({ t, v: q.siValue, seq: e.sequenceId });
+      }
+    }
+  }
+
+  const W = 900, H = 210, padL = 45, padR = 20, padT = 22, padB = 22;
+  const plotW = W - padL - padR, plotH = H - padT - padB;
+  let inner = '';
+  let sIdx = 0;
+  for (const [name, s] of seriesMap.entries()) {
+    const col = palette[sIdx % palette.length];
+    const minV = Math.min(...s.pts.map(p => p.v));
+    const maxV = Math.max(minV + 1e-6, Math.max(...s.pts.map(p => p.v)));
+    const coords = s.pts.map(p => {
+      const x = padL + ((p.t - minT) / (maxT - minT)) * plotW;
+      const y = padT + plotH - ((p.v - minV) / (maxV - minV)) * plotH;
+      return `${x.toFixed(1)},${y.toFixed(1)}`;
+    }).join(' ');
+    inner += `<polyline fill="none" stroke="${col}" stroke-width="2" points="${coords}"/>`;
+    for (const p of s.pts) {
+      const x = padL + ((p.t - minT) / (maxT - minT)) * plotW;
+      const y = padT + plotH - ((p.v - minV) / (maxV - minV)) * plotH;
+      inner += `<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="3" fill="${col}"><title>${esc(name)}: ${p.v} ${esc(s.unit)} (#${p.seq})</title></circle>`;
+    }
+    inner += `<text x="${padL + sIdx * 135}" y="14" fill="${col}" font-size="11" font-family="monospace">● ${esc(name)} (${esc(s.unit)})</text>`;
+    sIdx++;
+    if (sIdx >= 5) break;
+  }
+  inner += `<line id="tlCursorLine" x1="${padL}" y1="${padT}" x2="${padL}" y2="${H - padB}" stroke="#f8fafc" stroke-width="1.5" stroke-dasharray="3,2"/>`;
+  svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
+  svg.innerHTML = inner;
+
+  const shots = [];
+  for (let i = 0; i < filtered.length; i++) {
+    const e = filtered[i];
+    (e.artifacts || []).forEach((a, aIdx) => {
+      if (a.kind === 'screenshot') {
+        shots.push({ seq: e.sequenceId, t: times[i], stage: e.stage || e.logger, url: authUrl(`/api/artifacts/file?seq=${e.sequenceId}&index=${aIdx}`), label: a.label || 'Screenshot' });
+      }
+    });
+  }
+  film.innerHTML = shots.length ? shots.map((sh, i) => `
+    <div class="film-card" data-shot-idx="${i}" onclick="scrubToTimestamp(${sh.t})">
+      <img src="${sh.url}" alt="${esc(sh.label)}" />
+      <div class="mono" style="font-size:10px;color:var(--muted);margin-top:3px;">#${sh.seq} ${esc(sh.stage)}</div>
+    </div>`).join('') : '<div style="color:var(--muted);">No PNG screenshots in current filter.</div>';
+
+  const scrub = document.getElementById('tlScrubber');
+  const updateCursor = () => {
+    const frac = Number(scrub.value) / 1000;
+    const curT = minT + frac * (maxT - minT);
+    const cx = padL + frac * plotW;
+    const line = document.getElementById('tlCursorLine');
+    if (line) { line.setAttribute('x1', cx); line.setAttribute('x2', cx); }
+
+    const readouts = [`t=${new Date(curT).toISOString().substring(11, 23)}`];
+    for (const [name, s] of seriesMap.entries()) {
+      let nearest = s.pts[0];
+      for (const p of s.pts) if (Math.abs(p.t - curT) < Math.abs(nearest.t - curT)) nearest = p;
+      if (nearest) readouts.push(`${name}=${nearest.v}`);
+    }
+    document.getElementById('tlCursorReadout').textContent = readouts.join(' | ');
+
+    const nearEvts = filtered
+      .map((e, i) => ({ e, dt: Math.abs(times[i] - curT) }))
+      .sort((a, b) => a.dt - b.dt)
+      .slice(0, 4)
+      .map(x => `<div class="tree-item" onclick="selectEvent(${x.e.sequenceId});switchView('events')">
+        <span class="mono">#${x.e.sequenceId} ${esc(x.e.stage || x.e.logger)} — ${esc(x.e.message)}</span>
+        <span class="badge">${fmtTime(x.e.timestampUtc)}</span>
+      </div>`).join('');
+    document.getElementById('tlNearestEvents').innerHTML = nearEvts;
+
+    if (shots.length) {
+      let bestShot = 0;
+      shots.forEach((sh, i) => { if (Math.abs(sh.t - curT) < Math.abs(shots[bestShot].t - curT)) bestShot = i; });
+      film.querySelectorAll('.film-card').forEach((c, i) => c.classList.toggle('active', i === bestShot));
+      const bs = shots[bestShot];
+      document.getElementById('tlPreviewBox').innerHTML = `
+        <img src="${bs.url}" style="width:100%;max-height:170px;object-fit:contain;border-radius:6px;cursor:zoom-in;" onclick="openModal('${bs.url}')"/>
+        <div class="mono" style="font-size:11px;margin-top:4px;">#${bs.seq} ${esc(bs.stage)} (${fmtTime(new Date(bs.t).toISOString())})</div>`;
+    }
+  };
+  scrub.oninput = updateCursor;
+  window.scrubToTimestamp = t => {
+    scrub.value = Math.round(((t - minT) / (maxT - minT)) * 1000);
+    updateCursor();
+  };
+  updateCursor();
+}
+
+// --- DRAIN3 PATTERNS ---
+async function loadPatterns() {
+  const q = encodeURIComponent(state.query || '');
+  const res = await apiFetch(`/api/analyze/patterns?q=${q}&max=100`);
+  if (!res.ok) return;
+  const pats = await res.json();
+  document.getElementById('patMeta').textContent = `${pats.length} mined clusters`;
+  if (!pats.length) {
+    document.getElementById('patternsBody').innerHTML = '<div style="color:var(--muted);">No patterns mined yet.</div>';
+    return;
+  }
+  const rows = pats.map(p => {
+    const maxB = Math.max(1, ...(p.sparkline || [1]));
+    const spBars = (p.sparkline || []).map(n => `<rect x="0" y="0" width="4" height="${Math.max(2, Math.round((n / maxB) * 14))}"/>`).join('');
+    const spSvg = `<svg width="60" height="16">${(p.sparkline || []).map((n, i) => {
+      const h = Math.max(1, (n / maxB) * 14);
+      return `<rect x="${i * 6}" y="${15 - h}" width="4" height="${h}" fill="${p.errorCount > 0 ? '#f87171' : '#38bdf8'}"/>`;
+    }).join('')}</svg>`;
+    const firstWord = (p.template || '').split(' ').find(w => w && w !== '<*>' && !w.startsWith('{')) || p.sampleMessage.slice(0, 20);
+    return `<tr>
+      <td class="mono">${esc(p.patternId)} ${p.isNew ? '<span class="badge err">NEW</span>' : ''}</td>
+      <td class="mono">${p.count} (${p.percentage}%)</td>
+      <td class="mono">${p.errorCount}</td>
+      <td>${spSvg}</td>
+      <td class="mono" style="white-space:normal;">${esc(p.template)}</td>
+      <td style="white-space:nowrap;">
+        <button class="prop-act" onclick='appendQueryToken(${JSON.stringify(firstWord)})'>Filter</button>
+        <button class="prop-act" onclick='appendQueryToken(${JSON.stringify("-" + firstWord)})'>Hide</button>
+      </td>
+    </tr>`;
+  }).join('');
+  document.getElementById('patternsBody').innerHTML = `<table class="props-table">
+    <thead><tr><th>ID</th><th>Count</th><th>Err</th><th>Trend</th><th>Template</th><th>Actions</th></tr></thead>
+    <tbody>${rows}</tbody></table>`;
+}
+
+// --- BUBBLEUP ---
+async function runBubbleUp() {
+  const aq = document.getElementById('buAnomalyInput').value.trim();
+  const bq = document.getElementById('buBaselineInput').value.trim();
+  const res = await apiFetch('/api/analyze/bubbleup', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ anomalyQuery: aq || null, baselineQuery: bq || null })
+  });
+  if (!res.ok) return;
+  const rep = await res.json();
+  const dims = rep.dimensions || [];
+  if (!dims.length) {
+    document.getElementById('bubbleupBody').innerHTML = `<div style="color:var(--muted);">Selection: ${rep.selectionCount} | Baseline: ${rep.baselineCount} — No diverging dimensions found.</div>`;
+    return;
+  }
+  const html = `<div class="mono" style="font-size:11.5px;color:var(--muted);margin-bottom:8px;">Selection: ${rep.selectionCount} events vs Baseline: ${rep.baselineCount} events</div>` +
+    dims.map(d => {
+      const bars = (d.topDeltas || []).map(v => `
+        <div style="display:grid;grid-template-columns:170px 1fr 130px;gap:8px;align-items:center;margin:4px 0;">
+          <span class="mono" style="overflow:hidden;text-overflow:ellipsis;" title="${esc(v.value)}">${esc(v.value)}</span>
+          <div class="bar-bg"><div class="bar-fill" style="width:${Math.min(100, v.selectionPct)}%;background:${v.deltaPct >= 0 ? '#f87171' : '#38bdf8'};"></div></div>
+          <span class="mono" style="font-size:11px;text-align:right;">${v.selectionPct}% vs ${v.baselinePct}%</span>
+        </div>`).join('');
+      return `<div class="card" style="margin-bottom:8px;">
+        <div class="card-title"><span>${esc(d.field)}</span><span class="badge">JSD ${d.divergenceScore}</span></div>
+        ${bars}
+      </div>`;
+    }).join('');
+  document.getElementById('bubbleupBody').innerHTML = html;
+}
+window.runBuPreset = q => { document.getElementById('buAnomalyInput').value = q; runBubbleUp(); };
+
+// --- PIPE ANALYTICS ---
+async function runPipeQuery() {
+  const q = document.getElementById('pipeQueryInput').value.trim();
+  if (!q) return;
+  const res = await apiFetch('/api/analyze/pipe', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ query: q })
+  });
+  if (!res.ok) return;
+  const data = await res.json();
+  const cols = data.columns || [];
+  const rows = data.rows || [];
+  if (!rows.length) {
+    document.getElementById('pipeBody').innerHTML = `<div style="color:var(--muted);">Matched ${data.matchedEvents} events, 0 rows returned.</div>`;
+    return;
+  }
+  const numCol = cols.find(c => typeof rows[0][c] === 'number');
+  const lblCol = cols.find(c => c !== numCol) || cols[0];
+  let chartHtml = '';
+  if (numCol && rows.length > 0) {
+    const maxV = Math.max(1e-6, ...rows.map(r => Number(r[numCol]) || 0));
+    chartHtml = `<div style="margin-bottom:10px;">` + rows.slice(0, 12).map(r => {
+      const val = Number(r[numCol]) || 0;
+      const pct = Math.max(2, (val / maxV) * 100);
+      return `<div style="display:grid;grid-template-columns:180px 1fr 90px;gap:8px;align-items:center;margin:3px 0;">
+        <span class="mono" style="overflow:hidden;text-overflow:ellipsis;">${esc(r[lblCol])}</span>
+        <div class="bar-bg"><div class="bar-fill" style="width:${pct}%;background:#38bdf8;"></div></div>
+        <span class="mono" style="text-align:right;">${val}</span>
+      </div>`;
+    }).join('') + `</div>`;
+  }
+  const ths = cols.map(c => `<th>${esc(c)}</th>`).join('');
+  const trs = rows.map(r => `<tr>${cols.map(c => `<td class="mono">${esc(r[c] ?? '')}</td>`).join('')}</tr>`).join('');
+  document.getElementById('pipeBody').innerHTML = `
+    <div class="mono" style="font-size:11px;color:var(--muted);margin-bottom:8px;">Matched ${data.matchedEvents} events → ${rows.length} rows (${esc(data.chartHint)})</div>
+    ${chartHtml}
+    <table class="props-table"><thead><tr>${ths}</tr></thead><tbody>${trs}</tbody></table>`;
+}
+window.runPipePreset = q => { document.getElementById('pipeQueryInput').value = q; runPipeQuery(); };
+
+// --- ALERTS & REMOTE LEVEL CONTROL ---
+async function loadAlertsAndControl() {
+  const [rRes, hRes, cRes] = await Promise.all([
+    apiFetch('/api/alerts'),
+    apiFetch('/api/alerts/history?limit=50'),
+    apiFetch('/api/control/levels')
+  ]);
+  if (rRes.ok) {
+    const rules = await rRes.json();
+    document.getElementById('alertsRulesBody').innerHTML = rules.length ? `<table class="props-table">
+      <thead><tr><th>Name</th><th>Query</th><th>Threshold</th><th>Webhook</th><th></th></tr></thead>
+      <tbody>${rules.map(r => `<tr>
+        <td>${esc(r.name)}</td><td class="mono">${esc(r.query)}</td>
+        <td class="mono">&ge;${r.thresholdCount} in ${r.windowSeconds}s</td>
+        <td class="mono">${esc(r.webhookUrl || '-')}</td>
+        <td><button class="danger" onclick="deleteAlertRule('${esc(r.id)}')">Del</button></td>
+      </tr>`).join('')}</tbody></table>` : '<div style="color:var(--muted);">No alert rules configured.</div>';
+  }
+  if (hRes.ok) {
+    const hist = await hRes.json();
+    state.alertCount = hist.length;
+    els.alertBadgePill.textContent = `Alerts: ${state.alertCount}`;
+    els.alertBadgePill.classList.toggle('err', state.alertCount > 0);
+    document.getElementById('alertsHistoryBody').innerHTML = hist.length ? `<table class="props-table">
+      <thead><tr><th>Time</th><th>Rule</th><th>Matches</th><th>Seq</th><th>Message</th></tr></thead>
+      <tbody>${hist.map(t => `<tr>
+        <td class="mono">${fmtTime(t.triggeredUtc)}</td><td>${esc(t.ruleName)}</td>
+        <td class="mono">${t.matchCount}</td><td class="mono">#${t.sampleSeq}</td><td>${esc(t.message)}</td>
+      </tr>`).join('')}</tbody></table>` : '<div style="color:var(--muted);">No alerts triggered yet.</div>';
+  }
+  if (cRes.ok) {
+    const ctrl = await cRes.json();
+    document.getElementById('ctrlDefaultSpec').value = ctrl.defaultFilterSpec || '';
+    document.getElementById('ctrlMeta').textContent = `v${ctrl.version} (${fmtTime(ctrl.updatedUtc)})`;
+  }
+}
+window.deleteAlertRule = async id => {
+  await apiFetch(`/api/alerts/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  loadAlertsAndControl();
+};
+
+function renderFacets() {
+  const byMachine = new Map(), stageMap = new Map(), loggerMap = new Map();
   for (const evt of state.events) {
     const m = evt.machine || '(unknown)';
     if (!byMachine.has(m)) byMachine.set(m, new Map());
@@ -985,7 +1680,6 @@ function renderFacets() {
     const rs = runs.get(r);
     rs.count++;
     if (evt.level === 'Error' || evt.level === 'Fatal') rs.errs++;
-
     if (evt.stage) {
       if (!stageMap.has(evt.stage)) stageMap.set(evt.stage, { count: 0, errs: 0, sumMs: 0, nMs: 0 });
       const st = stageMap.get(evt.stage);
@@ -993,14 +1687,12 @@ function renderFacets() {
       if (evt.level === 'Error' || evt.level === 'Fatal') st.errs++;
       if (evt.elapsedMs != null) { st.sumMs += evt.elapsedMs; st.nMs++; }
     }
-
     const lg = evt.logger || 'App';
     if (!loggerMap.has(lg)) loggerMap.set(lg, { count: 0, errs: 0 });
     const ls = loggerMap.get(lg);
     ls.count++;
     if (evt.level === 'Error' || evt.level === 'Fatal') ls.errs++;
   }
-
   let mHtml = '';
   for (const [m, runs] of [...byMachine.entries()].sort()) {
     let mCount = 0, mErrs = 0;
@@ -1020,28 +1712,16 @@ function renderFacets() {
     }
   }
   els.machineTree.innerHTML = mHtml || '<div style="color:var(--muted);font-size:12px;">No events yet.</div>';
-
-  els.stageFacets.innerHTML = [...stageMap.entries()]
-    .sort((a, b) => b[1].count - a[1].count)
-    .slice(0, 10)
+  els.stageFacets.innerHTML = [...stageMap.entries()].sort((a, b) => b[1].count - a[1].count).slice(0, 10)
     .map(([s, st]) => {
       const avg = st.nMs ? `${(st.sumMs / st.nMs).toFixed(0)}ms` : '';
       const sel = state.stageFilter === s ? 'selected' : '';
-      return `<div class="tree-item ${sel}" data-stage="${esc(s)}">
-        <span>${esc(s)}</span>
-        <span>${avg ? `<span class="badge">${avg}</span> ` : ''}<span class="badge">${st.count}</span></span>
-      </div>`;
+      return `<div class="tree-item ${sel}" data-stage="${esc(s)}"><span>${esc(s)}</span><span>${avg ? `<span class="badge">${avg}</span> ` : ''}<span class="badge">${st.count}</span></span></div>`;
     }).join('') || '<div style="color:var(--muted);font-size:11.5px;">No stages yet.</div>';
-
-  els.loggerFacets.innerHTML = [...loggerMap.entries()]
-    .sort((a, b) => b[1].count - a[1].count)
-    .slice(0, 10)
+  els.loggerFacets.innerHTML = [...loggerMap.entries()].sort((a, b) => b[1].count - a[1].count).slice(0, 10)
     .map(([lg, st]) => {
       const sel = state.loggerFilter === lg ? 'selected' : '';
-      return `<div class="tree-item ${sel}" data-logger="${esc(lg)}">
-        <span style="overflow:hidden;text-overflow:ellipsis;">${esc(lg)}</span>
-        <span><span class="badge">${st.count}</span>${st.errs ? ` <span class="badge err">${st.errs}</span>` : ''}</span>
-      </div>`;
+      return `<div class="tree-item ${sel}" data-logger="${esc(lg)}"><span style="overflow:hidden;text-overflow:ellipsis;">${esc(lg)}</span><span><span class="badge">${st.count}</span>${st.errs ? ` <span class="badge err">${st.errs}</span>` : ''}</span></div>`;
     }).join('') || '<div style="color:var(--muted);font-size:11.5px;">No loggers yet.</div>';
 }
 
@@ -1050,9 +1730,23 @@ function renderSavedFilters() {
     <div class="tree-item" data-filter-name="${esc(f.name)}">
       <span>${esc(f.name)}</span>
       <button data-del-filter="${esc(f.name)}" style="padding:1px 5px;font-size:10px;" title="Delete filter">x</button>
-    </div>
-  `).join('');
+    </div>`).join('');
 }
+
+function renderColorRulesModal() {
+  document.getElementById('colorRulesList').innerHTML = state.colorRules.length
+    ? state.colorRules.map(r => `<div class="tree-item">
+        <span><span style="display:inline-block;width:10px;height:10px;border-radius:2px;background:${esc(r.colorHex)};margin-right:6px;"></span><code class="mono">${esc(r.query)}</code></span>
+        <button class="danger" onclick="deleteColorRule('${esc(r.id)}')">Del</button>
+      </div>`).join('')
+    : '<div style="color:var(--muted);">No color rules yet.</div>';
+}
+window.deleteColorRule = async id => {
+  await apiFetch(`/api/color-rules/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  state.colorRules = state.colorRules.filter(r => r.id !== id);
+  renderColorRulesModal();
+  renderVirtualWindow();
+};
 
 function updatePauseUi() {
   els.liveDot.classList.toggle('paused', state.paused);
@@ -1076,15 +1770,30 @@ function syncLevelButtons() {
 }
 
 async function loadInitial() {
-  const [healthRes, eventsRes, filtersRes] = await Promise.all([
+  renderTableHeader();
+  const [healthRes, eventsRes, filtersRes, annRes, crRes, histRes] = await Promise.all([
     apiFetch('/api/health'),
     apiFetch('/api/events?limit=50000'),
-    apiFetch('/api/filters')
+    apiFetch('/api/filters'),
+    apiFetch('/api/annotations'),
+    apiFetch('/api/color-rules'),
+    apiFetch('/api/alerts/history?limit=50')
   ]);
   if (!healthRes.ok || !eventsRes.ok) return;
   const health = await healthRes.json();
   const evData = await eventsRes.json();
   state.savedFilters = filtersRes.ok ? await filtersRes.json() : [];
+  if (annRes.ok) {
+    state.annotations.clear();
+    for (const a of await annRes.json()) state.annotations.set(a.sequenceId, a);
+  }
+  state.colorRules = crRes.ok ? await crRes.json() : [];
+  if (histRes.ok) {
+    const h = await histRes.json();
+    state.alertCount = h.length;
+    els.alertBadgePill.textContent = `Alerts: ${state.alertCount}`;
+    els.alertBadgePill.classList.toggle('err', state.alertCount > 0);
+  }
 
   els.enginePill.textContent = health.engine || 'LogForge';
   els.portsPill.textContent = `TCP:${health.tcpPort ?? '-'} UDP:${health.udpPort ?? '-'}`;
@@ -1102,6 +1811,13 @@ function connectSse() {
   sse = new EventSource(authUrl(`/api/stream?afterSeq=${state.lastSeq}`));
   sse.onopen = () => { els.footerRight.textContent = 'SSE connected'; };
   sse.onerror = () => { els.footerRight.textContent = 'SSE reconnecting...'; };
+  sse.addEventListener('alert', e => {
+    const trig = JSON.parse(e.data);
+    state.alertCount++;
+    els.alertBadgePill.textContent = `Alerts: ${state.alertCount}`;
+    els.alertBadgePill.classList.add('err');
+    showToast(`🚨 Alert [${trig.ruleName}]: ${trig.message}`);
+  });
   sse.onmessage = e => {
     const evt = JSON.parse(e.data);
     state.lastSeq = Math.max(state.lastSeq, evt.sequenceId || 0);
@@ -1118,10 +1834,42 @@ function connectSse() {
 }
 
 // Event bindings
+document.querySelectorAll('#viewTabs .vtab').forEach(b => {
+  b.onclick = () => switchView(b.dataset.view);
+});
+els.alertBadgePill.onclick = () => switchView('alerts');
+
 els.body.addEventListener('click', e => {
   const tr = e.target.closest('tr[data-seq]');
   if (tr) selectEvent(Number(tr.dataset.seq));
 });
+els.body.addEventListener('contextmenu', e => {
+  const tr = e.target.closest('tr[data-seq]');
+  if (!tr) return;
+  e.preventDefault();
+  const seq = Number(tr.dataset.seq);
+  const evt = state.events.find(x => x.sequenceId === seq);
+  if (!evt) return;
+  selectEvent(seq);
+  const items = [
+    { label: '★ Toggle Bookmark (m)', fn: () => toggleBookmark(seq) },
+    { label: '⏱ Set as Δ Anchor', fn: () => setDeltaAnchor(seq) },
+    evt.runId ? { label: `Filter Run: ${evt.runId}`, fn: () => filterByRun(evt.runId) } : null,
+    evt.runId ? { label: `Open Waterfall: ${evt.runId}`, fn: () => openRunWaterfall(evt.runId) } : null,
+    evt.stage ? { label: `Filter Stage: ${evt.stage}`, fn: () => filterByStage(evt.stage) } : null,
+    { label: `Focus Logger: ${evt.logger}`, fn: () => appendQueryToken(`Logger=${evt.logger}`) },
+    { label: `Hide Logger: ${evt.logger}`, fn: () => appendQueryToken(`-Logger=${evt.logger}`) },
+    { label: 'BubbleUp Errors vs Baseline', fn: () => { switchView('bubbleup'); runBubbleUp(); } }
+  ].filter(Boolean);
+  els.ctxMenu.innerHTML = items.map((it, i) => `<div class="ctx-item" data-ci="${i}">${esc(it.label)}</div>`).join('');
+  els.ctxMenu.style.left = Math.min(window.innerWidth - 220, e.clientX) + 'px';
+  els.ctxMenu.style.top = Math.min(window.innerHeight - 260, e.clientY) + 'px';
+  els.ctxMenu.style.display = 'block';
+  els.ctxMenu.querySelectorAll('.ctx-item').forEach(el => {
+    el.onclick = () => { els.ctxMenu.style.display = 'none'; items[Number(el.dataset.ci)].fn(); };
+  });
+});
+document.addEventListener('click', () => { els.ctxMenu.style.display = 'none'; });
 
 document.querySelectorAll('.tab-btn').forEach(btn => {
   btn.onclick = () => {
@@ -1134,10 +1882,7 @@ document.querySelectorAll('.tab-btn').forEach(btn => {
 let virtRaf = 0;
 els.tableWrap.addEventListener('scroll', () => {
   if (!virtRaf) {
-    virtRaf = requestAnimationFrame(() => {
-      virtRaf = 0;
-      renderVirtualWindow();
-    });
+    virtRaf = requestAnimationFrame(() => { virtRaf = 0; renderVirtualWindow(); });
   }
   const atBottom = els.tableWrap.scrollHeight - els.tableWrap.scrollTop - els.tableWrap.clientHeight < 24;
   if (!atBottom && state.follow) {
@@ -1151,45 +1896,55 @@ els.btnFollow.onclick = () => {
   state.follow = !state.follow;
   els.btnFollow.textContent = state.follow ? 'Follow: ON' : 'Follow: OFF';
   els.btnFollow.classList.toggle('active', state.follow);
-  if (state.follow) {
-    els.tableWrap.scrollTop = els.tableWrap.scrollHeight;
-    renderVirtualWindow();
-  }
+  if (state.follow) { els.tableWrap.scrollTop = els.tableWrap.scrollHeight; renderVirtualWindow(); }
 };
-
 els.btnPause.onclick = () => {
   state.paused = !state.paused;
   if (!state.paused && state.buffered.length > 0) {
     state.events.push(...state.buffered);
     state.buffered = [];
-    renderFacets();
-    renderTable();
+    renderFacets(); renderTable();
   }
   updatePauseUi();
 };
-
 document.getElementById('btnDemo').onclick = async () => {
   await apiFetch('/api/demo', { method: 'POST' });
   showToast('Emitted LiveBarn demo events + PNG & Playwright trace');
 };
-
 document.getElementById('btnClear').onclick = async () => {
   await apiFetch('/api/clear', { method: 'POST' });
-  state.events = [];
-  state.buffered = [];
-  state.selectedSeq = null;
-  updatePauseUi();
-  renderFacets();
-  renderTable();
-  renderInspector();
+  state.events = []; state.buffered = []; state.selectedSeq = null;
+  updatePauseUi(); renderFacets(); renderTable(); renderInspector();
 };
-
 document.getElementById('btnExport').onclick = () => {
   const q = encodeURIComponent(state.query);
   const lvls = encodeURIComponent([...state.activeLevels].join(','));
   window.location.href = authUrl(`/api/export?levels=${lvls}&q=${q}`);
 };
-
+document.getElementById('btnExportBundle').onclick = () => {
+  const q = encodeURIComponent(state.query);
+  const lvls = encodeURIComponent([...state.activeLevels].join(','));
+  window.location.href = authUrl(`/api/export/bundle?levels=${lvls}&q=${q}`);
+};
+document.getElementById('btnColorRules').onclick = () => {
+  renderColorRulesModal();
+  els.colorRulesModal.style.display = 'flex';
+};
+document.getElementById('btnAddColorRule').onclick = async () => {
+  const q = document.getElementById('crQuery').value.trim();
+  const c = document.getElementById('crColor').value;
+  if (!q) return;
+  const res = await apiFetch('/api/color-rules', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name: q, query: q, colorHex: c })
+  });
+  if (res.ok) {
+    state.colorRules.push(await res.json());
+    document.getElementById('crQuery').value = '';
+    renderColorRulesModal();
+    renderVirtualWindow();
+  }
+};
 document.getElementById('btnToken').onclick = () => {
   const next = prompt('Enter LogForge API Bearer Token (blank to clear):', state.apiToken || '');
   if (next === null) return;
@@ -1198,7 +1953,6 @@ document.getElementById('btnToken').onclick = () => {
   else localStorage.removeItem('logforge_api_token');
   loadInitial().catch(err => showToast('Reload error: ' + err.message));
 };
-
 document.getElementById('btnTheme').onclick = () => {
   const html = document.documentElement;
   html.dataset.theme = html.dataset.theme === 'light' ? 'dark' : 'light';
@@ -1209,53 +1963,64 @@ document.getElementById('btnToggleSpark').onclick = e => {
   e.target.textContent = els.sparkBar.classList.contains('collapsed') ? 'Show Chart' : 'Hide Chart';
 };
 
+function jumpToNext(predicate, reverse = false) {
+  const filtered = state.events.filter(matchesClientFilter);
+  if (!filtered.length) return;
+  const curIdx = filtered.findIndex(x => x.sequenceId === state.selectedSeq);
+  const start = curIdx < 0 ? 0 : curIdx;
+  for (let step = 1; step <= filtered.length; step++) {
+    const idx = reverse
+      ? (start - step + filtered.length) % filtered.length
+      : (start + step) % filtered.length;
+    if (predicate(filtered[idx])) {
+      selectEvent(filtered[idx].sequenceId);
+      els.tableWrap.scrollTop = Math.max(0, idx * ROW_HEIGHT - els.tableWrap.clientHeight / 2);
+      renderVirtualWindow();
+      return;
+    }
+  }
+  showToast('No matching row found');
+}
+document.getElementById('btnJumpErr').onclick = () => jumpToNext(e => e.level === 'Error' || e.level === 'Fatal');
+document.getElementById('btnJumpBm').onclick = () => jumpToNext(e => state.annotations.get(e.sequenceId)?.bookmarked);
+
 document.getElementById('lvlGroup').addEventListener('click', e => {
   const btn = e.target.closest('button[data-lvl]');
   if (!btn) return;
   const lvl = btn.dataset.lvl;
   if (state.activeLevels.has(lvl)) state.activeLevels.delete(lvl);
   else state.activeLevels.add(lvl);
-  syncLevelButtons();
-  renderTable();
+  syncLevelButtons(); renderTable();
 });
-document.getElementById('btnLvlAll').onclick = () => {
-  state.activeLevels = new Set(['Trace', 'Debug', 'Info', 'Warn', 'Error', 'Fatal']);
-  syncLevelButtons(); renderTable();
-};
-document.getElementById('btnLvlWarnPlus').onclick = () => {
-  state.activeLevels = new Set(['Warn', 'Error', 'Fatal']);
-  syncLevelButtons(); renderTable();
-};
-document.getElementById('btnLvlErrPlus').onclick = () => {
-  state.activeLevels = new Set(['Error', 'Fatal']);
-  syncLevelButtons(); renderTable();
-};
+document.getElementById('btnLvlAll').onclick = () => { state.activeLevels = new Set(['Trace', 'Debug', 'Info', 'Warn', 'Error', 'Fatal']); syncLevelButtons(); renderTable(); };
+document.getElementById('btnLvlWarnPlus').onclick = () => { state.activeLevels = new Set(['Warn', 'Error', 'Fatal']); syncLevelButtons(); renderTable(); };
+document.getElementById('btnLvlErrPlus').onclick = () => { state.activeLevels = new Set(['Error', 'Fatal']); syncLevelButtons(); renderTable(); };
 
 document.querySelectorAll('.qchip[data-q]').forEach(ch => {
+  ch.onclick = () => { state.query = ch.dataset.q; els.queryInput.value = state.query; switchView('events'); renderTable(); };
+});
+document.querySelectorAll('.qchip[data-pipe]').forEach(ch => {
   ch.onclick = () => {
-    state.query = ch.dataset.q;
-    els.queryInput.value = state.query;
-    renderTable();
+    document.getElementById('pipeQueryInput').value = ch.dataset.pipe;
+    switchView('analytics');
   };
 });
 document.getElementById('btnClearQuery').onclick = () => {
-  state.query = '';
-  els.queryInput.value = '';
-  state.machineFilter = null;
-  state.runFilter = null;
-  state.stageFilter = null;
-  state.loggerFilter = null;
-  state.onlyArtifacts = false;
-  els.chkArtifacts.checked = false;
-  state.sinceMs = 0;
-  els.timeSelect.value = '0';
+  state.query = ''; els.queryInput.value = '';
+  state.machineFilter = null; state.runFilter = null; state.stageFilter = null; state.loggerFilter = null;
+  state.onlyArtifacts = false; els.chkArtifacts.checked = false;
+  state.sinceMs = 0; els.timeSelect.value = '0';
   state.activeLevels = new Set(['Trace', 'Debug', 'Info', 'Warn', 'Error', 'Fatal']);
-  syncLevelButtons();
-  renderFacets();
-  renderTable();
+  syncLevelButtons(); renderFacets(); renderTable();
 };
 
 els.queryInput.addEventListener('input', () => { state.query = els.queryInput.value; renderTable(); });
+els.queryInput.addEventListener('keydown', e => {
+  if (e.key === 'Enter' && splitUnquotedPipes(els.queryInput.value).length > 1) {
+    document.getElementById('pipeQueryInput').value = els.queryInput.value;
+    switchView('analytics');
+  }
+});
 els.timeSelect.addEventListener('change', () => { state.sinceMs = Number(els.timeSelect.value) || 0; renderTable(); });
 els.chkArtifacts.addEventListener('change', () => { state.onlyArtifacts = els.chkArtifacts.checked; renderTable(); });
 els.groupSelect.addEventListener('change', () => { state.groupBy = els.groupSelect.value; renderTable(); });
@@ -1279,10 +2044,37 @@ els.loggerFacets.addEventListener('click', e => {
   state.loggerFilter = state.loggerFilter === item.dataset.logger ? null : item.dataset.logger;
   renderFacets(); renderTable();
 });
-
 document.getElementById('btnResetGroup').onclick = () => { state.machineFilter = null; state.runFilter = null; renderFacets(); renderTable(); };
 document.getElementById('btnResetStage').onclick = () => { state.stageFilter = null; renderFacets(); renderTable(); };
 document.getElementById('btnResetLogger').onclick = () => { state.loggerFilter = null; renderFacets(); renderTable(); };
+
+document.getElementById('btnRefreshWf').onclick = () => loadWaterfall();
+document.getElementById('wfRunSelect').onchange = () => loadWaterfall();
+document.getElementById('btnRunDiff').onclick = () => runDiffComparison();
+document.getElementById('btnRefreshPatterns').onclick = () => loadPatterns();
+document.getElementById('btnRunBubbleUp').onclick = () => runBubbleUp();
+document.getElementById('btnRunPipe').onclick = () => runPipeQuery();
+document.getElementById('btnPushLevels').onclick = async () => {
+  const spec = document.getElementById('ctrlDefaultSpec').value.trim();
+  const res = await apiFetch('/api/control/levels', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ defaultFilterSpec: spec || null })
+  });
+  if (res.ok) { showToast('Pushed live LOGFORGE_FILTER override'); loadAlertsAndControl(); }
+};
+document.getElementById('btnAddAlert').onclick = async () => {
+  const name = document.getElementById('alName').value.trim();
+  const query = document.getElementById('alQuery').value.trim();
+  const thresholdCount = Number(document.getElementById('alThresh').value) || 1;
+  const windowSeconds = Number(document.getElementById('alWin').value) || 60;
+  const webhookUrl = document.getElementById('alWebhook').value.trim() || null;
+  if (!name) return showToast('Alert rule name is required');
+  const res = await apiFetch('/api/alerts', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name, query, thresholdCount, windowSeconds, webhookUrl, enabled: true })
+  });
+  if (res.ok) { document.getElementById('alName').value = ''; loadAlertsAndControl(); }
+};
 
 els.savedFiltersList.addEventListener('click', async e => {
   const del = e.target.closest('button[data-del-filter]');
@@ -1309,8 +2101,7 @@ els.savedFiltersList.addEventListener('click', async e => {
   state.stageFilter = f.stage || null;
   state.groupBy = f.groupBy || 'None';
   els.groupSelect.value = state.groupBy;
-  renderFacets();
-  renderTable();
+  renderFacets(); renderTable();
 });
 
 document.getElementById('btnSaveFilter').onclick = async () => {
@@ -1319,17 +2110,11 @@ document.getElementById('btnSaveFilter').onclick = async () => {
   const payload = {
     name: name.trim(),
     levels: [...state.activeLevels],
-    runId: state.runFilter,
-    machine: state.machineFilter,
-    stage: state.stageFilter,
-    searchQuery: state.query || null,
-    onlyWithArtifacts: state.onlyArtifacts,
-    groupBy: state.groupBy
+    runId: state.runFilter, machine: state.machineFilter, stage: state.stageFilter,
+    searchQuery: state.query || null, onlyWithArtifacts: state.onlyArtifacts, groupBy: state.groupBy
   };
   const res = await apiFetch('/api/filters', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload)
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload)
   });
   if (res.ok) {
     const saved = await res.json();
@@ -1342,19 +2127,26 @@ document.getElementById('btnSaveFilter').onclick = async () => {
 };
 
 document.addEventListener('keydown', e => {
-  if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') {
+  if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT' || e.target.tagName === 'TEXTAREA') {
     if (e.key === 'Escape') e.target.blur();
     return;
   }
   if (e.key === 'Escape') {
     els.imgModal.style.display = 'none';
     els.helpModal.style.display = 'none';
+    els.colorRulesModal.style.display = 'none';
+    els.ctxMenu.style.display = 'none';
     return;
   }
   if (e.key === '/') { e.preventDefault(); els.queryInput.focus(); return; }
   if (e.key === '?') { els.helpModal.style.display = 'flex'; return; }
   if (e.key === ' ') { e.preventDefault(); els.btnPause.click(); return; }
   if (e.key === 'f') { els.btnFollow.click(); return; }
+  if (e.key === 'm' && state.selectedSeq) { toggleBookmark(state.selectedSeq); return; }
+  if (e.key === 'u') { jumpToNext(x => state.annotations.get(x.sequenceId)?.bookmarked, false); return; }
+  if (e.key === 'U') { jumpToNext(x => state.annotations.get(x.sequenceId)?.bookmarked, true); return; }
+  if (e.key === 'e') { jumpToNext(x => x.level === 'Error' || x.level === 'Fatal', false); return; }
+  if (e.key === 'E') { jumpToNext(x => x.level === 'Error' || x.level === 'Fatal', true); return; }
   if (e.key === 'j' || e.key === 'ArrowDown' || e.key === 'k' || e.key === 'ArrowUp') {
     const filtered = state.events.filter(matchesClientFilter);
     if (!filtered.length) return;

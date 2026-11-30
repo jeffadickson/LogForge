@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text;
+using LogForge.Core.Analytics;
 using LogForge.Core.Models;
 using LogForge.Core.Query;
 using LogForge.Core.Storage;
@@ -113,8 +114,57 @@ public static class TuiRenderer
             state.EventScrollOffset = Math.Clamp(state.EventScrollOffset, 0, Math.Max(0, filtered.Count - bodyRows));
         }
 
-        // Saved filters modal overlay or body rows
-        if (state.InputMode == TuiInputMode.SavedFilters)
+        // Saved filters / Waterfall / Patterns modal overlay or body rows
+        if (state.InputMode == TuiInputMode.Waterfall)
+        {
+            var wf = WaterfallAnalyzer.BuildWaterfall(filtered, state.Filter.RunId);
+            for (int row = 0; row < bodyRows; row++)
+            {
+                if (row == 0)
+                {
+                    lines.Add(Colorize(PadOrTrim($" WATERFALL Run={wf.RunId ?? "*"} Total={wf.TotalDurationMs:F1}ms Gaps={wf.Gaps.Count} (Esc/v close)", width), useAnsiColors, "\x1b[46;30m"));
+                }
+                else if (row - 1 < wf.Bars.Count)
+                {
+                    var b = wf.Bars[row - 1];
+                    int barArea = Math.Max(10, width - 46);
+                    double tot = Math.Max(1.0, wf.TotalDurationMs);
+                    int startCol = (int)Math.Clamp((b.StartOffsetMs / tot) * barArea, 0, barArea - 1);
+                    int lenCol = (int)Math.Clamp((b.DurationMs / tot) * barArea, 1, barArea - startCol);
+                    var gantt = new string(' ', startCol) + new string('=', lenCol) + new string(' ', Math.Max(0, barArea - startCol - lenCol));
+                    var errTag = b.ErrorCount > 0 ? $"!{b.ErrorCount}" : "  ";
+                    var txt = $" {PadOrTrim(b.Stage, 18)} [{gantt}] {b.DurationMs,7:F1}ms {errTag}";
+                    lines.Add(Colorize(PadOrTrim(txt, width), useAnsiColors, b.ErrorCount > 0 ? "\x1b[91m" : "\x1b[36m"));
+                }
+                else
+                {
+                    lines.Add(new string(' ', width));
+                }
+            }
+        }
+        else if (state.InputMode == TuiInputMode.Patterns)
+        {
+            var patterns = DrainPatternMiner.Mine(filtered, Math.Max(10, bodyRows));
+            for (int row = 0; row < bodyRows; row++)
+            {
+                if (row == 0)
+                {
+                    lines.Add(Colorize(PadOrTrim($" DRAIN3 PATTERNS ({patterns.Count} clusters) (Esc/p close)", width), useAnsiColors, "\x1b[46;30m"));
+                }
+                else if (row - 1 < patterns.Count)
+                {
+                    var p = patterns[row - 1];
+                    var tag = p.IsNew ? "NEW" : "   ";
+                    var txt = $" {p.PatternId} {tag} {p.Count,5} ({p.Percentage,5:F1}%) err:{p.ErrorCount,-3} | {p.Template}";
+                    lines.Add(Colorize(PadOrTrim(txt, width), useAnsiColors, p.ErrorCount > 0 ? "\x1b[91m" : (p.IsNew ? "\x1b[33m" : "\x1b[37m")));
+                }
+                else
+                {
+                    lines.Add(new string(' ', width));
+                }
+            }
+        }
+        else if (state.InputMode == TuiInputMode.SavedFilters)
         {
             var saved = filterStore.GetAll();
             state.SelectedFilterIndex = saved.Count == 0 ? 0 : Math.Clamp(state.SelectedFilterIndex, 0, saved.Count - 1);
@@ -172,12 +222,22 @@ public static class TuiRenderer
                 {
                     var evt = filtered[eventIdx];
                     bool selected = eventIdx == state.SelectedEventIndex;
+                    bool bookmarked = state.Bookmarks.Contains(evt.SequenceId);
+                    string star = bookmarked ? "*" : " ";
+                    string timeCell = state.DeltaMode switch
+                    {
+                        TuiDeltaMode.DeltaPrev when eventIdx > 0 =>
+                            FormatDeltaMs((evt.TimestampUtc - filtered[eventIdx - 1].TimestampUtc).TotalMilliseconds),
+                        TuiDeltaMode.DeltaAnchor when state.AnchorSequenceId.HasValue =>
+                            FormatDeltaFromSeq(filtered, state.AnchorSequenceId.Value, evt.TimestampUtc),
+                        _ => evt.TimestampUtc.ToString("HH:mm:ss.fff", CultureInfo.InvariantCulture)
+                    };
                     string art = evt.Artifacts.Count > 0
                         ? (evt.Artifacts.Any(a => a.Kind == LogArtifact.KindPlaywrightTrace) ? "[IMG/TRC]" : "[IMG]")
                         : "";
                     string ms = evt.ElapsedMs.HasValue ? $"{evt.ElapsedMs.Value:F0}ms" : "";
                     string run = string.IsNullOrWhiteSpace(evt.RunId) ? evt.Machine : $"{evt.Machine}/{evt.RunId}";
-                    string lineText = $"{evt.TimestampUtc:HH:mm:ss.fff} {evt.Level.ToShortTag()} {PadOrTrim(run, 20)} {PadOrTrim(evt.Stage ?? "", 12)} {ms,6} {art} {evt.Message}";
+                    string lineText = $"{star}{timeCell} {evt.Level.ToShortTag()} {PadOrTrim(run, 20)} {PadOrTrim(evt.Stage ?? "", 12)} {ms,6} {art} {evt.Message}";
                     string cell = PadOrTrim(lineText, mainWidth);
                     if (selected)
                         cell = Colorize(cell, useAnsiColors, "\x1b[48;5;24;97;1m");
@@ -207,10 +267,29 @@ public static class TuiRenderer
         }
 
         // 4. Footer keybindings
-        string footer = " [Space]Pause [f]Follow [/]Query [s]Filters [1-6]Lvls [g]Sidebar [m]Group [o]OpenArtifact [w]Export [c]Clear [q]Quit";
+        string footer = " [Space]Pause [f]Follow [/]Query [b]Bm [u]JumpBm [e]JumpErr [t]Delta [v]Waterfall [p]Patterns [s]Filters [o]Open [w]Export [q]Quit";
         lines.Add(Colorize(PadOrTrim(footer, width), useAnsiColors, "\x1b[48;5;235;97m"));
 
         return new TuiRenderResult(lines.ToArray(), filtered, sidebarNodes);
+    }
+
+    private static string FormatDeltaFromSeq(IReadOnlyList<LogEvent> events, long anchorSeq, DateTimeOffset ts)
+    {
+        foreach (var e in events)
+        {
+            if (e.SequenceId == anchorSeq)
+                return FormatDeltaMs((ts - e.TimestampUtc).TotalMilliseconds);
+        }
+        return ts.ToString("HH:mm:ss.fff", CultureInfo.InvariantCulture);
+    }
+
+    private static string FormatDeltaMs(double ms)
+    {
+        string sign = ms >= 0 ? "+" : "-";
+        double abs = Math.Abs(ms);
+        if (abs < 1000) return $"{sign}{abs,7:F1}ms";
+        if (abs < 60_000) return $"{sign}{abs / 1000.0,7:F2}s ";
+        return $"{sign}{abs / 60_000.0,7:F2}m ";
     }
 
     private static string[] BuildDetailLines(LogEvent? evt, int width)

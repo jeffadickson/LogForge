@@ -10,7 +10,10 @@ pub fn parse_payload(payload: &str) -> Vec<LogEvent> {
     }
 
     if trimmed.starts_with('<') {
-        return parse_chainsaw_xml(trimmed);
+        let xml_events = parse_chainsaw_xml(trimmed);
+        if !xml_events.is_empty() {
+            return xml_events;
+        }
     }
 
     if trimmed.starts_with('[') {
@@ -27,11 +30,17 @@ pub fn parse_payload(payload: &str) -> Vec<LogEvent> {
             continue;
         }
         if l.starts_with('<') {
-            out.extend(parse_chainsaw_xml(l));
+            if let Some(sys_evt) = parse_syslog_line(l) {
+                out.push(sys_evt);
+            } else {
+                out.extend(parse_chainsaw_xml(l));
+            }
         } else if let Ok(val) = parse_json(l) {
             if let Some(evt) = LogEvent::from_json_value(&val) {
                 out.push(evt);
             }
+        } else if let Some(lf_evt) = parse_logfmt_line(l) {
+            out.push(lf_evt);
         }
     }
     out
@@ -277,4 +286,213 @@ fn decode_xml_entities(s: &str) -> String {
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
         .replace("&apos;", "'")
+}
+
+pub fn parse_logfmt_line(line: &str) -> Option<LogEvent> {
+    let s = line.trim();
+    if s.is_empty() || s.starts_with('{') || s.starts_with('<') {
+        return None;
+    }
+
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let eq_rel = s[i..].find('=')?;
+        if eq_rel == 0 {
+            return None;
+        }
+        let key = s[i..i + eq_rel].trim();
+        if key.is_empty() || key.chars().any(|c| c.is_whitespace()) {
+            return None;
+        }
+        i += eq_rel + 1;
+
+        let val = if i < bytes.len() && bytes[i] == b'"' {
+            i += 1;
+            let mut out = String::new();
+            let rest_chars: Vec<char> = s[i..].chars().collect();
+            let mut ci = 0usize;
+            while ci < rest_chars.len() && rest_chars[ci] != '"' {
+                if rest_chars[ci] == '\\' && ci + 1 < rest_chars.len() {
+                    ci += 1;
+                    out.push(match rest_chars[ci] {
+                        'n' => '\n',
+                        't' => '\t',
+                        'r' => '\r',
+                        other => other,
+                    });
+                } else {
+                    out.push(rest_chars[ci]);
+                }
+                ci += 1;
+            }
+            let consumed: usize = rest_chars[..ci.min(rest_chars.len())].iter().map(|c| c.len_utf8()).sum();
+            i += consumed;
+            if i < bytes.len() && bytes[i] == b'"' {
+                i += 1;
+            }
+            out
+        } else {
+            let start = i;
+            while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            s[start..i].to_string()
+        };
+        pairs.push((key.to_string(), val));
+    }
+
+    if pairs.len() < 2 {
+        return None;
+    }
+
+    let mut evt = LogEvent::default();
+    for (k, v) in pairs {
+        match k.to_ascii_lowercase().as_str() {
+            "ts" | "time" | "timestamp" | "timestamputc" => {
+                if let Some(ms) = crate::model::parse_iso_to_epoch_ms(&v) {
+                    evt.timestamp_epoch_ms = ms;
+                    evt.timestamp_utc = v;
+                }
+            }
+            "level" | "lvl" | "severity" => {
+                evt.level = LogSeverity::parse(&v).unwrap_or(LogSeverity::Info);
+            }
+            "msg" | "message" => evt.message = v,
+            "logger" | "component" | "caller" | "source" => {
+                if !v.trim().is_empty() {
+                    evt.logger = v;
+                }
+            }
+            "err" | "error" | "exception" => evt.exception = Some(v),
+            "runid" | "run_id" | "run" => evt.run_id = Some(v),
+            "machine" | "host" | "hostname" => {
+                if !v.trim().is_empty() {
+                    evt.machine = v;
+                }
+            }
+            "app" | "application" | "service" => evt.application = Some(v),
+            "stage" | "phase" => evt.stage = Some(v),
+            "elapsedms" | "elapsed_ms" | "dur_ms" | "duration_ms" => {
+                if let Ok(d) = v.parse::<f64>() {
+                    evt.elapsed_ms = Some(d);
+                }
+            }
+            _ => {
+                let jv = if let Ok(i) = v.parse::<i64>() {
+                    JsonValue::Int(i)
+                } else if let Ok(f) = v.parse::<f64>() {
+                    JsonValue::Float(f)
+                } else if v == "true" {
+                    JsonValue::Bool(true)
+                } else if v == "false" {
+                    JsonValue::Bool(false)
+                } else {
+                    JsonValue::Str(v)
+                };
+                evt.properties.insert(k, jv);
+            }
+        }
+    }
+    Some(evt.normalize_promoted_fields())
+}
+
+pub fn parse_syslog_line(line: &str) -> Option<LogEvent> {
+    let s = line.trim();
+    if !s.starts_with('<') {
+        return None;
+    }
+    let lower = s.to_ascii_lowercase();
+    if lower.starts_with("<log4j:") || lower.starts_with("<event") {
+        return None;
+    }
+    let close_pri = s.find('>')?;
+    if close_pri <= 1 || close_pri > 5 {
+        return None;
+    }
+    let pri: i64 = s[1..close_pri].parse().ok()?;
+    if pri < 0 {
+        return None;
+    }
+    let sev_code = pri & 0x7;
+    let facility = pri >> 3;
+    let level = match sev_code {
+        0 | 1 | 2 => LogSeverity::Fatal,
+        3 => LogSeverity::Error,
+        4 => LogSeverity::Warn,
+        5 | 6 => LogSeverity::Info,
+        7 => LogSeverity::Debug,
+        _ => LogSeverity::Info,
+    };
+
+    let rest = s[close_pri + 1..].trim_start();
+    let mut evt = LogEvent::default();
+    evt.level = level;
+    evt.properties.insert("SyslogFacility".into(), JsonValue::Int(facility));
+    evt.properties.insert("SyslogSeverity".into(), JsonValue::Int(sev_code));
+
+    if let Some(after_ver) = rest.strip_prefix("1 ") {
+        let parts: Vec<&str> = after_ver.splitn(6, ' ').collect();
+        if parts.len() >= 5 {
+            if parts[0] != "-" {
+                if let Some(ms) = crate::model::parse_iso_to_epoch_ms(parts[0]) {
+                    evt.timestamp_epoch_ms = ms;
+                    evt.timestamp_utc = parts[0].to_string();
+                }
+            }
+            if parts[1] != "-" {
+                evt.machine = parts[1].to_string();
+            }
+            let app = if parts[2] == "-" { "syslog" } else { parts[2] };
+            evt.logger = app.to_string();
+            evt.application = Some(app.to_string());
+            if parts[3] != "-" {
+                evt.process_id = parts[3].parse::<i64>().ok();
+            }
+            if parts[4] != "-" {
+                evt.properties.insert("MsgId".into(), JsonValue::Str(parts[4].to_string()));
+            }
+            let tail = parts.get(5).copied().unwrap_or("");
+            if let Some(msg) = tail.strip_prefix("- ") {
+                evt.message = msg.to_string();
+            } else if tail.starts_with('[') {
+                if let Some(sd_end) = tail.find("] ") {
+                    evt.properties.insert("StructuredData".into(), JsonValue::Str(tail[..=sd_end].to_string()));
+                    evt.message = tail[sd_end + 2..].to_string();
+                } else {
+                    evt.message = tail.to_string();
+                }
+            } else {
+                evt.message = tail.to_string();
+            }
+            return Some(evt);
+        }
+    }
+
+    if let Some((header, msg)) = rest.split_once(": ") {
+        let h_parts: Vec<&str> = header.split_whitespace().collect();
+        if h_parts.len() >= 4 {
+            evt.machine = h_parts[3].to_string();
+        }
+        let mut tag = h_parts.get(4).copied().unwrap_or("syslog").to_string();
+        if let (Some(bo), Some(bc)) = (tag.find('['), tag.find(']')) {
+            if bc > bo {
+                evt.process_id = tag[bo + 1..bc].parse::<i64>().ok();
+                tag = tag[..bo].to_string();
+            }
+        }
+        evt.logger = tag.clone();
+        evt.application = Some(tag);
+        evt.message = msg.to_string();
+        return Some(evt);
+    }
+
+    None
 }

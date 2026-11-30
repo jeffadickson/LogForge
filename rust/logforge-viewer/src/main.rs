@@ -10,8 +10,10 @@ use std::time::Duration;
 use logforge::{lf_info, lf_warn, Log, LogConfig, LogValue};
 use logforge_viewer::artifacts::ArtifactPolicy;
 use logforge_viewer::demo::{create_valid_playwright_trace_zip, create_valid_png};
+use logforge_viewer::mcp::McpServer;
+use logforge_viewer::redact::{RedactionConfig, RedactionMode};
 use logforge_viewer::web::WebServerOptions;
-use logforge_viewer::{EmbeddedOptions, LogForgeEmbedded, TuiOptions};
+use logforge_viewer::{EmbeddedOptions, GuiOptions, LogForgeEmbedded, TuiOptions};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -26,6 +28,8 @@ fn main() {
     let exit_code = match cmd {
         "web" => run_web(rest),
         "tui" => run_tui_cmd(rest),
+        "gui" => run_gui_cmd(rest),
+        "mcp" => run_mcp_cmd(rest),
         "demo" => run_demo_client(rest),
         "embedded-sample" => run_embedded_sample(rest),
         other => {
@@ -46,11 +50,18 @@ fn print_usage() {
          Commands:\n  \
          web [--port 5178] [--tcp-port 4560] [--udp-port 4561] [--bind 127.0.0.1]\n      \
          [--api-token <secret>] [--cors-origin <origin>] [--allow-insecure-remote]\n      \
-         [--artifact-root <dir>] [--strict-artifacts] [--data-dir <walDir>]\n      \
+         [--artifact-root <dir>] [--strict-artifacts] [--data-dir <walDir>] [--tail-sample]\n      \
+         [--redact-secrets] [--redact-mode erase|mask|hmac] [--redact-field <pat>] [--redact-key <secret>]\n      \
          [--max-line-bytes 1048576] [--max-connections 128] [--file <path>] [--demo] [--open]\n      \
-         Start standalone Flagship Web viewer + hardened TCP/UDP/HTTP/OTLP/Prometheus endpoints.\n\n  \
-         tui [--tcp-port 4560] [--udp-port 4561] [--web-port 0] [--data-dir <walDir>] [--file <path>] [--demo]\n      \
+         Start standalone Flagship Web viewer + hardened TCP/UDP/HTTP/OTLP/Prometheus/MCP endpoints.\n\n  \
+         tui [--tcp-port 4560] [--udp-port 4561] [--web-port 0] [--data-dir <walDir>] [--tail-sample]\n      \
+         [--redact-secrets] [--redact-mode erase|mask|hmac] [--file <path>] [--demo]\n      \
          Start interactive Truecolor ANSI terminal viewer.\n\n  \
+         gui [--tcp-port 4560] [--udp-port 4561] [--web-port 5178] [--data-dir <walDir>] [--tail-sample]\n      \
+         [--redact-secrets] [--redact-mode erase|mask|hmac] [--file <path>] [--demo]\n      \
+         Start zero-dependency native Rust Desktop GUI (Win32+GDI on Windows, Cocoa+WKWebView on macOS).\n\n  \
+         mcp [--data-dir <walDir>] [--file <path>] [--tcp-port 0] [--udp-port 0] [--demo]\n      \
+         Start built-in zero-dependency MCP JSON-RPC 2.0 server over stdio.\n\n  \
          demo [--tcp 127.0.0.1:4560] [--count 6]\n      \
          Stream Rust StaticLogger demo events + PNG & Playwright trace to a collector.\n\n  \
          embedded-sample [--port 5178] [--duration-sec 0]\n      \
@@ -89,6 +100,8 @@ fn run_web(args: &[String]) -> i32 {
         tcp_port: if tcp_port > 0 { Some(tcp_port) } else { None },
         udp_port: if udp_port > 0 { Some(udp_port) } else { None },
         data_dir,
+        tail_sampling_enabled: has_flag(args, "--tail-sample"),
+        redaction_config: configure_redaction(args),
         max_tcp_line_bytes,
         max_tcp_connections,
         tail_files: files,
@@ -148,6 +161,8 @@ fn run_tui_cmd(args: &[String]) -> i32 {
         tcp_port: if tcp_port > 0 { Some(tcp_port) } else { None },
         udp_port: if udp_port > 0 { Some(udp_port) } else { None },
         data_dir,
+        tail_sampling_enabled: has_flag(args, "--tail-sample"),
+        redaction_config: configure_redaction(args),
         tail_files: files,
         emit_demo_data: demo,
         ..EmbeddedOptions::default()
@@ -164,6 +179,102 @@ fn run_tui_cmd(args: &[String]) -> i32 {
         return 1;
     }
     0
+}
+
+fn run_gui_cmd(args: &[String]) -> i32 {
+    let tcp_port = parse_u16(args, "--tcp-port", 4560);
+    let udp_port = parse_u16(args, "--udp-port", 4561);
+    let web_port = parse_u16(args, "--web-port", 5178);
+    let data_dir = parse_str(args, "--data-dir").map(PathBuf::from);
+    let demo = has_flag(args, "--demo");
+    let files = get_all(args, "--file").into_iter().map(PathBuf::from).collect();
+
+    let forge = match LogForgeEmbedded::start(EmbeddedOptions {
+        web_port: if web_port > 0 { Some(web_port) } else { Some(0) },
+        tcp_port: if tcp_port > 0 { Some(tcp_port) } else { None },
+        udp_port: if udp_port > 0 { Some(udp_port) } else { None },
+        data_dir,
+        tail_sampling_enabled: has_flag(args, "--tail-sample"),
+        redaction_config: configure_redaction(args),
+        tail_files: files,
+        emit_demo_data: demo,
+        ..EmbeddedOptions::default()
+    }) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("Failed to start LogForge Rust GUI: {e}");
+            return 1;
+        }
+    };
+
+    if let Err(e) = forge.run_gui(Some(GuiOptions::default())) {
+        eprintln!("GUI exited with error: {e}");
+        return 1;
+    }
+    0
+}
+
+fn run_mcp_cmd(args: &[String]) -> i32 {
+    let tcp_port = parse_u16(args, "--tcp-port", 0);
+    let udp_port = parse_u16(args, "--udp-port", 0);
+    let data_dir = parse_str(args, "--data-dir").map(PathBuf::from);
+    let demo = has_flag(args, "--demo");
+    let files = get_all(args, "--file").into_iter().map(PathBuf::from).collect();
+    let artifact_roots: Vec<PathBuf> = get_all(args, "--artifact-root").into_iter().map(PathBuf::from).collect();
+    let strict_artifacts = has_flag(args, "--strict-artifacts");
+
+    let forge = match LogForgeEmbedded::start(EmbeddedOptions {
+        web_port: None,
+        tcp_port: if tcp_port > 0 { Some(tcp_port) } else { None },
+        udp_port: if udp_port > 0 { Some(udp_port) } else { None },
+        data_dir,
+        tail_sampling_enabled: has_flag(args, "--tail-sample"),
+        redaction_config: configure_redaction(args),
+        tail_files: files,
+        attach_static_logger: false,
+        emit_demo_data: demo,
+        ..EmbeddedOptions::default()
+    }) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("Failed to start LogForge Rust MCP: {e}");
+            return 1;
+        }
+    };
+
+    let mut policy = ArtifactPolicy::default();
+    policy.allowed_roots = artifact_roots;
+    policy.require_allowed_roots = strict_artifacts;
+    let mcp = McpServer::new(forge.store(), policy);
+    if let Err(e) = mcp.run_stdio() {
+        eprintln!("MCP stdio error: {e}");
+        return 1;
+    }
+    0
+}
+
+fn configure_redaction(args: &[String]) -> RedactionConfig {
+    let mut cfg = RedactionConfig::default();
+    let extra = get_all(args, "--redact-field");
+    let mode_raw = parse_str(args, "--redact-mode");
+    let key = parse_str(args, "--redact-key");
+    if has_flag(args, "--redact-secrets") || !extra.is_empty() || mode_raw.is_some() {
+        cfg.enabled = true;
+    }
+    if let Some(m) = mode_raw {
+        cfg.mode = match m.trim().to_ascii_lowercase().as_str() {
+            "mask" => RedactionMode::Mask,
+            "hmac" | "hmachash" => RedactionMode::HmacHash,
+            _ => RedactionMode::Erase,
+        };
+    }
+    if let Some(k) = key {
+        if !k.is_empty() {
+            cfg.hmac_key = k;
+        }
+    }
+    cfg.field_patterns.extend(extra);
+    cfg
 }
 
 fn run_demo_client(args: &[String]) -> i32 {

@@ -5,12 +5,15 @@ using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
+using System.Threading.Channels;
+using LogForge.Core.Analytics;
 using LogForge.Core.Artifacts;
 using LogForge.Core.Demo;
 using LogForge.Core.Models;
 using LogForge.Core.Protocol;
 using LogForge.Core.Query;
 using LogForge.Core.Storage;
+using LogForge.Host.Mcp;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Hosting.Server;
@@ -45,6 +48,9 @@ public sealed class LogForgeWebServer : IAsyncDisposable
     private readonly LogEventStore _store;
     private readonly SavedFilterStore _filterStore;
     private readonly Func<(int? TcpPort, int? UdpPort)>? _ingestPortProvider;
+    private readonly AlertEngine _alertEngine;
+    private readonly AnnotationStore _annotationStore;
+    private readonly RemoteLevelControlStore _levelControl;
     private WebApplication? _app;
     private LogForgeWebOptions _options = new();
     private byte[]? _tokenDigest;
@@ -52,11 +58,18 @@ public sealed class LogForgeWebServer : IAsyncDisposable
     public LogForgeWebServer(
         LogEventStore store,
         SavedFilterStore filterStore,
-        Func<(int? TcpPort, int? UdpPort)>? ingestPortProvider = null)
+        Func<(int? TcpPort, int? UdpPort)>? ingestPortProvider = null,
+        AlertEngine? alertEngine = null,
+        AnnotationStore? annotationStore = null,
+        RemoteLevelControlStore? levelControl = null)
     {
         _store = store ?? throw new ArgumentNullException(nameof(store));
         _filterStore = filterStore ?? throw new ArgumentNullException(nameof(filterStore));
         _ingestPortProvider = ingestPortProvider;
+        _alertEngine = alertEngine ?? store.Alerts ?? new AlertEngine();
+        _annotationStore = annotationStore ?? new AnnotationStore();
+        _levelControl = levelControl ?? new RemoteLevelControlStore();
+        _store.Alerts ??= _alertEngine;
     }
 
     public string Url { get; private set; } = string.Empty;
@@ -185,6 +198,8 @@ public sealed class LogForgeWebServer : IAsyncDisposable
                 var path = ctx.Request.Path.Value ?? "/";
                 bool isProtected =
                     path.StartsWith("/api/", StringComparison.OrdinalIgnoreCase) ||
+                    path.StartsWith("/ingest/", StringComparison.OrdinalIgnoreCase) ||
+                    path.Equals("/mcp", StringComparison.OrdinalIgnoreCase) ||
                     path.Equals("/v1/logs", StringComparison.OrdinalIgnoreCase) ||
                     path.Equals("/metrics", StringComparison.OrdinalIgnoreCase) ||
                     path.StartsWith("/opentelemetry.proto.", StringComparison.OrdinalIgnoreCase);
@@ -370,6 +385,14 @@ public sealed class LogForgeWebServer : IAsyncDisposable
         app.MapGet("/api/stream", async (HttpContext ctx) =>
         {
             _store.IncrementActiveSse();
+            var alertChannel = Channel.CreateBounded<AlertTrigger>(new BoundedChannelOptions(128)
+            {
+                FullMode = BoundedChannelFullMode.DropOldest
+            });
+            void OnAlert(AlertTrigger t) => alertChannel.Writer.TryWrite(t);
+            _alertEngine.OnAlertTriggered += OnAlert;
+            using var sseGate = new SemaphoreSlim(1, 1);
+
             try
             {
                 ctx.Response.Headers.CacheControl = "no-cache";
@@ -388,6 +411,21 @@ public sealed class LogForgeWebServer : IAsyncDisposable
                     }
                 }
 
+                var alertTask = Task.Run(async () =>
+                {
+                    await foreach (var trigger in alertChannel.Reader.ReadAllAsync(ctx.RequestAborted).ConfigureAwait(false))
+                    {
+                        await sseGate.WaitAsync(ctx.RequestAborted).ConfigureAwait(false);
+                        try
+                        {
+                            var json = JsonSerializer.Serialize(trigger, LogEventSerializer.JsonOptions);
+                            await ctx.Response.WriteAsync($"event: alert\ndata: {json}\n\n", ctx.RequestAborted).ConfigureAwait(false);
+                            await ctx.Response.Body.FlushAsync(ctx.RequestAborted).ConfigureAwait(false);
+                        }
+                        finally { sseGate.Release(); }
+                    }
+                }, ctx.RequestAborted);
+
                 await using var enumerator = _store.Subscribe(cancellationToken: ctx.RequestAborted).GetAsyncEnumerator(ctx.RequestAborted);
                 while (!ctx.RequestAborted.IsCancellationRequested)
                 {
@@ -405,11 +443,20 @@ public sealed class LogForgeWebServer : IAsyncDisposable
                     var evt = enumerator.Current;
                     if (evt.SequenceId <= lastSeq) continue;
                     lastSeq = evt.SequenceId;
-                    await WriteSseEventAsync(ctx.Response, evt, ctx.RequestAborted).ConfigureAwait(false);
+                    await sseGate.WaitAsync(ctx.RequestAborted).ConfigureAwait(false);
+                    try
+                    {
+                        await WriteSseEventAsync(ctx.Response, evt, ctx.RequestAborted).ConfigureAwait(false);
+                    }
+                    finally { sseGate.Release(); }
                 }
+                alertChannel.Writer.TryComplete();
+                try { await alertTask.ConfigureAwait(false); } catch { }
             }
             finally
             {
+                _alertEngine.OnAlertTriggered -= OnAlert;
+                alertChannel.Writer.TryComplete();
                 _store.DecrementActiveSse();
             }
         });
@@ -572,6 +619,220 @@ public sealed class LogForgeWebServer : IAsyncDisposable
             ctx.Response.ContentType = "application/x-ndjson; charset=utf-8";
             ctx.Response.Headers.ContentDisposition = "attachment; filename=\"logforge-export.ndjson\"";
             await _store.ExportNdjsonAsync(ctx.Response.Body, filter, ctx.RequestAborted).ConfigureAwait(false);
+        });
+
+        app.MapGet("/api/export/bundle", async (HttpContext ctx) =>
+        {
+            var filter = ParseFilterFromQuery(ctx.Request.Query);
+            using var ms = new MemoryStream();
+            IncidentBundleExporter.ExportToStream(
+                ms,
+                _store.GetSnapshot(),
+                filter,
+                _options.ArtifactPolicy,
+                _annotationStore,
+                ".NET 11");
+            ctx.Response.ContentType = "application/zip";
+            ctx.Response.Headers.ContentDisposition = "attachment; filename=\"logforge-incident.lfpack\"";
+            ms.Position = 0;
+            await ms.CopyToAsync(ctx.Response.Body, ctx.RequestAborted).ConfigureAwait(false);
+        });
+
+        app.MapPost("/ingest/clef", async (HttpRequest req) =>
+        {
+            var (tooLarge, bytes) = await ReadBoundedBytesAsync(req, _options.MaxRequestBodyBytes).ConfigureAwait(false);
+            if (tooLarge)
+            {
+                _store.IncrementDroppedOversized();
+                return Results.StatusCode(StatusCodes.Status413PayloadTooLarge);
+            }
+            var body = Encoding.UTF8.GetString(bytes);
+            if (LogEventSerializer.TryParsePayload(body, out var events))
+            {
+                var added = _store.AppendRange(events);
+                return Results.Json(new { ingested = added.Count, latestSeq = _store.LatestSequenceId }, LogEventSerializer.JsonOptions);
+            }
+            _store.IncrementDroppedParseError();
+            return Results.BadRequest(new { error = "Could not parse CLEF payload." });
+        });
+
+        app.MapPost("/api/analyze/bubbleup", async (HttpRequest req) =>
+        {
+            var (_, bytes) = await ReadBoundedBytesAsync(req, 1024 * 1024).ConfigureAwait(false);
+            string? anomalyQuery = null;
+            string? baselineQuery = null;
+            if (bytes.Length > 0)
+            {
+                try
+                {
+                    using var doc = JsonDocument.Parse(bytes);
+                    if (doc.RootElement.TryGetProperty("anomalyQuery", out var aq) && aq.ValueKind == JsonValueKind.String)
+                        anomalyQuery = aq.GetString();
+                    if (doc.RootElement.TryGetProperty("baselineQuery", out var bq) && bq.ValueKind == JsonValueKind.String)
+                        baselineQuery = bq.GetString();
+                }
+                catch { }
+            }
+            var anomalyFilter = string.IsNullOrWhiteSpace(anomalyQuery) ? null : new LogFilter { SearchQuery = anomalyQuery };
+            var baselineFilter = string.IsNullOrWhiteSpace(baselineQuery) ? null : new LogFilter { SearchQuery = baselineQuery };
+            var report = BubbleUpAnalyzer.Analyze(_store.GetSnapshot(), anomalyFilter, baselineFilter);
+            return Results.Json(report, LogEventSerializer.JsonOptions);
+        });
+
+        app.MapGet("/api/analyze/waterfall", (HttpRequest req) =>
+        {
+            var runId = req.Query["runId"].ToString();
+            var traceId = req.Query["traceId"].ToString();
+            var report = WaterfallAnalyzer.BuildWaterfall(
+                _store.GetSnapshot(),
+                string.IsNullOrWhiteSpace(runId) ? null : runId,
+                string.IsNullOrWhiteSpace(traceId) ? null : traceId);
+            return Results.Json(report, LogEventSerializer.JsonOptions);
+        });
+
+        app.MapGet("/api/analyze/run-diff", (HttpRequest req) =>
+        {
+            var baseline = req.Query["baseline"].ToString();
+            var target = req.Query["target"].ToString();
+            if (string.IsNullOrWhiteSpace(baseline) || string.IsNullOrWhiteSpace(target))
+                return Results.BadRequest(new { error = "Both 'baseline' and 'target' runId query params are required." });
+            var report = WaterfallAnalyzer.DiffRuns(_store.GetSnapshot(), baseline, target);
+            return Results.Json(report, LogEventSerializer.JsonOptions);
+        });
+
+        app.MapPost("/api/analyze/pipe", async (HttpRequest req) =>
+        {
+            var (_, bytes) = await ReadBoundedBytesAsync(req, 1024 * 1024).ConfigureAwait(false);
+            string query = string.Empty;
+            if (bytes.Length > 0)
+            {
+                try
+                {
+                    using var doc = JsonDocument.Parse(bytes);
+                    if (doc.RootElement.TryGetProperty("query", out var q) && q.ValueKind == JsonValueKind.String)
+                        query = q.GetString() ?? string.Empty;
+                }
+                catch { }
+            }
+            var res = PipeQueryEngine.Execute(_store.GetSnapshot(), query);
+            return Results.Json(res, LogEventSerializer.JsonOptions);
+        });
+
+        app.MapGet("/api/analyze/patterns", (HttpRequest req) =>
+        {
+            var filter = ParseFilterFromQuery(req.Query);
+            int max = int.TryParse(req.Query["max"], out var m) && m > 0 ? Math.Min(m, 500) : 100;
+            var filtered = LogQueryEvaluator.Filter(_store.GetSnapshot(), filter);
+            var patterns = DrainPatternMiner.Mine(filtered, max);
+            return Results.Json(patterns, LogEventSerializer.JsonOptions);
+        });
+
+        app.MapGet("/api/alerts", () =>
+            Results.Json(_alertEngine.GetRules(), LogEventSerializer.JsonOptions));
+
+        app.MapPost("/api/alerts", async (HttpRequest req) =>
+        {
+            var rule = await JsonSerializer.DeserializeAsync<AlertRule>(req.Body, LogEventSerializer.JsonOptions, req.HttpContext.RequestAborted).ConfigureAwait(false);
+            if (rule is null || string.IsNullOrWhiteSpace(rule.Name))
+                return Results.BadRequest(new { error = "Alert rule 'name' is required." });
+            var saved = _alertEngine.UpsertRule(rule);
+            return Results.Json(saved, LogEventSerializer.JsonOptions);
+        });
+
+        app.MapDelete("/api/alerts/{id}", (string id) =>
+            _alertEngine.DeleteRule(Uri.UnescapeDataString(id)) ? Results.Ok(new { deleted = true }) : Results.NotFound());
+
+        app.MapGet("/api/alerts/history", (HttpRequest req) =>
+        {
+            int limit = int.TryParse(req.Query["limit"], out var l) && l > 0 ? Math.Min(l, 500) : 100;
+            return Results.Json(_alertEngine.GetHistory(limit), LogEventSerializer.JsonOptions);
+        });
+
+        app.MapGet("/api/annotations", () =>
+            Results.Json(_annotationStore.GetAnnotations(), LogEventSerializer.JsonOptions));
+
+        app.MapPost("/api/annotations", async (HttpRequest req) =>
+        {
+            var body = await JsonSerializer.DeserializeAsync<EventAnnotation>(req.Body, LogEventSerializer.JsonOptions, req.HttpContext.RequestAborted).ConfigureAwait(false);
+            if (body is null || body.SequenceId <= 0)
+                return Results.BadRequest(new { error = "Valid 'sequenceId' is required." });
+            var saved = _annotationStore.UpsertAnnotation(body.SequenceId, body.Bookmarked, body.Note);
+            return Results.Json(saved, LogEventSerializer.JsonOptions);
+        });
+
+        app.MapDelete("/api/annotations/{seq:long}", (long seq) =>
+            _annotationStore.DeleteAnnotation(seq) ? Results.Ok(new { deleted = true }) : Results.NotFound());
+
+        app.MapGet("/api/color-rules", () =>
+            Results.Json(_annotationStore.GetColorRules(), LogEventSerializer.JsonOptions));
+
+        app.MapPost("/api/color-rules", async (HttpRequest req) =>
+        {
+            var rule = await JsonSerializer.DeserializeAsync<ColorRule>(req.Body, LogEventSerializer.JsonOptions, req.HttpContext.RequestAborted).ConfigureAwait(false);
+            if (rule is null || string.IsNullOrWhiteSpace(rule.Query))
+                return Results.BadRequest(new { error = "Color rule 'query' is required." });
+            var saved = _annotationStore.UpsertColorRule(rule);
+            return Results.Json(saved, LogEventSerializer.JsonOptions);
+        });
+
+        app.MapDelete("/api/color-rules/{id}", (string id) =>
+            _annotationStore.DeleteColorRule(Uri.UnescapeDataString(id)) ? Results.Ok(new { deleted = true }) : Results.NotFound());
+
+        app.MapGet("/api/control/levels", (HttpRequest req) =>
+        {
+            var appName = req.Query["app"].ToString();
+            var snap = _levelControl.GetSnapshot();
+            return Results.Json(new
+            {
+                version = snap.Version,
+                defaultFilterSpec = snap.DefaultFilterSpec,
+                effectiveFilterSpec = _levelControl.ResolveForApplication(string.IsNullOrWhiteSpace(appName) ? null : appName),
+                applicationSpecs = snap.ApplicationSpecs,
+                updatedUtc = snap.UpdatedUtc
+            }, LogEventSerializer.JsonOptions);
+        });
+
+        app.MapPost("/api/control/levels", async (HttpRequest req) =>
+        {
+            var (_, bytes) = await ReadBoundedBytesAsync(req, 512 * 1024).ConfigureAwait(false);
+            string? defaultSpec = null;
+            Dictionary<string, string>? appSpecs = null;
+            if (bytes.Length > 0)
+            {
+                using var doc = JsonDocument.Parse(bytes);
+                if (doc.RootElement.TryGetProperty("defaultFilterSpec", out var ds) && ds.ValueKind == JsonValueKind.String)
+                    defaultSpec = ds.GetString();
+                if (doc.RootElement.TryGetProperty("applicationSpecs", out var ap) && ap.ValueKind == JsonValueKind.Object)
+                {
+                    appSpecs = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                    foreach (var kv in ap.EnumerateObject())
+                    {
+                        if (kv.Value.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(kv.Value.GetString()))
+                            appSpecs[kv.Name] = kv.Value.GetString()!;
+                    }
+                }
+            }
+            var updated = _levelControl.Update(defaultSpec, appSpecs);
+            return Results.Json(updated, LogEventSerializer.JsonOptions);
+        });
+
+        var mcpServer = new LogForgeMcpServer(_store, _options.ArtifactPolicy);
+        app.MapPost("/mcp", async (HttpContext ctx) =>
+        {
+            var (tooLarge, bytes) = await ReadBoundedBytesAsync(ctx.Request, 1024 * 1024).ConfigureAwait(false);
+            if (tooLarge)
+            {
+                ctx.Response.StatusCode = StatusCodes.Status413PayloadTooLarge;
+                return;
+            }
+            var response = mcpServer.HandleJsonRpc(Encoding.UTF8.GetString(bytes));
+            if (string.IsNullOrEmpty(response))
+            {
+                ctx.Response.StatusCode = StatusCodes.Status204NoContent;
+                return;
+            }
+            ctx.Response.ContentType = "application/json; charset=utf-8";
+            await ctx.Response.WriteAsync(response, ctx.RequestAborted).ConfigureAwait(false);
         });
     }
 

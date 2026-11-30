@@ -5,12 +5,14 @@ use std::collections::VecDeque;
 use std::io;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
+use crate::alerts::AlertEngine;
 use crate::model::{default_machine_name, now_utc_iso_and_ms, LogEvent};
 use crate::protocol::parse_payload;
 use crate::query::{matches_filter, LogFilter};
+use crate::redact::RedactionPipeline;
 use crate::wal::{DiskWal, WalOptions};
 
 struct StoreInner {
@@ -24,6 +26,8 @@ pub struct LogEventStore {
     inner: RwLock<StoreInner>,
     subscribers: Mutex<Vec<SyncSender<LogEvent>>>,
     wal: Option<DiskWal>,
+    redactor: RwLock<Option<Arc<RedactionPipeline>>>,
+    alerts: RwLock<Option<Arc<AlertEngine>>>,
     started_at: Instant,
     dropped_oversized: AtomicU64,
     dropped_connections: AtomicU64,
@@ -45,6 +49,8 @@ impl LogEventStore {
             }),
             subscribers: Mutex::new(Vec::new()),
             wal: None,
+            redactor: RwLock::new(None),
+            alerts: RwLock::new(None),
             started_at: Instant::now(),
             dropped_oversized: AtomicU64::new(0),
             dropped_connections: AtomicU64::new(0),
@@ -90,6 +96,8 @@ impl LogEventStore {
             inner: RwLock::new(inner),
             subscribers: Mutex::new(Vec::new()),
             wal: Some(wal),
+            redactor: RwLock::new(None),
+            alerts: RwLock::new(None),
             started_at: Instant::now(),
             dropped_oversized: AtomicU64::new(0),
             dropped_connections: AtomicU64::new(0),
@@ -98,6 +106,22 @@ impl LogEventStore {
             active_http_connections: AtomicI64::new(0),
             active_sse_connections: AtomicI64::new(0),
         })
+    }
+
+    pub fn set_redactor(&self, redactor: Option<Arc<RedactionPipeline>>) {
+        *self.redactor.write().unwrap() = redactor;
+    }
+
+    pub fn set_alerts(&self, alerts: Option<Arc<AlertEngine>>) {
+        *self.alerts.write().unwrap() = alerts;
+    }
+
+    pub fn alerts(&self) -> Option<Arc<AlertEngine>> {
+        self.alerts.read().unwrap().clone()
+    }
+
+    pub fn wal(&self) -> Option<&DiskWal> {
+        self.wal.as_ref()
     }
 
     pub fn uptime_seconds(&self) -> f64 {
@@ -188,7 +212,10 @@ impl LogEventStore {
         self.inner.read().unwrap().total_ingested
     }
 
-    pub fn append(&self, evt: LogEvent) -> LogEvent {
+    pub fn append(&self, mut evt: LogEvent) -> LogEvent {
+        if let Some(ref redactor) = *self.redactor.read().unwrap() {
+            redactor.apply(&mut evt);
+        }
         let assigned = {
             let mut inner = self.inner.write().unwrap();
             let seq = inner.next_seq;
@@ -217,14 +244,24 @@ impl LogEventStore {
         if let Some(ref wal) = self.wal {
             wal.append_batch(std::slice::from_ref(&assigned));
         }
+        if let Some(ref alerts) = *self.alerts.read().unwrap() {
+            alerts.evaluate(&assigned);
+        }
 
         self.notify_subscribers(&[assigned.clone()]);
         assigned
     }
 
-    pub fn append_batch(&self, events: Vec<LogEvent>) -> Vec<LogEvent> {
+    pub fn append_batch(&self, mut events: Vec<LogEvent>) -> Vec<LogEvent> {
         if events.is_empty() {
             return Vec::new();
+        }
+        if let Some(ref redactor) = *self.redactor.read().unwrap() {
+            if redactor.enabled() {
+                for e in &mut events {
+                    redactor.apply(e);
+                }
+            }
         }
         let added = {
             let mut inner = self.inner.write().unwrap();
@@ -256,6 +293,11 @@ impl LogEventStore {
 
         if let Some(ref wal) = self.wal {
             wal.append_batch(&added);
+        }
+        if let Some(ref alerts) = *self.alerts.read().unwrap() {
+            for item in &added {
+                alerts.evaluate(item);
+            }
         }
 
         self.notify_subscribers(&added);

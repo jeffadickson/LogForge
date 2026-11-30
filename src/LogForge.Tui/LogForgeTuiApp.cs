@@ -111,6 +111,15 @@ public static class LogForgeTuiApp
             return true;
         }
 
+        if (state.InputMode is TuiInputMode.Waterfall or TuiInputMode.Patterns)
+        {
+            if (key.Key is ConsoleKey.Escape or ConsoleKey.V or ConsoleKey.P)
+            {
+                state.InputMode = TuiInputMode.Normal;
+            }
+            return true;
+        }
+
         if (state.InputMode == TuiInputMode.SavedFilters)
         {
             var filters = filterStore.GetAll();
@@ -175,6 +184,43 @@ public static class LogForgeTuiApp
                 var modes = Enum.GetValues<GroupByMode>();
                 state.Filter.GroupBy = modes[((int)state.Filter.GroupBy + 1) % modes.Length];
                 state.StatusMessage = $"GroupBy: {state.Filter.GroupBy}";
+                break;
+            case ConsoleKey.B:
+                if (frame.VisibleEvents.Count > 0)
+                {
+                    var evt = frame.VisibleEvents[Math.Clamp(state.SelectedEventIndex, 0, frame.VisibleEvents.Count - 1)];
+                    if (!state.Bookmarks.Remove(evt.SequenceId))
+                    {
+                        state.Bookmarks.Add(evt.SequenceId);
+                        state.AnchorSequenceId = evt.SequenceId;
+                        state.StatusMessage = $"Bookmarked #{evt.SequenceId}";
+                    }
+                    else
+                    {
+                        state.StatusMessage = $"Removed bookmark #{evt.SequenceId}";
+                    }
+                }
+                break;
+            case ConsoleKey.U:
+                JumpBookmark(state, frame.VisibleEvents, forward: (key.Modifiers & ConsoleModifiers.Shift) == 0);
+                break;
+            case ConsoleKey.E:
+                JumpError(state, frame.VisibleEvents, forward: (key.Modifiers & ConsoleModifiers.Shift) == 0);
+                break;
+            case ConsoleKey.T:
+                state.DeltaMode = state.DeltaMode switch
+                {
+                    TuiDeltaMode.Clock => TuiDeltaMode.DeltaPrev,
+                    TuiDeltaMode.DeltaPrev => TuiDeltaMode.DeltaAnchor,
+                    _ => TuiDeltaMode.Clock
+                };
+                state.StatusMessage = $"Time mode: {state.DeltaMode}";
+                break;
+            case ConsoleKey.V:
+                state.InputMode = state.InputMode == TuiInputMode.Waterfall ? TuiInputMode.Normal : TuiInputMode.Waterfall;
+                break;
+            case ConsoleKey.P:
+                state.InputMode = state.InputMode == TuiInputMode.Patterns ? TuiInputMode.Normal : TuiInputMode.Patterns;
                 break;
             case ConsoleKey.S:
                 if ((key.Modifiers & ConsoleModifiers.Shift) != 0)
@@ -275,6 +321,45 @@ public static class LogForgeTuiApp
         return true;
     }
 
+    private static void JumpBookmark(TuiState state, IReadOnlyList<LogEvent> visible, bool forward)
+    {
+        if (visible.Count == 0 || state.Bookmarks.Count == 0)
+        {
+            state.StatusMessage = "No bookmarks set (press b to bookmark)";
+            return;
+        }
+        state.IsFollowing = false;
+        int cur = Math.Clamp(state.SelectedEventIndex, 0, visible.Count - 1);
+        for (int step = 1; step <= visible.Count; step++)
+        {
+            int idx = forward ? (cur + step) % visible.Count : (cur - step + visible.Count) % visible.Count;
+            if (state.Bookmarks.Contains(visible[idx].SequenceId))
+            {
+                state.SelectedEventIndex = idx;
+                state.StatusMessage = $"Jumped to bookmark #{visible[idx].SequenceId}";
+                return;
+            }
+        }
+    }
+
+    private static void JumpError(TuiState state, IReadOnlyList<LogEvent> visible, bool forward)
+    {
+        if (visible.Count == 0) return;
+        state.IsFollowing = false;
+        int cur = Math.Clamp(state.SelectedEventIndex, 0, visible.Count - 1);
+        for (int step = 1; step <= visible.Count; step++)
+        {
+            int idx = forward ? (cur + step) % visible.Count : (cur - step + visible.Count) % visible.Count;
+            if (visible[idx].Level >= LogSeverity.Error)
+            {
+                state.SelectedEventIndex = idx;
+                state.StatusMessage = $"Jumped to error #{visible[idx].SequenceId}";
+                return;
+            }
+        }
+        state.StatusMessage = "No errors in current view";
+    }
+
     private static void ApplySidebarSelection(TuiState state, IReadOnlyList<SidebarNode> nodes)
     {
         if (nodes.Count == 0) return;
@@ -286,16 +371,26 @@ public static class LogForgeTuiApp
             : $"Filtered: {node.Machine} / {node.RunId ?? "*"}";
     }
 
+    private static string? _lastFramePayload;
+
     private static void DrawFrame(string[] lines)
     {
-        Console.SetCursorPosition(0, 0);
+        var sb = new System.Text.StringBuilder(lines.Length * 128 + 32);
+        // DECSET 2026 Synchronized Output: atomic tear-free frame swap on GPU terminals
+        // (Ghostty, WezTerm, Kitty, Alacritty, Windows Terminal)
+        sb.Append("\x1b[?2026h\x1b[H");
         for (int i = 0; i < lines.Length; i++)
         {
+            sb.Append(lines[i]);
             if (i < lines.Length - 1)
-                Console.WriteLine(lines[i]);
-            else
-                Console.Write(lines[i]);
+                sb.Append("\r\n");
         }
+        sb.Append("\x1b[?2026l");
+        var payload = sb.ToString();
+        if (string.Equals(payload, _lastFramePayload, StringComparison.Ordinal))
+            return;
+        _lastFramePayload = payload;
+        Console.Write(payload);
     }
 
     private static int SafeWindowWidth()
