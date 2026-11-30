@@ -86,7 +86,8 @@ public static class Program
             ("V2_Alerts_Annotations_LevelControl_And_IncidentBundle", TestV2AlertsAnnotationsAndBundleAsync),
             ("V2_WebServer_Routes_Auth_And_McpServer", TestV2WebRoutesAndMcpAsync),
             ("V2_CSharpSdk_FastWriterTemplatesHmacAndRemoteControl", TestV2CSharpSdkFeaturesAsync),
-            ("V2_ExtendedTransports_LanDiscovery_Ipc_TlsTcp_Serial", TestV2ExtendedTransportsAsync)
+            ("V2_ExtendedTransports_LanDiscovery_Ipc_TlsTcp_Serial", TestV2ExtendedTransportsAsync),
+            ("V3_FlightRecorder_Columnar_AnomalySimilarity_Shm_Replay_Mcp", TestV3EnginesAsync)
         };
 
         int failed = 0;
@@ -1563,10 +1564,10 @@ public static class Program
         var bndBytes = await http.GetByteArrayAsync("/api/export/bundle");
         Assert(bndBytes.Length > 4 && bndBytes[0] == (byte)'P' && bndBytes[1] == (byte)'K', "Bundle route did not return ZIP.");
 
-        // MCP HTTP: tools/list -> 8 tools, tools/call
+        // MCP HTTP: tools/list -> 10 tools, tools/call
         var mcpList = await http.PostAsJsonAsync("/mcp", new { jsonrpc = "2.0", id = 2, method = "tools/list" });
         var mcpListDoc = await mcpList.Content.ReadFromJsonAsync<JsonElement>();
-        Assert(mcpListDoc.GetProperty("result").GetProperty("tools").GetArrayLength() == 8, "Expected 8 MCP tools.");
+        Assert(mcpListDoc.GetProperty("result").GetProperty("tools").GetArrayLength() == 10, "Expected 10 MCP tools.");
 
         var mcpCall = await http.PostAsJsonAsync("/mcp", new
         {
@@ -1710,5 +1711,122 @@ public static class Program
         Assert(snap.Any(e => e.Message == "hello-over-ipc" && e.Level == LogSeverity.Error), "IPC event missing.");
         Assert(snap.Any(e => e.Message == "uart-json" && e.Properties.ContainsKey("SerialPort")), "Serial NDJSON event missing.");
         Assert(snap.Any(e => e.Message.Contains("stall detected") && e.Level == LogSeverity.Error), "Serial ESP32 plain-text error inference failed.");
+    }
+
+    private static async Task TestV3EnginesAsync()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), $"lf_v3_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            await using var forge = await LogForgeEmbedded.StartAsync(o =>
+            {
+                o.WebPort = 0;
+                o.TcpPort = null;
+                o.UdpPort = null;
+                o.AttachStaticLogger = false;
+            });
+
+            // Populate baseline + anomaly spike + similar error messages
+            for (int i = 0; i < 10; i++)
+            {
+                forge.Store.Append(new LogEvent
+                {
+                    TimestampUtc = DateTimeOffset.UtcNow.AddMilliseconds(i * 10),
+                    Level = LogSeverity.Info,
+                    Logger = "CaptureWorker",
+                    Machine = "RIG-01",
+                    RunId = "run-v3-1",
+                    Stage = "Encode",
+                    ElapsedMs = 10.0 + (i % 2),
+                    Message = $"Encoded frame {100 + i} for rink alpha in {10 + (i % 2)}ms"
+                });
+            }
+            var err1 = forge.Store.Append(new LogEvent
+            {
+                TimestampUtc = DateTimeOffset.UtcNow.AddMilliseconds(120),
+                Level = LogSeverity.Error,
+                Logger = "CaptureWorker",
+                Machine = "RIG-01",
+                RunId = "run-v3-1",
+                Stage = "Encode",
+                ElapsedMs = 420.0,
+                Message = "NVENC encoder timeout while encoding frame 111 for rink alpha"
+            });
+            forge.Store.Append(new LogEvent
+            {
+                TimestampUtc = DateTimeOffset.UtcNow.AddMilliseconds(130),
+                Level = LogSeverity.Error,
+                Logger = "CaptureWorker",
+                Machine = "RIG-01",
+                RunId = "run-v3-1",
+                Stage = "Upload",
+                ElapsedMs = 18.0,
+                Message = "NVENC encoder timeout while encoding frame 112 for rink beta"
+            });
+
+            // 1. CLP Columnar (.lfcol) encode + lossless decode
+            var allEvents = forge.Store.GetSnapshot();
+            var colEnc = ColumnarLogCodec.Encode(allEvents);
+            Assert(colEnc.EventCount == allEvents.Count && colEnc.Bytes.Length > 16, "Columnar encode failed.");
+            var decoded = ColumnarLogCodec.Decode(colEnc.Bytes);
+            Assert(decoded.Count == allEvents.Count && decoded[^2].Message == err1.Message, "Columnar lossless decode mismatch.");
+            var lfcolPath = Path.Combine(tempDir, "archive.lfcol");
+            await File.WriteAllBytesAsync(lfcolPath, colEnc.Bytes);
+
+            // 2. EWMA Change-Point Anomaly Detection + BM25 Similarity + InvestigateIncident
+            var anomalies = AnomalyAndSimilarityEngine.DetectChangePoints(allEvents);
+            Assert(anomalies.Count >= 1 && anomalies[0].SequenceId == err1.SequenceId, "Change-point anomaly not detected.");
+            var similar = AnomalyAndSimilarityEngine.FindSimilar(allEvents, err1.SequenceId, 5);
+            Assert(similar.Count >= 1 && similar[0].Message.Contains("NVENC encoder timeout"), "BM25 similarity failed.");
+            var dossier = AnomalyAndSimilarityEngine.InvestigateIncident(allEvents);
+            Assert(dossier.ErrorCount == 2 && dossier.ExecutiveSummary.Contains("change-point", StringComparison.OrdinalIgnoreCase), "InvestigateIncident failed.");
+
+            // 3. Distributed Black-Box Flight Recorder Trigger + auto .lfpack capture
+            var trig = await forge.FlightRecorder.TriggerDumpAsync(
+                "NVENC spike", "RIG-01", forge.Store, null, forge.Annotations, null, tempDir);
+            Assert(trig.Epoch == 1 && !string.IsNullOrEmpty(trig.BundlePath) && File.Exists(trig.BundlePath), "FlightRecorder auto-bundle failed.");
+
+            // 4. Shared-Memory Ring Buffer IPC
+            var shmPath = Path.Combine(tempDir, "ring.shm");
+            using (var shm = SharedMemoryRingTransport.CreateOrOpen(shmPath, 65536, ownsBackingFile: true))
+            {
+                Assert(shm.TryWriteUtf8("{\"message\":\"shm-ring-evt\",\"level\":\"Warn\"}"), "SHM write failed.");
+                int drained = shm.DrainIntoStore(forge.Store);
+                Assert(drained == 1 && forge.Store.GetSnapshot().Any(e => e.Message == "shm-ring-evt"), "SHM drain failed.");
+            }
+
+            // 5. Incident DVR Replayer (from .lfcol & .lfpack)
+            var replayStore = new LogEventStore(100);
+            var rep1 = await IncidentReplayer.ReplayAsync(lfcolPath, replayStore, 0.0);
+            Assert(rep1.ReplayedCount == allEvents.Count, "Replay from .lfcol failed.");
+            var rep2 = await IncidentReplayer.ReplayAsync(trig.BundlePath!, replayStore, 0.0);
+            Assert(rep2.ReplayedCount == allEvents.Count, "Replay from .lfpack failed.");
+
+            // 6. Web API + 10-tool MCP Server
+            using var http = new HttpClient { BaseAddress = new Uri(forge.WebUrl!) };
+            var invJson = await http.GetStringAsync("/api/analyze/investigate");
+            Assert(invJson.Contains("executiveSummary", StringComparison.OrdinalIgnoreCase), "GET /api/analyze/investigate failed.");
+            var anomJson = await http.GetStringAsync("/api/analyze/anomalies");
+            Assert(anomJson.Contains("zScore", StringComparison.OrdinalIgnoreCase), "GET /api/analyze/anomalies failed.");
+            var simJson = await http.GetStringAsync($"/api/analyze/similar?seq={err1.SequenceId}");
+            Assert(simJson.Contains("NVENC encoder timeout"), "GET /api/analyze/similar failed.");
+            var colResp = await http.GetAsync("/api/export/columnar");
+            Assert(colResp.IsSuccessStatusCode && colResp.Headers.Contains("X-Compression-Ratio"), "GET /api/export/columnar failed.");
+            var frResp = await http.PostAsync("/api/flight-recorder/trigger", new StringContent("{\"reason\":\"http-test\"}", Encoding.UTF8, "application/json"));
+            Assert(frResp.IsSuccessStatusCode && (await frResp.Content.ReadAsStringAsync()).Contains("\"epoch\":2"), "POST /api/flight-recorder/trigger failed.");
+            var repHttp = await http.PostAsync("/api/replay", new StringContent(JsonSerializer.Serialize(new { path = lfcolPath, speed = 0 }), Encoding.UTF8, "application/json"));
+            Assert(repHttp.IsSuccessStatusCode, "POST /api/replay failed.");
+
+            var mcpListResp = await http.PostAsync("/mcp", new StringContent("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}", Encoding.UTF8, "application/json"));
+            var mcpListBody = await mcpListResp.Content.ReadAsStringAsync();
+            Assert(mcpListBody.Contains("investigate_incident") && mcpListBody.Contains("find_similar_events"), "MCP tools/list missing v3 tools.");
+            var mcpCallResp = await http.PostAsync("/mcp", new StringContent("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"investigate_incident\",\"arguments\":{}}}", Encoding.UTF8, "application/json"));
+            Assert((await mcpCallResp.Content.ReadAsStringAsync()).Contains("executiveSummary"), "MCP investigate_incident failed.");
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, true); } catch { }
+        }
     }
 }

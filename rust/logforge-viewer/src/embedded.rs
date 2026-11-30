@@ -24,6 +24,7 @@ use crate::transports::{
     DISCOVERY_PROTOCOL,
 };
 use crate::tui::{run_tui, TuiOptions};
+use crate::v3_engines::FlightRecorderCoordinator;
 use crate::wal::WalOptions;
 use crate::web::{WebServer, WebServerOptions};
 
@@ -84,6 +85,7 @@ pub struct LogForgeEmbedded {
     alerts: Arc<AlertEngine>,
     annotations: Arc<AnnotationStore>,
     level_control: Arc<RemoteLevelControlStore>,
+    flight_recorder: Arc<FlightRecorderCoordinator>,
     ingest: IngestService,
     ipc: Option<IpcListener>,
     discovery: Option<LanDiscoveryResponder>,
@@ -115,6 +117,7 @@ impl LogForgeEmbedded {
             opts.data_dir.as_ref().map(|d| d.join("annotations.json")),
         ));
         let level_control = Arc::new(RemoteLevelControlStore::new());
+        let flight_recorder = Arc::new(FlightRecorderCoordinator::new());
         if opts.redaction_config.enabled {
             store.set_redactor(Some(Arc::new(RedactionPipeline::new(opts.redaction_config))));
         }
@@ -143,6 +146,9 @@ impl LogForgeEmbedded {
         }
         if web_opts.level_control.is_none() {
             web_opts.level_control = Some(Arc::clone(&level_control));
+        }
+        if web_opts.flight_recorder.is_none() {
+            web_opts.flight_recorder = Some(Arc::clone(&flight_recorder));
         }
 
         let web = match opts.web_port {
@@ -215,6 +221,7 @@ impl LogForgeEmbedded {
             alerts,
             annotations,
             level_control,
+            flight_recorder,
             ingest,
             ipc,
             discovery,
@@ -242,6 +249,10 @@ impl LogForgeEmbedded {
 
     pub fn level_control(&self) -> Arc<RemoteLevelControlStore> {
         Arc::clone(&self.level_control)
+    }
+
+    pub fn flight_recorder(&self) -> Arc<FlightRecorderCoordinator> {
+        Arc::clone(&self.flight_recorder)
     }
 
     pub fn web_url(&self) -> Option<&str> {

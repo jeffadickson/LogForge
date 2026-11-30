@@ -4,7 +4,9 @@
 
 It ships **two complete, wire-compatible viewer & collector engines** — **.NET 11** and **Rust** — sharing the same canonical NDJSON, Apache Chainsaw XML (`<log4j:event>`), and OTLP/HTTP JSON (`/v1/logs`) protocols, plus zero-overhead static-only structured logger SDKs for **C#**, **Rust**, **Python**, and **C++20** with first-class **`SharpUnits`** physical quantity support.
 
-> **Interactive Deep Dive & Live Browser Sandbox:** Open [docs/deep-dive.html](docs/deep-dive.html) directly in any browser for the visual architecture diagram, zero-overhead simulator, `SharpUnits` query playground, copyable multi-language snippets, and a full client-side LogForge viewer sandbox.
+> **The Complete LogForge Book:** Read **[docs/LOGFORGE_BOOK.md](docs/LOGFORGE_BOOK.md)** (12 chapters covering SDKs, `SharpUnits`, Pipe Analytics, Transports, Forensics, MCP & Hardening).
+>
+> **Interactive Deep Dive & Live Browser GUI:** Open **[docs/deep-dive.html](docs/deep-dive.html)** directly in any browser for the visual architecture diagram, zero-overhead simulator, runnable 4-language + UART examples, `SharpUnits` + Pipe Analytics lab, and a full 7-tab interactive LogForge GUI + DVR Time-Travel Replayer.
 
 ---
 
@@ -114,22 +116,27 @@ dotnet run --project tests/LogForge.Tests -c Release -- --fuzz-seconds 60
 
 ---
 
-## Flagship v2 Capabilities (v2.0)
+## Flagship v2.0 & Cutting-Edge Capabilities
 
-LogForge v2 extends both the **.NET 11** and **Rust** engines, Web SPA (7 tabs), TUI, Desktop, and all 4 static SDKs while remaining **100% zero-dependency**:
+LogForge v2.0 extends both the **.NET 11** and **Rust** engines, all **4 GUIs** (7-tab Web SPA, WPF Desktop, Rust Win32/Cocoa Native GUI, macOS SwiftUI + Metal Canvas), **DEC-2026 Truecolor TUI**, and all **4 static SDKs** while remaining **100% zero-dependency**:
 
-- **7-Tab Unified Web SPA**: `Events`, `Waterfall & Diff` (Run/Stage Gantt & regression diff), `Timeline` (synchronized latency/`SharpUnits` plots + PNG filmstrip), `Patterns` (Drain3-lite clustering & `isNew` flagging), `BubbleUp` (Honeycomb-style root-cause divergence), `Analytics` (pipe language: `| stats ... by ..., time(1m) | top | sort | limit | where`), and `Alerts & Control` (live alert rules + SSE/webhooks, `.lfpack` ZIP bundle export, live remote `LOGFORGE_FILTER` control).
-- **Built-In Zero-Dep MCP Server (`POST /mcp` & `mcp` stdio subcommand)**: Exposes 8 tools (`query_logs`, `run_pipe_query`, `get_error_summary`, `get_patterns`, `bubble_up`, `get_run_waterfall`, `diff_runs`, `get_artifact_metadata`) directly to AI coding agents.
-- **Universal Auto-Ingestion & Privacy**: Serilog CLEF (`@tr`/`@sp`/`@mt` rendering), `logfmt`, RFC 5424/3164 Syslog (`<PRI>`), `.gz` file tailing, and `Erase`/`Mask`/`HmacHash` PII & secret scanning (`--redact-secrets --redact-mode mask|hmac`).
-- **Compressed Indexed WAL**: Per-segment `.idx.json` + 64-bit token Bloom filter sidecars, `.ndjson.gz` rotation (`.NET --compress-wal`), and tail-sampled compaction (`--tail-sample`).
-- **SDK v2 Upgrades**: C# `Utf8FastJsonWriter`, C++20 lock-free `SpscRingBuffer` (`deferred_async`), structured message templates (`InfoTemplate`/`log_template`), HMAC/Mask redaction, and live remote level control across C#, Rust, Python, and C++20.
+- **4 Native Graphical UIs + DEC-2026 TUI**: 7-Tab Virtualized Web SPA (`Events`, `Waterfall & Diff`, `Timeline`, `Patterns`, `BubbleUp`, `Analytics`, `Alerts & Control`), WPF Desktop (`DirectWrite` ClearType, triage notes, color rules, context menu), Rust Native GUI (Win32+GDI double-buffered / macOS Cocoa `WKWebView`), macOS SwiftUI App (`macos/LogForgeMac`), and tear-free DECSET 2026 TUI.
+- **Built-In 10-Tool Zero-Dep MCP Server (`POST /mcp` & `mcp` stdio)**: `query_logs`, `run_pipe_query`, `get_error_summary`, `get_patterns`, `bubble_up`, `get_run_waterfall`, `diff_runs`, `get_artifact_metadata`, **`investigate_incident`** (one-call root-cause dossier), and **`find_similar_events`** (BM25 + 3-gram Jaccard).
+- **Cutting-Edge Forensics & Storage**:
+  - **Distributed Black-Box Flight Recorder** (`POST /api/flight-recorder/trigger`): Bumps fleet trigger epoch + UDP broadcast (`:4564`) and captures automatic `.lfpack` bundles.
+  - **CLP-Inspired Columnar Codec (`.lfcol`, `GET /api/export/columnar`)**: Template + dictionary + delta-timestamp lossless encoding.
+  - **EWMA Change-Point Anomaly Detector (`GET /api/analyze/anomalies`) & BM25 Similarity (`GET /api/analyze/similar`)**.
+  - **Incident DVR / Time-Travel Replay (`replay` CLI & `POST /api/replay`)**: Replay `.lfpack`, `.lfcol`, `.ndjson`, or `.ndjson.gz` at `0x`/`1x`/`10x`.
+- **9 Zero-Dep Transports**: TCP, **TLS-over-TCP** (`--tls-tcp-port 4563`), UDP, HTTP/HTTPS/OTLP JSON & Protobuf/gRPC, **Ethernet LAN Auto-Discovery** (`--discover` / `discover`), **Named Pipes & Unix Domain Sockets** (`--ipc`), **Lock-Free Shared-Memory Ring Buffer** (`LFRM`), **Serial / UART** (`--serial COM3@115200`), and File/`.gz` tailing with Bloom-indexed WAL.
+- **Universal Auto-Ingestion & Privacy**: Serilog CLEF (`@tr`/`@sp`/`@mt`), `logfmt`, RFC 5424/3164 Syslog (`<PRI>`), and `Erase`/`Mask`/`HmacHash` PII & secret scanning (`--redact-secrets --redact-mode mask|hmac`).
 
-See **[docs/FLAGSHIP_V2_FEATURES.md](docs/FLAGSHIP_V2_FEATURES.md)** for full API routes, MCP client config, CLI flags, and SDK details.
+See **[docs/LOGFORGE_BOOK.md](docs/LOGFORGE_BOOK.md)** and **[docs/FLAGSHIP_V2_FEATURES.md](docs/FLAGSHIP_V2_FEATURES.md)** for complete guides, API routes, MCP client config, CLI flags, and SDK details.
 
 ---
 
 ## Documentation & Next Steps
-- **Flagship v2 Guide**: [docs/FLAGSHIP_V2_FEATURES.md](docs/FLAGSHIP_V2_FEATURES.md)
-- **Interactive Deep Dive & Browser Sandbox**: [docs/deep-dive.html](docs/deep-dive.html)
+- **The Complete LogForge Book (12 Chapters)**: [docs/LOGFORGE_BOOK.md](docs/LOGFORGE_BOOK.md)
+- **Interactive Deep Dive, Examples & Live Browser GUI**: [docs/deep-dive.html](docs/deep-dive.html)
+- **Flagship v2 API & Feature Reference**: [docs/FLAGSHIP_V2_FEATURES.md](docs/FLAGSHIP_V2_FEATURES.md)
 - **Architecture, Rust vs. .NET 11 & `ILogger` Evaluation**: [docs/ARCHITECTURE_EVALUATION.md](docs/ARCHITECTURE_EVALUATION.md)
 - **RC1 Readiness & Gap Analysis**: [docs/RC1_GAP_ANALYSIS.md](docs/RC1_GAP_ANALYSIS.md)

@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Net;
+using LogForge.Core.Analytics;
 using LogForge.Core.Artifacts;
 using LogForge.Core.Ingestion;
 using LogForge.Core.Demo;
@@ -32,6 +33,7 @@ public static class Program
             "tui" => await RunTuiAsync(rest).ConfigureAwait(false),
             "mcp" => await RunMcpAsync(rest).ConfigureAwait(false),
             "discover" => await RunDiscoverAsync(rest).ConfigureAwait(false),
+            "replay" => await RunReplayAsync(rest).ConfigureAwait(false),
             "demo" => await RunDemoClientAsync(rest).ConfigureAwait(false),
             "embedded-sample" => await RunEmbeddedSampleAsync(rest).ConfigureAwait(false),
             _ => UnknownCommand(cmd)
@@ -63,6 +65,35 @@ public static class Program
         return 0;
     }
 
+    private static async Task<int> RunReplayAsync(string[] args)
+    {
+        var path = args.FirstOrDefault(a => !a.StartsWith('-'));
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            Console.Error.WriteLine("Usage: logforge replay <file.lfpack|.lfcol|.ndjson|.ndjson.gz> [--speed 0] [--port 5177]");
+            return 1;
+        }
+        double speed = double.TryParse(ParseString(args, "--speed", "0"), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var sp) ? sp : 0.0;
+        int port = ParseInt(args, "--port", 5177);
+
+        using var cts = new CancellationTokenSource();
+        Console.CancelKeyPress += (_, e) => { e.Cancel = true; cts.Cancel(); };
+
+        await using var forge = await LogForgeEmbedded.StartAsync(o =>
+        {
+            o.WebPort = port;
+            o.TcpPort = null;
+            o.UdpPort = null;
+            o.AttachStaticLogger = false;
+        }, cts.Token).ConfigureAwait(false);
+
+        Console.WriteLine($"Incident DVR Web UI: {forge.WebUrl}");
+        var res = await IncidentReplayer.ReplayAsync(path, forge.Store, speed, null, cts.Token).ConfigureAwait(false);
+        Console.WriteLine($"Replayed {res.ReplayedCount}/{res.TotalLoaded} events from {res.SourcePath} (speed={res.SpeedMultiplier}x). Press Ctrl+C to stop.");
+        try { await Task.Delay(Timeout.Infinite, cts.Token).ConfigureAwait(false); } catch (OperationCanceledException) { }
+        return 0;
+    }
+
     private static void PrintUsage()
     {
         Console.WriteLine("""
@@ -81,6 +112,9 @@ public static class Program
 
               discover [--port 4562] [--timeout-ms 1000]
                   Broadcast a UDP discovery probe on the Ethernet LAN to find active LogForge collectors.
+
+              replay <file.lfpack|.lfcol|.ndjson|.ndjson.gz> [--speed 0] [--port 5177]
+                  Incident DVR / Time-Travel replay into a live Web viewer (speed 0 = instant, 1 = real-time, 10 = 10x).
 
               tui [--tcp-port 4560] [--udp-port 4561] [--web-port 0] [--data-dir <walDir>]
                   [--redact-secrets] [--redact-mode erase|mask|hmac] [--file <path>] [--demo]

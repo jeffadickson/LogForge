@@ -26,6 +26,10 @@ use crate::query::{
     LogFilter, SavedFilter, SavedFilterStore,
 };
 use crate::store::LogEventStore;
+use crate::v3_engines::{
+    detect_change_points, encode_columnar, find_similar_events, investigate_incident,
+    replay_into_store, FlightRecorderCoordinator,
+};
 
 const INDEX_HTML: &str = include_str!("ui/index.html");
 
@@ -40,6 +44,7 @@ pub struct WebServerOptions {
     pub alerts: Option<Arc<AlertEngine>>,
     pub annotations: Option<Arc<AnnotationStore>>,
     pub level_control: Option<Arc<RemoteLevelControlStore>>,
+    pub flight_recorder: Option<Arc<FlightRecorderCoordinator>>,
 }
 
 impl std::fmt::Debug for WebServerOptions {
@@ -66,6 +71,7 @@ impl Default for WebServerOptions {
             alerts: None,
             annotations: None,
             level_control: None,
+            flight_recorder: None,
         }
     }
 }
@@ -950,6 +956,121 @@ fn handle_http_conn(
                         &cors_hdr,
                         want_close,
                     );
+                }
+            }
+            ("GET", "/api/analyze/anomalies") => {
+                let z = query
+                    .get("z")
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .unwrap_or(2.5);
+                let snap = store.snapshot();
+                let res = detect_change_points(&snap, z, 4);
+                write_json_ext(&mut writer, 200, "OK", &res, &cors_hdr, want_close);
+            }
+            ("GET", "/api/analyze/similar") => {
+                let seq = query
+                    .get("seq")
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(0);
+                let top = query
+                    .get("top")
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(10);
+                let snap = store.snapshot();
+                let res = find_similar_events(&snap, seq, top);
+                write_json_ext(&mut writer, 200, "OK", &res, &cors_hdr, want_close);
+            }
+            ("GET", "/api/analyze/investigate") => {
+                let snap = store.snapshot();
+                let res = investigate_incident(&snap);
+                write_json_ext(&mut writer, 200, "OK", &res, &cors_hdr, want_close);
+            }
+            ("GET", "/api/export/columnar") => {
+                let snap = store.snapshot();
+                let enc = encode_columnar(&snap);
+                let extra = format!(
+                    "{cors_hdr}Content-Disposition: attachment; filename=\"logforge-events.lfcol\"\r\nX-Compression-Ratio: {:.2}\r\nX-Template-Count: {}\r\n",
+                    enc.compression_ratio, enc.template_count
+                );
+                write_response_ext(
+                    &mut writer,
+                    200,
+                    "OK",
+                    "application/octet-stream",
+                    &enc.bytes,
+                    &extra,
+                    want_close,
+                );
+            }
+            ("GET", "/api/flight-recorder/status") => {
+                let res = options
+                    .flight_recorder
+                    .as_ref()
+                    .map(|fr| fr.status_json())
+                    .unwrap_or_else(|| FlightRecorderCoordinator::new().status_json());
+                write_json_ext(&mut writer, 200, "OK", &res, &cors_hdr, want_close);
+            }
+            ("POST", "/api/flight-recorder/trigger") => {
+                let mut reason = "Manual flight-recorder dump".to_string();
+                let mut source: Option<String> = None;
+                let mut udp_port: Option<u16> = None;
+                let mut bundle_dir: Option<std::path::PathBuf> = None;
+                if let Ok(v) = parse_json(&body_str) {
+                    if let Some(r) = v.get_ci("reason").and_then(|x| x.as_str()) {
+                        reason = r.to_string();
+                    }
+                    source = v.get_ci("sourceMachine").and_then(|x| x.as_str()).map(|s| s.to_string());
+                    udp_port = v.get_ci("udpBroadcastPort").and_then(|x| x.as_i64()).map(|p| p as u16);
+                    bundle_dir = v.get_ci("autoBundleDir").and_then(|x| x.as_str()).map(std::path::PathBuf::from);
+                }
+                let trig = match options.flight_recorder {
+                    Some(ref fr) => fr.trigger_dump(
+                        &reason,
+                        source.as_deref(),
+                        &store,
+                        &options.artifact_policy,
+                        options.annotations.as_deref(),
+                        udp_port,
+                        bundle_dir.as_deref(),
+                    ),
+                    None => FlightRecorderCoordinator::new().trigger_dump(
+                        &reason,
+                        source.as_deref(),
+                        &store,
+                        &options.artifact_policy,
+                        options.annotations.as_deref(),
+                        udp_port,
+                        bundle_dir.as_deref(),
+                    ),
+                };
+                write_json_ext(&mut writer, 200, "OK", &trig.to_json_value(), &cors_hdr, want_close);
+            }
+            ("POST", "/api/replay") => {
+                let parsed = parse_json(&body_str).ok();
+                let path_str = parsed
+                    .as_ref()
+                    .and_then(|v| v.get_ci("path"))
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("");
+                let speed = parsed
+                    .as_ref()
+                    .and_then(|v| v.get_ci("speed"))
+                    .and_then(|x| x.as_f64())
+                    .unwrap_or(0.0);
+                if path_str.trim().is_empty() {
+                    write_error_ext(&mut writer, 400, "Bad Request", "path required.", &cors_hdr, want_close);
+                } else {
+                    match replay_into_store(std::path::Path::new(path_str), &store, speed, None) {
+                        Ok((total, replayed)) => {
+                            let mut o = BTreeMap::new();
+                            o.insert("sourcePath".into(), JsonValue::Str(path_str.into()));
+                            o.insert("totalLoaded".into(), JsonValue::Int(total as i64));
+                            o.insert("replayedCount".into(), JsonValue::Int(replayed as i64));
+                            o.insert("speedMultiplier".into(), JsonValue::Float(speed));
+                            write_json_ext(&mut writer, 200, "OK", &JsonValue::Object(o), &cors_hdr, want_close);
+                        }
+                        Err(e) => write_error_ext(&mut writer, 400, "Bad Request", &e, &cors_hdr, want_close),
+                    }
                 }
             }
             _ => write_error_ext(&mut writer, 404, "Not Found", "Unknown endpoint.", &cors_hdr, want_close),

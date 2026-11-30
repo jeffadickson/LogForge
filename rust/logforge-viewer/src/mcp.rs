@@ -12,6 +12,7 @@ use crate::json::{parse_json, JsonValue};
 use crate::model::LogSeverity;
 use crate::query::{filter_events, LogFilter};
 use crate::store::LogEventStore;
+use crate::v3_engines::{find_similar_events, investigate_incident};
 
 pub struct McpServer {
     store: Arc<LogEventStore>,
@@ -236,6 +237,12 @@ impl McpServer {
                     }
                 }
             }
+            "investigate_incident" => investigate_incident(&snap),
+            "find_similar_events" => {
+                let seq = arg_u64(&args, "seq", 0);
+                let top = arg_usize(&args, "top", 10);
+                find_similar_events(&snap, seq, top)
+            }
             other => return rpc_error(id, -32602, &format!("Unknown MCP tool: {other}")),
         };
 
@@ -258,6 +265,8 @@ fn tool_definitions() -> JsonValue {
         ("get_run_waterfall", "Build a chronological Gantt stage/span waterfall and detect dead-air gaps.", &["runId", "traceId"]),
         ("diff_runs", "Compare per-stage latencies and errors between baselineRunId and targetRunId.", &["baselineRunId", "targetRunId"]),
         ("get_artifact_metadata", "Inspect attached screenshots, Playwright traces, and ArtifactPolicy status for a SequenceId.", &["seq"]),
+        ("investigate_incident", "One-call automated root-cause dossier combining EWMA change-point anomalies, BubbleUp dimensions, and emerging Drain3 patterns.", &[]),
+        ("find_similar_events", "Zero-dependency BM25 + 3-gram Jaccard semantic similarity search to find events similar to a target SequenceId.", &["seq", "top"]),
     ];
 
     let arr: Vec<JsonValue> = defs
@@ -266,7 +275,7 @@ fn tool_definitions() -> JsonValue {
             let mut props = BTreeMap::new();
             for &p in *props_list {
                 let mut pt = BTreeMap::new();
-                let ty = if p == "limit" || p == "maxPatterns" || p == "seq" { "integer" } else { "string" };
+                let ty = if p == "limit" || p == "maxPatterns" || p == "seq" || p == "top" { "integer" } else { "string" };
                 pt.insert("type".into(), JsonValue::Str(ty.into()));
                 props.insert(p.to_string(), JsonValue::Object(pt));
             }

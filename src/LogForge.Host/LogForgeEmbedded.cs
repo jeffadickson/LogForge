@@ -59,6 +59,7 @@ public sealed class LogForgeEmbedded : IAsyncDisposable, IDisposable
         AlertEngine alertEngine,
         AnnotationStore annotationStore,
         RemoteLevelControlStore levelControlStore,
+        FlightRecorderCoordinator flightRecorder,
         LogForgeIngestService ingest,
         LogForgeWebServer? webServer,
         IDisposable? staticBridge)
@@ -68,6 +69,7 @@ public sealed class LogForgeEmbedded : IAsyncDisposable, IDisposable
         Alerts = alertEngine;
         Annotations = annotationStore;
         LevelControl = levelControlStore;
+        FlightRecorder = flightRecorder;
         _ingest = ingest;
         _webServer = webServer;
         _staticBridge = staticBridge;
@@ -78,6 +80,7 @@ public sealed class LogForgeEmbedded : IAsyncDisposable, IDisposable
     public AlertEngine Alerts { get; }
     public AnnotationStore Annotations { get; }
     public RemoteLevelControlStore LevelControl { get; }
+    public FlightRecorderCoordinator FlightRecorder { get; }
     public string? WebUrl => _webServer?.Url;
     public int? WebPort => _webServer?.BoundPort;
     public int? OtlpGrpcPort => _webServer?.BoundOtlpGrpcPort;
@@ -108,6 +111,7 @@ public sealed class LogForgeEmbedded : IAsyncDisposable, IDisposable
             ? null
             : Path.Combine(opts.DataDir, "annotations.json"));
         var levelControl = new RemoteLevelControlStore();
+        var flightRecorder = new FlightRecorderCoordinator();
 
         var store = new LogEventStore(opts.StoreCapacity, walOpts)
         {
@@ -141,7 +145,7 @@ public sealed class LogForgeEmbedded : IAsyncDisposable, IDisposable
 
         if (opts.WebPort.HasValue)
         {
-            web = new LogForgeWebServer(store, filterStore, () => (ingest.TcpPort, ingest.UdpPort), alertEngine, annotationStore, levelControl);
+            web = new LogForgeWebServer(store, filterStore, () => (ingest.TcpPort, ingest.UdpPort), alertEngine, annotationStore, levelControl, flightRecorder);
             await web.StartAsync(opts.WebPort.Value, opts.BindAddress, opts.WebOptions, ct).ConfigureAwait(false);
         }
 
@@ -154,7 +158,7 @@ public sealed class LogForgeEmbedded : IAsyncDisposable, IDisposable
             DemoDataGenerator.EmitDemoBurst(store);
         }
 
-        return new LogForgeEmbedded(store, filterStore, alertEngine, annotationStore, levelControl, ingest, web, staticBridge);
+        return new LogForgeEmbedded(store, filterStore, alertEngine, annotationStore, levelControl, flightRecorder, ingest, web, staticBridge);
     }
 
     public static LogForgeEmbedded Start(Action<LogForgeEmbeddedOptions>? configure = null) =>

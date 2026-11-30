@@ -31,6 +31,7 @@ fn main() {
         "gui" => run_gui_cmd(rest),
         "mcp" => run_mcp_cmd(rest),
         "discover" => run_discover_cmd(rest),
+        "replay" => run_replay_cmd(rest),
         "demo" => run_demo_client(rest),
         "embedded-sample" => run_embedded_sample(rest),
         other => {
@@ -66,6 +67,8 @@ fn print_usage() {
          Start built-in zero-dependency MCP JSON-RPC 2.0 server over stdio.\n\n  \
          discover [--port 4562] [--timeout-ms 1000]\n      \
          Broadcast a UDP discovery probe on the Ethernet LAN to find active LogForge collectors.\n\n  \
+         replay <file.lfpack|.lfcol|.ndjson> [--speed 0] [--port 5178]\n      \
+         Incident DVR / Time-Travel replay into a live Web viewer.\n\n  \
          demo [--tcp 127.0.0.1:4560] [--count 6]\n      \
          Stream Rust StaticLogger demo events + PNG & Playwright trace to a collector.\n\n  \
          embedded-sample [--port 5178] [--duration-sec 0]\n      \
@@ -306,6 +309,51 @@ fn run_discover_cmd(args: &[String]) -> i32 {
             eprintln!("Discovery error: {e}");
             1
         }
+    }
+}
+
+fn run_replay_cmd(args: &[String]) -> i32 {
+    let Some(path) = args.iter().find(|a| !a.starts_with('-')) else {
+        eprintln!("Usage: logforge-rs replay <file.lfpack|.lfcol|.ndjson> [--speed 0] [--port 5178]");
+        return 1;
+    };
+    let speed: f64 = parse_str(args, "--speed")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0.0);
+    let port = parse_u16(args, "--port", 5178);
+
+    let forge = match LogForgeEmbedded::start(EmbeddedOptions {
+        web_port: Some(port),
+        tcp_port: None,
+        udp_port: None,
+        attach_static_logger: false,
+        ..EmbeddedOptions::default()
+    }) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("Failed to start replay viewer: {e}");
+            return 1;
+        }
+    };
+
+    println!("Incident DVR Web UI: {}", forge.web_url().unwrap_or("-"));
+    match logforge_viewer::v3_engines::replay_into_store(
+        std::path::Path::new(path),
+        &forge.store(),
+        speed,
+        None,
+    ) {
+        Ok((total, replayed)) => {
+            println!("Replayed {replayed}/{total} events from {path} (speed={speed}x). Press Ctrl+C to stop.");
+        }
+        Err(e) => {
+            eprintln!("Replay error: {e}");
+            return 1;
+        }
+    }
+
+    loop {
+        thread::sleep(Duration::from_secs(1));
     }
 }
 

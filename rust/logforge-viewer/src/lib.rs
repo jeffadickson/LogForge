@@ -19,6 +19,7 @@ pub mod regex;
 pub mod store;
 pub mod transports;
 pub mod tui;
+pub mod v3_engines;
 pub mod wal;
 pub mod web;
 
@@ -1148,11 +1149,11 @@ mod tests {
         let bnd_str = String::from_utf8_lossy(&bnd_bytes);
         assert!(bnd_str.contains("manifest.json") && bnd_str.contains("events.ndjson"));
 
-        // MCP JSON-RPC 2.0 (initialize, tools/list -> 8 tools, tools/call)
+        // MCP JSON-RPC 2.0 (initialize, tools/list -> 10 tools, tools/call)
         let (_, mcp_list) = http_req_auth(port, "POST", "/mcp", r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#, tok);
         let mcp_list_json = parse_json(&String::from_utf8_lossy(&mcp_list)).unwrap();
         let tools = mcp_list_json.get_ci("result").and_then(|r| r.get_ci("tools")).and_then(|t| t.as_array()).unwrap();
-        assert_eq!(tools.len(), 8);
+        assert_eq!(tools.len(), 10);
 
         let (_, mcp_call) = http_req_auth(
             port,
@@ -1299,5 +1300,127 @@ mod tests {
         let snap = forge.store().snapshot();
         assert!(snap.iter().any(|e| e.message == "rust-uart-json" && e.properties.contains_key("SerialPort")));
         assert!(snap.iter().any(|e| e.message.contains("timeout") && e.level == LogSeverity::Error));
+    }
+
+    #[test]
+    fn v3_flight_recorder_columnar_anomaly_similarity_shm_replay_and_mcp() {
+        use crate::v3_engines::{
+            decode_columnar, detect_change_points, encode_columnar, find_similar_events,
+            investigate_incident, replay_into_store, SharedMemoryRingTransport,
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "lf_rs_v3_{}",
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let forge = LogForgeEmbedded::start(EmbeddedOptions {
+            web_port: Some(0),
+            tcp_port: None,
+            udp_port: None,
+            attach_static_logger: false,
+            ..EmbeddedOptions::default()
+        })
+        .unwrap();
+
+        for i in 0..10 {
+            forge.store().append(LogEvent {
+                level: LogSeverity::Info,
+                logger: "CaptureWorker".into(),
+                machine: "RIG-RS".into(),
+                run_id: Some("run-rs-v3".into()),
+                stage: Some("Encode".into()),
+                elapsed_ms: Some(10.0 + (i % 2) as f64),
+                message: format!("Encoded frame {} in {}ms", 100 + i, 10 + (i % 2)),
+                ..LogEvent::default()
+            });
+        }
+        let err1 = forge.store().append(LogEvent {
+            level: LogSeverity::Error,
+            logger: "CaptureWorker".into(),
+            machine: "RIG-RS".into(),
+            run_id: Some("run-rs-v3".into()),
+            stage: Some("Encode".into()),
+            elapsed_ms: Some(450.0),
+            message: "NVENC encoder timeout while encoding frame 111".into(),
+            ..LogEvent::default()
+        });
+        forge.store().append(LogEvent {
+            level: LogSeverity::Error,
+            logger: "CaptureWorker".into(),
+            machine: "RIG-RS".into(),
+            run_id: Some("run-rs-v3".into()),
+            stage: Some("Upload".into()),
+            elapsed_ms: Some(20.0),
+            message: "NVENC encoder timeout while encoding frame 112".into(),
+            ..LogEvent::default()
+        });
+
+        let snap = forge.store().snapshot();
+        // 1. Columnar .lfcol encode/decode
+        let col = encode_columnar(&snap);
+        assert_eq!(col.event_count, snap.len());
+        let dec = decode_columnar(&col.bytes).unwrap();
+        assert_eq!(dec.len(), snap.len());
+        assert_eq!(dec[10].message, err1.message);
+        let lfcol_path = dir.join("rust.lfcol");
+        std::fs::write(&lfcol_path, &col.bytes).unwrap();
+
+        // 2. Change-point anomalies + BM25 similarity + investigate_incident
+        let cps = detect_change_points(&snap, 2.5, 4);
+        assert!(!cps.as_array().unwrap().is_empty());
+        let sim = find_similar_events(&snap, err1.sequence_id, 5);
+        assert!(!sim.as_array().unwrap().is_empty());
+        let inv = investigate_incident(&snap);
+        assert!(inv.get_ci("executiveSummary").and_then(|v| v.as_str()).unwrap().contains("change-point"));
+
+        // 3. Flight recorder trigger + bundle
+        let trig = forge.flight_recorder().trigger_dump(
+            "Rust spike",
+            Some("RIG-RS"),
+            &forge.store(),
+            &crate::artifacts::ArtifactPolicy::default(),
+            None,
+            None,
+            Some(&dir),
+        );
+        assert_eq!(trig.epoch, 1);
+        let bundle_path = trig.bundle_path.unwrap();
+        assert!(std::path::Path::new(&bundle_path).exists());
+
+        // 4. Shared memory ring buffer
+        let shm_path = dir.join("rust.shm");
+        let mut shm = SharedMemoryRingTransport::create_or_open(&shm_path, 65536).unwrap();
+        assert!(shm.try_write_utf8("{\"message\":\"rust-shm-ok\",\"level\":\"Warn\"}").unwrap());
+        let drained = shm.drain_into_store(&forge.store(), 100).unwrap();
+        assert_eq!(drained, 1);
+        assert!(forge.store().snapshot().iter().any(|e| e.message == "rust-shm-ok"));
+
+        // 5. DVR Replay from .lfcol and .lfpack
+        let rep_store = LogEventStore::new(100);
+        let (_, r1) = replay_into_store(&lfcol_path, &rep_store, 0.0, None).unwrap();
+        assert_eq!(r1, snap.len());
+        let (_, r2) = replay_into_store(std::path::Path::new(&bundle_path), &rep_store, 0.0, None).unwrap();
+        assert_eq!(r2, snap.len());
+
+        // 6. Web API + 10-tool MCP
+        let p = forge.web_port().unwrap();
+        let inv_http = http_get(p, "/api/analyze/investigate");
+        assert!(inv_http.contains("executiveSummary"));
+        let anom_http = http_get(p, "/api/analyze/anomalies");
+        assert!(anom_http.contains("zScore"));
+        let sim_http = http_get(p, &format!("/api/analyze/similar?seq={}", err1.sequence_id));
+        assert!(sim_http.contains("NVENC encoder timeout"));
+        let (col_hdr, _) = http_get_raw(p, "/api/export/columnar");
+        assert!(col_hdr.contains("200 OK") && col_hdr.contains("X-Compression-Ratio"));
+        let (_, fr_body) = http_req(p, "POST", "/api/flight-recorder/trigger", "{\"reason\":\"rs-http\"}");
+        assert!(String::from_utf8_lossy(&fr_body).contains("\"epoch\":2"));
+        let (_, mcp_list) = http_req(p, "POST", "/mcp", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}");
+        let mcp_s = String::from_utf8_lossy(&mcp_list);
+        assert!(mcp_s.contains("investigate_incident") && mcp_s.contains("find_similar_events"));
+        let (_, mcp_call) = http_req(p, "POST", "/mcp", "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"investigate_incident\",\"arguments\":{}}}");
+        assert!(String::from_utf8_lossy(&mcp_call).contains("executiveSummary"));
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

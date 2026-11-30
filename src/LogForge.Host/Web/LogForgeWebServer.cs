@@ -51,6 +51,7 @@ public sealed class LogForgeWebServer : IAsyncDisposable
     private readonly AlertEngine _alertEngine;
     private readonly AnnotationStore _annotationStore;
     private readonly RemoteLevelControlStore _levelControl;
+    private readonly FlightRecorderCoordinator _flightRecorder;
     private WebApplication? _app;
     private LogForgeWebOptions _options = new();
     private byte[]? _tokenDigest;
@@ -61,7 +62,8 @@ public sealed class LogForgeWebServer : IAsyncDisposable
         Func<(int? TcpPort, int? UdpPort)>? ingestPortProvider = null,
         AlertEngine? alertEngine = null,
         AnnotationStore? annotationStore = null,
-        RemoteLevelControlStore? levelControl = null)
+        RemoteLevelControlStore? levelControl = null,
+        FlightRecorderCoordinator? flightRecorder = null)
     {
         _store = store ?? throw new ArgumentNullException(nameof(store));
         _filterStore = filterStore ?? throw new ArgumentNullException(nameof(filterStore));
@@ -69,6 +71,7 @@ public sealed class LogForgeWebServer : IAsyncDisposable
         _alertEngine = alertEngine ?? store.Alerts ?? new AlertEngine();
         _annotationStore = annotationStore ?? new AnnotationStore();
         _levelControl = levelControl ?? new RemoteLevelControlStore();
+        _flightRecorder = flightRecorder ?? new FlightRecorderCoordinator();
         _store.Alerts ??= _alertEngine;
     }
 
@@ -833,6 +836,82 @@ public sealed class LogForgeWebServer : IAsyncDisposable
             }
             ctx.Response.ContentType = "application/json; charset=utf-8";
             await ctx.Response.WriteAsync(response, ctx.RequestAborted).ConfigureAwait(false);
+        });
+
+        // --- v3 Cutting-Edge Observability Routes ---
+        app.MapGet("/api/analyze/anomalies", (HttpRequest req) =>
+        {
+            double z = double.TryParse(req.Query["z"], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var zp) ? zp : 2.5;
+            var anomalies = AnomalyAndSimilarityEngine.DetectChangePoints(_store.GetSnapshot(), z);
+            return Results.Json(anomalies, LogEventSerializer.JsonOptions);
+        });
+
+        app.MapGet("/api/analyze/similar", (HttpRequest req) =>
+        {
+            long seq = long.TryParse(req.Query["seq"], out var s) ? s : 0;
+            int top = int.TryParse(req.Query["top"], out var t) ? t : 10;
+            var matches = AnomalyAndSimilarityEngine.FindSimilar(_store.GetSnapshot(), seq, top);
+            return Results.Json(matches, LogEventSerializer.JsonOptions);
+        });
+
+        app.MapGet("/api/analyze/investigate", () =>
+        {
+            var report = AnomalyAndSimilarityEngine.InvestigateIncident(_store.GetSnapshot());
+            return Results.Json(report, LogEventSerializer.JsonOptions);
+        });
+
+        app.MapGet("/api/export/columnar", (HttpContext ctx) =>
+        {
+            var enc = ColumnarLogCodec.Encode(_store.GetSnapshot());
+            ctx.Response.Headers["Content-Disposition"] = "attachment; filename=\"logforge-events.lfcol\"";
+            ctx.Response.Headers["X-Compression-Ratio"] = enc.CompressionRatio.ToString("F2", System.Globalization.CultureInfo.InvariantCulture);
+            ctx.Response.Headers["X-Template-Count"] = enc.TemplateCount.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            return Results.Bytes(enc.Bytes, "application/octet-stream");
+        });
+
+        app.MapGet("/api/flight-recorder/status", () =>
+        {
+            return Results.Json(new
+            {
+                epoch = _flightRecorder.CurrentEpoch,
+                history = _flightRecorder.GetHistory(50)
+            }, LogEventSerializer.JsonOptions);
+        });
+
+        app.MapPost("/api/flight-recorder/trigger", async (HttpRequest req) =>
+        {
+            var (_, bytes) = await ReadBoundedBytesAsync(req, 128 * 1024).ConfigureAwait(false);
+            string reason = "Manual flight-recorder dump";
+            string? source = null;
+            int? udpPort = null;
+            string? bundleDir = null;
+            if (bytes.Length > 0)
+            {
+                using var doc = JsonDocument.Parse(bytes);
+                if (doc.RootElement.TryGetProperty("reason", out var rp) && rp.ValueKind == JsonValueKind.String)
+                    reason = rp.GetString() ?? reason;
+                if (doc.RootElement.TryGetProperty("sourceMachine", out var sp) && sp.ValueKind == JsonValueKind.String)
+                    source = sp.GetString();
+                if (doc.RootElement.TryGetProperty("udpBroadcastPort", out var up) && up.ValueKind == JsonValueKind.Number && up.TryGetInt32(out var port))
+                    udpPort = port;
+                if (doc.RootElement.TryGetProperty("autoBundleDir", out var bp) && bp.ValueKind == JsonValueKind.String)
+                    bundleDir = bp.GetString();
+            }
+            var trig = await _flightRecorder.TriggerDumpAsync(reason, source, _store, _options.ArtifactPolicy, _annotationStore, udpPort, bundleDir).ConfigureAwait(false);
+            return Results.Json(trig, LogEventSerializer.JsonOptions);
+        });
+
+        app.MapPost("/api/replay", async (HttpRequest req) =>
+        {
+            var (_, bytes) = await ReadBoundedBytesAsync(req, 128 * 1024).ConfigureAwait(false);
+            if (bytes.Length == 0) return Results.BadRequest(new { error = "path required" });
+            using var doc = JsonDocument.Parse(bytes);
+            var path = doc.RootElement.TryGetProperty("path", out var pp) && pp.ValueKind == JsonValueKind.String ? pp.GetString() : null;
+            double speed = doc.RootElement.TryGetProperty("speed", out var sp) && sp.ValueKind == JsonValueKind.Number ? sp.GetDouble() : 0.0;
+            if (string.IsNullOrWhiteSpace(path)) return Results.BadRequest(new { error = "path required" });
+            if (!File.Exists(path)) return Results.NotFound(new { error = $"File not found: {path}" });
+            var res = await IncidentReplayer.ReplayAsync(path, _store, speed).ConfigureAwait(false);
+            return Results.Json(res, LogEventSerializer.JsonOptions);
         });
     }
 

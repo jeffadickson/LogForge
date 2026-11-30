@@ -121,6 +121,8 @@ public sealed class LogForgeMcpServer
             "get_run_waterfall" => ToolGetRunWaterfall(snap, args),
             "diff_runs" => ToolDiffRuns(snap, args),
             "get_artifact_metadata" => ToolGetArtifactMetadata(args),
+            "investigate_incident" => AnomalyAndSimilarityEngine.InvestigateIncident(snap),
+            "find_similar_events" => AnomalyAndSimilarityEngine.FindSimilar(snap, GetLong(args, "seq", 0), GetInt(args, "top", 10)),
             _ => throw new ArgumentException($"Unknown MCP tool: {toolName}")
         };
 
@@ -347,6 +349,31 @@ public sealed class LogForgeMcpServer
             {
                 type = "object",
                 properties = new { seq = new { type = "integer" } },
+                required = new[] { "seq" }
+            }
+        },
+        new
+        {
+            name = "investigate_incident",
+            description = "One-call automated root-cause dossier combining EWMA change-point anomalies, BubbleUp dimensions, emerging Drain3 patterns, and causal trace edges.",
+            inputSchema = new
+            {
+                type = "object",
+                properties = new { }
+            }
+        },
+        new
+        {
+            name = "find_similar_events",
+            description = "Zero-dependency BM25 + 3-gram Jaccard semantic similarity search to find historical events similar to a target SequenceId.",
+            inputSchema = new
+            {
+                type = "object",
+                properties = new
+                {
+                    seq = new { type = "integer" },
+                    top = new { type = "integer" }
+                },
                 required = new[] { "seq" }
             }
         }
