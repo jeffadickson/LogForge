@@ -85,7 +85,8 @@ public static class Program
             ("V2_Analytics_BubbleUpWaterfallPipeAndDrainPatterns", TestV2AnalyticsSuiteAsync),
             ("V2_Alerts_Annotations_LevelControl_And_IncidentBundle", TestV2AlertsAnnotationsAndBundleAsync),
             ("V2_WebServer_Routes_Auth_And_McpServer", TestV2WebRoutesAndMcpAsync),
-            ("V2_CSharpSdk_FastWriterTemplatesHmacAndRemoteControl", TestV2CSharpSdkFeaturesAsync)
+            ("V2_CSharpSdk_FastWriterTemplatesHmacAndRemoteControl", TestV2CSharpSdkFeaturesAsync),
+            ("V2_ExtendedTransports_LanDiscovery_Ipc_TlsTcp_Serial", TestV2ExtendedTransportsAsync)
         };
 
         int failed = 0;
@@ -1641,5 +1642,73 @@ public static class Program
 
         Log.ClearSinks();
         Log.Shutdown();
+    }
+
+    private static async Task TestV2ExtendedTransportsAsync()
+    {
+        // 1. Ephemeral self-signed cert for TLS-over-TCP (tcps://)
+        using var rsa = System.Security.Cryptography.RSA.Create(2048);
+        var req = new System.Security.Cryptography.X509Certificates.CertificateRequest(
+            "CN=localhost", rsa, System.Security.Cryptography.HashAlgorithmName.SHA256,
+            System.Security.Cryptography.RSASignaturePadding.Pkcs1);
+        using var ephemCert = req.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(1));
+        var pfxBytes = ephemCert.Export(System.Security.Cryptography.X509Certificates.X509ContentType.Pfx, "testpw");
+        using var cert = System.Security.Cryptography.X509Certificates.X509CertificateLoader.LoadPkcs12(pfxBytes, "testpw");
+
+        var ipcName = $"logforge_test_ipc_{Guid.NewGuid():N}";
+        await using var forge = await LogForgeEmbedded.StartAsync(o =>
+        {
+            o.WebPort = 0;
+            o.TcpPort = 0;
+            o.TlsTcpPort = 0;
+            o.TlsTcpCertificate = cert;
+            o.UdpPort = 0;
+            o.IpcEndpoint = ipcName;
+            o.DiscoveryPort = 0;
+            o.AttachStaticLogger = false;
+        });
+
+        Assert(forge.TlsTcpPort.HasValue && forge.TlsTcpPort.Value > 0, "TLS-TCP did not bind.");
+        Assert(!string.IsNullOrWhiteSpace(forge.IpcEndpoint), "IPC endpoint did not start.");
+        Assert(forge.DiscoveryPort.HasValue && forge.DiscoveryPort.Value > 0, "LAN discovery did not bind.");
+
+        // 2. LAN Auto-Discovery probe (unicast to loopback)
+        var discovered = await LanDiscoveryResponder.DiscoverAsync(
+            forge.DiscoveryPort!.Value,
+            TimeSpan.FromMilliseconds(800),
+            IPAddress.Loopback);
+        Assert(discovered.Count >= 1, "LAN discovery did not receive beacon.");
+        Assert(discovered[0].TlsTcpPort == forge.TlsTcpPort, "Beacon missing TlsTcpPort.");
+        Assert(discovered[0].IpcEndpoint == forge.IpcEndpoint, "Beacon missing IpcEndpoint.");
+
+        // 3. TLS-over-TCP (SslStream) ingestion
+        using (var tcp = new TcpClient())
+        {
+            await tcp.ConnectAsync(IPAddress.Loopback, forge.TlsTcpPort!.Value);
+            await using var ssl = new System.Net.Security.SslStream(tcp.GetStream(), false, (_, _, _, _) => true);
+            await ssl.AuthenticateAsClientAsync("localhost");
+            var msg = Encoding.UTF8.GetBytes("{\"message\":\"hello-over-tls-tcp\",\"level\":\"Warn\"}\n");
+            await ssl.WriteAsync(msg);
+            await ssl.FlushAsync();
+        }
+
+        // 4. Local IPC (Named Pipe on Windows / Unix Domain Socket on Unix)
+        await IpcLogListener.SendAsync(ipcName, "{\"message\":\"hello-over-ipc\",\"level\":\"Error\"}");
+
+        // 5. Serial / UART reader from virtual stream (NDJSON + ESP32 plain-text + null-byte cleanup)
+        var uartPayload = "\0{\"message\":\"uart-json\",\"level\":\"Info\"}\r\nE (1024) motor: stall detected\r\n";
+        using var uartStream = new MemoryStream(Encoding.UTF8.GetBytes(uartPayload));
+        await using var serial = SerialLogReader.StartFromStream(forge.Store, uartStream, "COM9", 115200);
+        Assert(SerialLogReader.ParseSpec("COM7@921600") == ("COM7", 921600), "Serial spec parser failed.");
+
+        var sw = Stopwatch.StartNew();
+        while (forge.Store.Count < 4 && sw.ElapsedMilliseconds < 3000)
+            await Task.Delay(25);
+
+        var snap = forge.Store.GetSnapshot();
+        Assert(snap.Any(e => e.Message == "hello-over-tls-tcp" && e.Level == LogSeverity.Warn), "TLS-TCP event missing.");
+        Assert(snap.Any(e => e.Message == "hello-over-ipc" && e.Level == LogSeverity.Error), "IPC event missing.");
+        Assert(snap.Any(e => e.Message == "uart-json" && e.Properties.ContainsKey("SerialPort")), "Serial NDJSON event missing.");
+        Assert(snap.Any(e => e.Message.Contains("stall detected") && e.Level == LogSeverity.Error), "Serial ESP32 plain-text error inference failed.");
     }
 }

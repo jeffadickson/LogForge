@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Net;
+using System.Security.Cryptography.X509Certificates;
 using LogForge.Core.Analytics;
 using LogForge.Core.Artifacts;
 using LogForge.Core.Bridges;
@@ -19,7 +20,11 @@ public sealed class LogForgeEmbeddedOptions
     public int StoreCapacity { get; set; } = 100_000;
     public int? WebPort { get; set; } = 5177;
     public int? TcpPort { get; set; } = 4560;
+    public int? TlsTcpPort { get; set; }
+    public X509Certificate2? TlsTcpCertificate { get; set; }
     public int? UdpPort { get; set; } = 4561;
+    public string? IpcEndpoint { get; set; }
+    public int? DiscoveryPort { get; set; }
     public IPAddress BindAddress { get; set; } = IPAddress.Loopback;
     public string? FilterStorePath { get; set; }
     public string? DataDir { get; set; }
@@ -32,6 +37,7 @@ public sealed class LogForgeEmbeddedOptions
     public int MaxTcpConnections { get; set; } = TcpNdjsonListener.DefaultMaxConcurrentConnections;
     public LogForgeWebOptions WebOptions { get; } = new();
     public List<string> TailFiles { get; } = new();
+    public List<string> SerialPorts { get; } = new();
     public bool AttachStaticLogger { get; set; } = true;
     public bool EmitDemoData { get; set; } = false;
 }
@@ -76,7 +82,10 @@ public sealed class LogForgeEmbedded : IAsyncDisposable, IDisposable
     public int? WebPort => _webServer?.BoundPort;
     public int? OtlpGrpcPort => _webServer?.BoundOtlpGrpcPort;
     public int? TcpPort => _ingest.TcpPort;
+    public int? TlsTcpPort => _ingest.TlsTcpPort;
     public int? UdpPort => _ingest.UdpPort;
+    public string? IpcEndpoint => _ingest.IpcEndpoint;
+    public int? DiscoveryPort => _ingest.DiscoveryPort;
 
     public static async Task<LogForgeEmbedded> StartAsync(Action<LogForgeEmbeddedOptions>? configure = null, CancellationToken ct = default)
     {
@@ -107,19 +116,29 @@ public sealed class LogForgeEmbedded : IAsyncDisposable, IDisposable
         };
         var filterStore = new SavedFilterStore(opts.FilterStorePath);
 
+        LogForgeWebServer? web = null;
         var ingest = new LogForgeIngestService(store);
+        var tlsCert = opts.TlsTcpCertificate ?? opts.WebOptions.TlsCertificate;
+        if (tlsCert is null && !string.IsNullOrWhiteSpace(opts.WebOptions.TlsCertPath))
+            tlsCert = X509CertificateLoader.LoadPkcs12FromFile(opts.WebOptions.TlsCertPath, opts.WebOptions.TlsCertPassword);
+
         var ingestOpts = new LogForgeIngestOptions
         {
             TcpPort = opts.TcpPort,
+            TlsTcpPort = opts.TlsTcpPort,
+            TlsTcpCertificate = tlsCert,
             UdpPort = opts.UdpPort,
+            IpcEndpoint = opts.IpcEndpoint,
+            DiscoveryPort = opts.DiscoveryPort,
+            WebPortProvider = () => web?.BoundPort,
             BindAddress = opts.BindAddress,
             MaxTcpLineBytes = opts.MaxTcpLineBytes,
             MaxTcpConnections = opts.MaxTcpConnections
         };
         ingestOpts.TailFiles.AddRange(opts.TailFiles);
+        ingestOpts.SerialPorts.AddRange(opts.SerialPorts);
         ingest.Start(ingestOpts);
 
-        LogForgeWebServer? web = null;
         if (opts.WebPort.HasValue)
         {
             web = new LogForgeWebServer(store, filterStore, () => (ingest.TcpPort, ingest.UdpPort), alertEngine, annotationStore, levelControl);

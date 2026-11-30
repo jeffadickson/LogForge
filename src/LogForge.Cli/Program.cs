@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Net;
 using LogForge.Core.Artifacts;
+using LogForge.Core.Ingestion;
 using LogForge.Core.Demo;
 using LogForge.Core.Security;
 using LogForge.Host;
@@ -30,6 +31,7 @@ public static class Program
             "web" => await RunWebAsync(rest).ConfigureAwait(false),
             "tui" => await RunTuiAsync(rest).ConfigureAwait(false),
             "mcp" => await RunMcpAsync(rest).ConfigureAwait(false),
+            "discover" => await RunDiscoverAsync(rest).ConfigureAwait(false),
             "demo" => await RunDemoClientAsync(rest).ConfigureAwait(false),
             "embedded-sample" => await RunEmbeddedSampleAsync(rest).ConfigureAwait(false),
             _ => UnknownCommand(cmd)
@@ -43,20 +45,42 @@ public static class Program
         return 1;
     }
 
+    private static async Task<int> RunDiscoverAsync(string[] args)
+    {
+        int port = ParseInt(args, "--port", LanDiscoveryResponder.DefaultPort);
+        int timeoutMs = ParseInt(args, "--timeout-ms", 1000);
+        Console.WriteLine($"Scanning Ethernet LAN on UDP:{port} ({timeoutMs}ms)...");
+        var found = await LanDiscoveryResponder.DiscoverAsync(port, TimeSpan.FromMilliseconds(timeoutMs)).ConfigureAwait(false);
+        if (found.Count == 0)
+        {
+            Console.WriteLine("No LogForge collectors discovered. Start one with --discover.");
+            return 0;
+        }
+        foreach (var b in found)
+        {
+            Console.WriteLine($"  [{b.Engine}] {b.Machine} @ {b.HostAddress} | Web:{b.WebPort?.ToString() ?? "-"} TCP:{b.TcpPort?.ToString() ?? "-"} TLS-TCP:{b.TlsTcpPort?.ToString() ?? "-"} UDP:{b.UdpPort?.ToString() ?? "-"} IPC:{b.IpcEndpoint ?? "-"}");
+        }
+        return 0;
+    }
+
     private static void PrintUsage()
     {
         Console.WriteLine("""
             LogForge CLI — Live Structured Logging Collector & Viewer (.NET 11)
 
             Commands:
-              web [--port 5177] [--tcp-port 4560] [--udp-port 4561] [--otlp-grpc-port 0]
+              web [--port 5177] [--tcp-port 4560] [--tls-tcp-port 0] [--udp-port 4561] [--otlp-grpc-port 0]
+                  [--ipc <pipeNameOrUnixSock>] [--serial <COM3@115200>] [--discover] [--discover-port 4562]
                   [--bind 127.0.0.1] [--api-token <secret>] [--cors-origin <origin>] [--allow-insecure-remote]
                   [--tls-cert <pfx>] [--tls-password <pw>] [--artifact-root <dir>] [--strict-artifacts]
                   [--data-dir <walDir>] [--compress-wal] [--tail-sample]
                   [--redact-secrets] [--redact-mode erase|mask|hmac] [--redact-field <pattern>] [--redact-key <secret>]
                   [--max-line-bytes 1048576] [--max-connections 128]
                   [--file <path>] [--demo] [--open]
-                  Start standalone web viewer with hardened TCP/UDP/HTTP/OTLP/Prometheus/MCP endpoints.
+                  Start standalone web viewer with hardened TCP/TLS-TCP/UDP/IPC/Serial/HTTP/OTLP/Prometheus/MCP endpoints.
+
+              discover [--port 4562] [--timeout-ms 1000]
+                  Broadcast a UDP discovery probe on the Ethernet LAN to find active LogForge collectors.
 
               tui [--tcp-port 4560] [--udp-port 4561] [--web-port 0] [--data-dir <walDir>]
                   [--redact-secrets] [--redact-mode erase|mask|hmac] [--file <path>] [--demo]
@@ -77,8 +101,12 @@ public static class Program
     {
         int port = ParseInt(args, "--port", 5177);
         int tcpPort = ParseInt(args, "--tcp-port", 4560);
+        int tlsTcpPort = ParseInt(args, "--tls-tcp-port", 0);
         int udpPort = ParseInt(args, "--udp-port", 4561);
         int grpcPort = ParseInt(args, "--otlp-grpc-port", 0);
+        string? ipcEndpoint = ParseStringOrNull(args, "--ipc");
+        var serialPorts = GetAll(args, "--serial");
+        int discoverPort = ParseInt(args, "--discover-port", HasFlag(args, "--discover") ? LanDiscoveryResponder.DefaultPort : 0);
         string bindRaw = ParseString(args, "--bind", "127.0.0.1");
         IPAddress bindIp = IPAddress.TryParse(bindRaw, out var parsedIp) ? parsedIp : IPAddress.Loopback;
         string? apiToken = ParseStringOrNull(args, "--api-token") ?? Environment.GetEnvironmentVariable("LOGFORGE_API_TOKEN");
@@ -103,7 +131,11 @@ public static class Program
             o.BindAddress = bindIp;
             o.WebPort = port;
             o.TcpPort = tcpPort > 0 ? tcpPort : null;
+            o.TlsTcpPort = tlsTcpPort > 0 ? tlsTcpPort : null;
             o.UdpPort = udpPort > 0 ? udpPort : null;
+            o.IpcEndpoint = ipcEndpoint;
+            o.DiscoveryPort = discoverPort > 0 ? discoverPort : null;
+            o.SerialPorts.AddRange(serialPorts);
             o.DataDir = dataDir;
             o.CompressRotatedWalSegments = HasFlag(args, "--compress-wal");
             o.TailSamplingEnabled = HasFlag(args, "--tail-sample");
@@ -127,7 +159,7 @@ public static class Program
         }, cts.Token).ConfigureAwait(false);
 
         Console.WriteLine($"LogForge Web UI: {forge.WebUrl}");
-        Console.WriteLine($"Ingest TCP: {forge.TcpPort?.ToString() ?? "disabled"} | UDP: {forge.UdpPort?.ToString() ?? "disabled"} | OTLP: {forge.WebUrl}/v1/logs | OTLP gRPC: {forge.OtlpGrpcPort?.ToString() ?? "disabled"} | Prometheus: {forge.WebUrl}/metrics");
+        Console.WriteLine($"Ingest TCP: {forge.TcpPort?.ToString() ?? "disabled"} | TLS-TCP: {forge.TlsTcpPort?.ToString() ?? "disabled"} | UDP: {forge.UdpPort?.ToString() ?? "disabled"} | IPC: {forge.IpcEndpoint ?? "disabled"} | Discover: {forge.DiscoveryPort?.ToString() ?? "disabled"} | OTLP gRPC: {forge.OtlpGrpcPort?.ToString() ?? "disabled"}");
         Console.WriteLine("Press Ctrl+C to stop.");
 
         if (open && !string.IsNullOrEmpty(forge.WebUrl))

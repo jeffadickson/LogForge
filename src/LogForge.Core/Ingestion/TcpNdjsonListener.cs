@@ -1,5 +1,8 @@
 using System.Net;
+using System.Net.Security;
 using System.Net.Sockets;
+using System.Security.Authentication;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using LogForge.Core.Protocol;
 using LogForge.Core.Storage;
@@ -20,6 +23,7 @@ public sealed class TcpNdjsonListener : IAsyncDisposable
     private readonly int _requestedPort;
     private readonly int _maxLineBytes;
     private readonly int _maxConnections;
+    private readonly X509Certificate2? _tlsCertificate;
     private TcpListener? _listener;
     private CancellationTokenSource? _cts;
     private Task? _acceptLoop;
@@ -30,17 +34,20 @@ public sealed class TcpNdjsonListener : IAsyncDisposable
         int port = 4560,
         IPAddress? bindAddress = null,
         int maxLineBytes = DefaultMaxLineBytes,
-        int maxConcurrentConnections = DefaultMaxConcurrentConnections)
+        int maxConcurrentConnections = DefaultMaxConcurrentConnections,
+        X509Certificate2? tlsCertificate = null)
     {
         _store = store ?? throw new ArgumentNullException(nameof(store));
         _requestedPort = port;
         _bindAddress = bindAddress ?? IPAddress.Loopback;
         _maxLineBytes = Math.Max(256, maxLineBytes);
         _maxConnections = Math.Max(1, maxConcurrentConnections);
+        _tlsCertificate = tlsCertificate;
     }
 
     public int BoundPort { get; private set; }
     public bool IsRunning => _listener is not null;
+    public bool IsTls => _tlsCertificate is not null;
     public int ActiveConnections => Volatile.Read(ref _activeConnections);
 
     public void Start()
@@ -97,7 +104,22 @@ public sealed class TcpNdjsonListener : IAsyncDisposable
         {
             using (client)
             {
-                await using var stream = client.GetStream();
+                await using var netStream = client.GetStream();
+                Stream stream = netStream;
+                SslStream? sslStream = null;
+                if (_tlsCertificate is not null)
+                {
+                    sslStream = new SslStream(netStream, leaveInnerStreamOpen: false);
+                    await sslStream.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
+                    {
+                        ServerCertificate = _tlsCertificate,
+                        ClientCertificateRequired = false,
+                        EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
+                        CertificateRevocationCheckMode = X509RevocationMode.NoCheck
+                    }, ct).ConfigureAwait(false);
+                    stream = sslStream;
+                }
+                await using var _ = sslStream;
                 var lineReader = new BoundedStreamLineReader(stream, _maxLineBytes);
                 var xmlBuffer = new StringBuilder();
                 bool insideXmlEvent = false;
@@ -184,7 +206,7 @@ public sealed class TcpNdjsonListener : IAsyncDisposable
         }
     }
 
-    private sealed class BoundedStreamLineReader
+    internal sealed class BoundedStreamLineReader
     {
         private readonly Stream _stream;
         private readonly int _maxBytes;

@@ -30,6 +30,7 @@ fn main() {
         "tui" => run_tui_cmd(rest),
         "gui" => run_gui_cmd(rest),
         "mcp" => run_mcp_cmd(rest),
+        "discover" => run_discover_cmd(rest),
         "demo" => run_demo_client(rest),
         "embedded-sample" => run_embedded_sample(rest),
         other => {
@@ -49,6 +50,7 @@ fn print_usage() {
         "logforge-rs — Flagship Rust Structured Logging Collector & Viewer\n\n\
          Commands:\n  \
          web [--port 5178] [--tcp-port 4560] [--udp-port 4561] [--bind 127.0.0.1]\n      \
+         [--ipc <pipeNameOrUnixSock>] [--serial <COM3@115200>] [--discover] [--discover-port 4562]\n      \
          [--api-token <secret>] [--cors-origin <origin>] [--allow-insecure-remote]\n      \
          [--artifact-root <dir>] [--strict-artifacts] [--data-dir <walDir>] [--tail-sample]\n      \
          [--redact-secrets] [--redact-mode erase|mask|hmac] [--redact-field <pat>] [--redact-key <secret>]\n      \
@@ -62,6 +64,8 @@ fn print_usage() {
          Start zero-dependency native Rust Desktop GUI (Win32+GDI on Windows, Cocoa+WKWebView on macOS).\n\n  \
          mcp [--data-dir <walDir>] [--file <path>] [--tcp-port 0] [--udp-port 0] [--demo]\n      \
          Start built-in zero-dependency MCP JSON-RPC 2.0 server over stdio.\n\n  \
+         discover [--port 4562] [--timeout-ms 1000]\n      \
+         Broadcast a UDP discovery probe on the Ethernet LAN to find active LogForge collectors.\n\n  \
          demo [--tcp 127.0.0.1:4560] [--count 6]\n      \
          Stream Rust StaticLogger demo events + PNG & Playwright trace to a collector.\n\n  \
          embedded-sample [--port 5178] [--duration-sec 0]\n      \
@@ -89,6 +93,20 @@ fn run_web(args: &[String]) -> i32 {
     let demo = has_flag(args, "--demo");
     let open = has_flag(args, "--open");
     let files = get_all(args, "--file").into_iter().map(PathBuf::from).collect();
+    let ipc_endpoint = parse_str(args, "--ipc");
+    let serial_ports = get_all(args, "--serial");
+    let discovery_port = {
+        let dp = parse_u16(
+            args,
+            "--discover-port",
+            if has_flag(args, "--discover") {
+                logforge_viewer::transports::DEFAULT_DISCOVERY_PORT
+            } else {
+                0
+            },
+        );
+        if dp > 0 { Some(dp) } else { None }
+    };
 
     let mut artifact_policy = ArtifactPolicy::default();
     artifact_policy.allowed_roots = artifact_roots;
@@ -99,6 +117,9 @@ fn run_web(args: &[String]) -> i32 {
         web_port: Some(port),
         tcp_port: if tcp_port > 0 { Some(tcp_port) } else { None },
         udp_port: if udp_port > 0 { Some(udp_port) } else { None },
+        ipc_endpoint,
+        discovery_port,
+        serial_ports,
         data_dir,
         tail_sampling_enabled: has_flag(args, "--tail-sample"),
         redaction_config: configure_redaction(args),
@@ -251,6 +272,41 @@ fn run_mcp_cmd(args: &[String]) -> i32 {
         return 1;
     }
     0
+}
+
+fn run_discover_cmd(args: &[String]) -> i32 {
+    let port = parse_u16(
+        args,
+        "--port",
+        logforge_viewer::transports::DEFAULT_DISCOVERY_PORT,
+    );
+    let timeout_ms = parse_usize(args, "--timeout-ms", 1000) as u64;
+    println!("Scanning Ethernet LAN on UDP:{port} ({timeout_ms}ms)...");
+    match logforge_viewer::transports::discover_collectors(port, Duration::from_millis(timeout_ms), None) {
+        Ok(found) if found.is_empty() => {
+            println!("No LogForge collectors discovered. Start one with --discover.");
+            0
+        }
+        Ok(found) => {
+            for b in found {
+                println!(
+                    "  [{}] {} @ {} | Web:{} TCP:{} UDP:{} IPC:{}",
+                    b.engine,
+                    b.machine,
+                    b.host_address.as_deref().unwrap_or("-"),
+                    b.web_port.map(|p| p.to_string()).unwrap_or_else(|| "-".into()),
+                    b.tcp_port.map(|p| p.to_string()).unwrap_or_else(|| "-".into()),
+                    b.udp_port.map(|p| p.to_string()).unwrap_or_else(|| "-".into()),
+                    b.ipc_endpoint.as_deref().unwrap_or("-"),
+                );
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("Discovery error: {e}");
+            1
+        }
+    }
 }
 
 fn configure_redaction(args: &[String]) -> RedactionConfig {

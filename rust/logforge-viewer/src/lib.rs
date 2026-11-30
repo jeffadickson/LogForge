@@ -17,6 +17,7 @@ pub mod query;
 pub mod redact;
 pub mod regex;
 pub mod store;
+pub mod transports;
 pub mod tui;
 pub mod wal;
 pub mod web;
@@ -1241,5 +1242,62 @@ mod tests {
                 _ => {}
             }
         }
+    }
+
+    #[test]
+    fn v2_extended_transports_discovery_ipc_and_serial() {
+        use crate::transports::{
+            discover_collectors, ingest_serial_reader, parse_serial_spec, send_ipc_payload,
+        };
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        #[cfg(windows)]
+        let ipc_ep = format!("logforge_rs_ipc_{nanos}");
+        #[cfg(not(windows))]
+        let ipc_ep = std::env::temp_dir()
+            .join(format!("logforge_rs_ipc_{nanos}.sock"))
+            .display()
+            .to_string();
+
+        let forge = LogForgeEmbedded::start(EmbeddedOptions {
+            web_port: Some(0),
+            tcp_port: Some(0),
+            udp_port: Some(0),
+            ipc_endpoint: Some(ipc_ep.clone()),
+            discovery_port: Some(0),
+            attach_static_logger: false,
+            ..EmbeddedOptions::default()
+        })
+        .unwrap();
+
+        // 1. LAN Auto-Discovery
+        let dp = forge.discovery_port().unwrap();
+        let found = discover_collectors(dp, Duration::from_millis(600), Some("127.0.0.1")).unwrap();
+        assert!(!found.is_empty(), "Expected LAN discovery beacon");
+        assert_eq!(found[0].engine, "Rust");
+        assert_eq!(found[0].tcp_port, forge.tcp_port());
+
+        // 2. Local IPC (Named Pipe on Windows / Unix Domain Socket on Unix)
+        thread::sleep(Duration::from_millis(40));
+        send_ipc_payload(&ipc_ep, "{\"message\":\"rust-ipc-ok\",\"level\":\"Warn\"}").unwrap();
+        for _ in 0..40 {
+            if forge.store().count() >= 1 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(forge.store().snapshot().iter().any(|e| e.message == "rust-ipc-ok"));
+
+        // 3. Serial / UART parsing & ingestion
+        assert_eq!(parse_serial_spec("COM7@921600", 115200), ("COM7".into(), 921600));
+        assert_eq!(parse_serial_spec("/dev/ttyUSB0:57600", 115200), ("/dev/ttyUSB0".into(), 57600));
+        let uart = b"\0{\"message\":\"rust-uart-json\",\"level\":\"Info\"}\r\nE (42) sensor: timeout\r\n";
+        let ingested = ingest_serial_reader(&forge.store(), "COM9", 115200, &uart[..]);
+        assert_eq!(ingested, 2);
+        let snap = forge.store().snapshot();
+        assert!(snap.iter().any(|e| e.message == "rust-uart-json" && e.properties.contains_key("SerialPort")));
+        assert!(snap.iter().any(|e| e.message.contains("timeout") && e.level == LogSeverity::Error));
     }
 }

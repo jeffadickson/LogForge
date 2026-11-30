@@ -19,6 +19,10 @@ use crate::model::{LogArtifact, LogEvent, LogSeverity};
 use crate::query::SavedFilterStore;
 use crate::redact::{RedactionConfig, RedactionPipeline};
 use crate::store::LogEventStore;
+use crate::transports::{
+    parse_serial_spec, IpcListener, LanDiscoveryBeacon, LanDiscoveryResponder, SerialLogReader,
+    DISCOVERY_PROTOCOL,
+};
 use crate::tui::{run_tui, TuiOptions};
 use crate::wal::WalOptions;
 use crate::web::{WebServer, WebServerOptions};
@@ -30,6 +34,9 @@ pub struct EmbeddedOptions {
     pub web_port: Option<u16>,
     pub tcp_port: Option<u16>,
     pub udp_port: Option<u16>,
+    pub ipc_endpoint: Option<String>,
+    pub discovery_port: Option<u16>,
+    pub serial_ports: Vec<String>,
     pub filter_store_path: Option<PathBuf>,
     pub data_dir: Option<PathBuf>,
     pub wal_max_segment_bytes: u64,
@@ -52,6 +59,9 @@ impl Default for EmbeddedOptions {
             web_port: Some(5178),
             tcp_port: Some(4560),
             udp_port: Some(4561),
+            ipc_endpoint: None,
+            discovery_port: None,
+            serial_ports: Vec::new(),
             filter_store_path: None,
             data_dir: None,
             wal_max_segment_bytes: 10 * 1024 * 1024,
@@ -75,6 +85,9 @@ pub struct LogForgeEmbedded {
     annotations: Arc<AnnotationStore>,
     level_control: Arc<RemoteLevelControlStore>,
     ingest: IngestService,
+    ipc: Option<IpcListener>,
+    discovery: Option<LanDiscoveryResponder>,
+    _serial_readers: Vec<SerialLogReader>,
     web: Option<WebServer>,
     bridge_active: Arc<AtomicBool>,
 }
@@ -161,6 +174,41 @@ impl LogForgeEmbedded {
             emit_demo_burst(&store, None);
         }
 
+        let ipc = match opts.ipc_endpoint {
+            Some(ref ep) if !ep.trim().is_empty() => Some(IpcListener::start(Arc::clone(&store), ep)?),
+            _ => None,
+        };
+
+        let mut serial_readers = Vec::new();
+        for spec in &opts.serial_ports {
+            if spec.trim().is_empty() {
+                continue;
+            }
+            let (port_name, baud) = parse_serial_spec(spec, 115200);
+            serial_readers.push(SerialLogReader::start(Arc::clone(&store), &port_name, baud)?);
+        }
+
+        let discovery = match opts.discovery_port {
+            Some(dp) => {
+                let machine = std::env::var("COMPUTERNAME")
+                    .or_else(|_| std::env::var("HOSTNAME"))
+                    .unwrap_or_else(|_| "LOCAL".into());
+                let beacon = LanDiscoveryBeacon {
+                    protocol: DISCOVERY_PROTOCOL.into(),
+                    engine: "Rust".into(),
+                    machine,
+                    tcp_port: ingest.tcp_port(),
+                    tls_tcp_port: None,
+                    udp_port: ingest.udp_port(),
+                    web_port: web.as_ref().map(|w| w.bound_port()),
+                    ipc_endpoint: ipc.as_ref().map(|i| i.display_endpoint().to_string()),
+                    host_address: None,
+                };
+                Some(LanDiscoveryResponder::start(dp, beacon)?)
+            }
+            None => None,
+        };
+
         Ok(Self {
             store,
             filter_store,
@@ -168,6 +216,9 @@ impl LogForgeEmbedded {
             annotations,
             level_control,
             ingest,
+            ipc,
+            discovery,
+            _serial_readers: serial_readers,
             web,
             bridge_active,
         })
@@ -207,6 +258,14 @@ impl LogForgeEmbedded {
 
     pub fn udp_port(&self) -> Option<u16> {
         self.ingest.udp_port()
+    }
+
+    pub fn ipc_endpoint(&self) -> Option<&str> {
+        self.ipc.as_ref().map(|i| i.display_endpoint())
+    }
+
+    pub fn discovery_port(&self) -> Option<u16> {
+        self.discovery.as_ref().map(|d| d.bound_port())
     }
 
     pub fn emit_demo(&self) -> Vec<LogEvent> {

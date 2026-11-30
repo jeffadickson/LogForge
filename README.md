@@ -78,8 +78,11 @@ All four static SDKs emit canonical `SharpUnits.SemanticQuantityRecord` (`versio
 # Standalone Hardened Web Viewer (TCP:4560, UDP:4561, HTTP/SSE + Prometheus /metrics + OTLP JSON/Protobuf:5178)
 cargo run --manifest-path rust/logforge-viewer/Cargo.toml -- web --port 5178 --data-dir ./wal-rs --demo
 
-# Remote bind with Bearer Auth, CORS & Artifact Scoping
-cargo run --manifest-path rust/logforge-viewer/Cargo.toml -- web --bind 0.0.0.0 --port 5178 --api-token secret --cors-origin https://console.local --artifact-root ./artifacts --strict-artifacts
+# Remote bind with Bearer Auth, CORS, LAN Auto-Discovery, Local IPC & Serial/UART
+cargo run --manifest-path rust/logforge-viewer/Cargo.toml -- web --bind 0.0.0.0 --port 5178 --api-token secret --cors-origin https://console.local --discover --ipc logforge --serial COM3@115200
+
+# Discover active LogForge collectors on the Ethernet LAN
+cargo run --manifest-path rust/logforge-viewer/Cargo.toml -- discover
 
 # Pretty Truecolor Interactive TUI
 cargo run --manifest-path rust/logforge-viewer/Cargo.toml -- tui --data-dir ./wal-rs --demo
@@ -93,8 +96,8 @@ cargo run --release --bin logforge_fuzz --manifest-path rust/logforge-viewer/Car
 
 ### .NET 11 Viewer & Desktop GUI
 ```powershell
-# Standalone Hardened Web Viewer (+ HTTP/2 OTLP gRPC :4317, TLS PFX & Disk WAL)
-dotnet run --project src/LogForge.Cli -- web --port 5177 --tcp-port 4560 --udp-port 4561 --otlp-grpc-port 4317 --data-dir ./wal-net --demo
+# Standalone Hardened Web Viewer (+ HTTP/2 OTLP gRPC :4317, TLS-TCP :4563, LAN Discovery, Named Pipes/Unix IPC, Serial/UART & Disk WAL)
+dotnet run --project src/LogForge.Cli -- web --port 5177 --tcp-port 4560 --tls-tcp-port 4563 --udp-port 4561 --otlp-grpc-port 4317 --discover --ipc logforge --data-dir ./wal-net --demo
 
 # Interactive TUI
 dotnet run --project src/LogForge.Cli -- tui --tcp-port 4560 --udp-port 4561 --data-dir ./wal-net --demo
