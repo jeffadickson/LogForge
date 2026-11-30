@@ -378,6 +378,36 @@ static void run_unit_tests() {
         assert(all.find("spsc deferred event") != std::string::npos);
         assert(all.find("\"Seq\":123") != std::string::npos);
         std::filesystem::remove_all(def_dir, ec);
+
+        // Directed mutation boundary checks: prefix separator boundary, sampling_thereafter=0, NaN/Inf JSON safety
+        std::vector<logforge::LogRecord> edge_recs;
+        logforge::LogConfig ecfg;
+        ecfg.application = "CppEdge";
+        ecfg.filter_spec = "auth=Off,Info";
+        ecfg.sampling_initial = 2;
+        ecfg.sampling_thereafter = 0;
+        logforge::Log::clear_sinks();
+        logforge::Log::configure(ecfg);
+        logforge::Log::add_sink([&](const logforge::LogRecord& r) { edge_recs.push_back(r); });
+        logforge::Log::with_logger("auth").info("auth-blocked");
+        logforge::Log::with_logger("auth.login").info("auth-login-blocked");
+        logforge::Log::with_logger("author").info("author-allowed");
+        assert(edge_recs.size() == 1 && edge_recs[0].message == "author-allowed");
+
+        edge_recs.clear();
+        for (int i = 0; i < 6; ++i) {
+            logforge::Log::info("cpp-cap2");
+        }
+        assert(edge_recs.size() == 2);
+
+        logforge::Log::info("cpp-nan-json", {
+            {"BadF", std::numeric_limits<double>::quiet_NaN()},
+            {"InfF", std::numeric_limits<double>::infinity()}
+        });
+        auto nan_json = logforge::detail::serialize_record(edge_recs.back());
+        assert(nan_json.find("\"BadF\":null") != std::string::npos);
+        assert(nan_json.find("\"InfF\":null") != std::string::npos);
+        logforge::Log::set_filter_spec("");
     }
 
     logforge::Log::clear_sinks();

@@ -136,10 +136,11 @@ public static class Log
         StaticLogLevel? best = null;
         foreach (var kv in EnvRules)
         {
-            if ((loggerName.Equals(kv.Key, StringComparison.OrdinalIgnoreCase) ||
-                 loggerName.StartsWith(kv.Key + ".", StringComparison.OrdinalIgnoreCase) ||
-                 loggerName.Contains(kv.Key, StringComparison.OrdinalIgnoreCase)) &&
-                kv.Key.Length > bestLen)
+            bool matched = kv.Key.EndsWith('*')
+                ? loggerName.StartsWith(kv.Key[..^1], StringComparison.OrdinalIgnoreCase)
+                : (loggerName.Equals(kv.Key, StringComparison.OrdinalIgnoreCase) ||
+                   loggerName.StartsWith(kv.Key + ".", StringComparison.OrdinalIgnoreCase));
+            if (matched && kv.Key.Length > bestLen)
             {
                 bestLen = kv.Key.Length;
                 best = kv.Value;
@@ -1019,23 +1020,6 @@ public static class Log
         if (string.IsNullOrWhiteSpace(logger) && string.IsNullOrWhiteSpace(callerFile))
             resolvedLogger = cfg.Application;
 
-        if (cfg.RedactEnabled && cfg.RedactKeys.Count > 0)
-        {
-            foreach (var key in merged.Keys.ToList())
-            {
-                if (cfg.RedactKeys.Contains(key))
-                {
-                    var raw = Convert.ToString(merged[key], CultureInfo.InvariantCulture) ?? string.Empty;
-                    merged[key] = cfg.RedactMode switch
-                    {
-                        StaticRedactionMode.Mask => raw.Length <= 4 ? "****" : "***" + raw[^4..],
-                        StaticRedactionMode.HmacHash => ComputeHmacToken(cfg.RedactHmacKey, raw),
-                        _ => "[REDACTED]"
-                    };
-                }
-            }
-        }
-
         var record = new StaticLogRecord
         {
             TimestampUtc = DateTimeOffset.UtcNow,
@@ -1057,6 +1041,27 @@ public static class Log
         foreach (var patcher in patcherSnapshot)
         {
             try { record = patcher(record) ?? record; } catch { }
+        }
+
+        if (cfg.RedactEnabled && cfg.RedactKeys.Count > 0 && record.Properties.Count > 0)
+        {
+            Dictionary<string, object?>? redactedProps = null;
+            foreach (var kv in record.Properties)
+            {
+                if (cfg.RedactKeys.Contains(kv.Key))
+                {
+                    redactedProps ??= new Dictionary<string, object?>(record.Properties, StringComparer.OrdinalIgnoreCase);
+                    var raw = Convert.ToString(kv.Value, CultureInfo.InvariantCulture) ?? string.Empty;
+                    redactedProps[kv.Key] = cfg.RedactMode switch
+                    {
+                        StaticRedactionMode.Mask => raw.Length <= 4 ? "****" : "***" + raw[^4..],
+                        StaticRedactionMode.HmacHash => ComputeHmacToken(cfg.RedactHmacKey, raw),
+                        _ => "[REDACTED]"
+                    };
+                }
+            }
+            if (redactedProps is not null)
+                record = record with { Properties = new ReadOnlyDictionary<string, object?>(redactedProps) };
         }
 
         if (shouldBuffer)

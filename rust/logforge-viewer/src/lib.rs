@@ -484,6 +484,11 @@ mod tests {
         assert!(rx2.is_match("err:TIMEOUT42"));
         assert!(!rx2.is_match("prefix err:TIMEOUT42"));
 
+        let rx_plus = Regex::compile(r"^a+$", false).unwrap();
+        assert!(!rx_plus.is_match(""));
+        assert!(rx_plus.is_match("a"));
+        assert!(rx_plus.is_match("aaa"));
+
         // Classic ReDoS trap (a+)+b runs in linear O(N * states) time without backtracking blowup
         let start = std::time::Instant::now();
         let rx_redos = Regex::compile("(a+)+b", false).unwrap();
@@ -1356,13 +1361,33 @@ mod tests {
             ..LogEvent::default()
         });
 
+        // Give events distinct timestamps to validate exact delta timestamp round-trip
+        for i in 0..5 {
+            forge.store().append(LogEvent {
+                timestamp_epoch_ms: 1_764_500_000_000 + (i as i64) * 350,
+                timestamp_utc: crate::model::epoch_ms_to_iso(1_764_500_000_000 + (i as i64) * 350),
+                level: LogSeverity::Info,
+                logger: "CtrlWorker".into(),
+                machine: "RIG-RS".into(),
+                message: format!("ctrl\x01mid\x02num {} end", 500 + i),
+                ..LogEvent::default()
+            });
+        }
+
         let snap = forge.store().snapshot();
-        // 1. Columnar .lfcol encode/decode
+        // 1. Columnar .lfcol encode/decode (+ delta timestamps, sentinel chars, malformed rejection)
         let col = encode_columnar(&snap);
         assert_eq!(col.event_count, snap.len());
         let dec = decode_columnar(&col.bytes).unwrap();
         assert_eq!(dec.len(), snap.len());
         assert_eq!(dec[10].message, err1.message);
+        for (orig, rec) in snap.iter().zip(dec.iter()) {
+            assert_eq!(rec.timestamp_epoch_ms, orig.timestamp_epoch_ms);
+            assert_eq!(rec.message, orig.message);
+        }
+        let mut bad_magic = col.bytes.clone();
+        bad_magic[0] = b'X';
+        assert!(decode_columnar(&bad_magic).is_err());
         let lfcol_path = dir.join("rust.lfcol");
         std::fs::write(&lfcol_path, &col.bytes).unwrap();
 
@@ -1388,13 +1413,22 @@ mod tests {
         let bundle_path = trig.bundle_path.unwrap();
         assert!(std::path::Path::new(&bundle_path).exists());
 
-        // 4. Shared memory ring buffer
+        // 4. Shared memory ring buffer + corrupt header guard
         let shm_path = dir.join("rust.shm");
-        let mut shm = SharedMemoryRingTransport::create_or_open(&shm_path, 65536).unwrap();
-        assert!(shm.try_write_utf8("{\"message\":\"rust-shm-ok\",\"level\":\"Warn\"}").unwrap());
-        let drained = shm.drain_into_store(&forge.store(), 100).unwrap();
-        assert_eq!(drained, 1);
-        assert!(forge.store().snapshot().iter().any(|e| e.message == "rust-shm-ok"));
+        {
+            let mut shm = SharedMemoryRingTransport::create_or_open(&shm_path, 65536).unwrap();
+            assert!(shm.try_write_utf8("{\"message\":\"rust-shm-ok\",\"level\":\"Warn\"}").unwrap());
+            let drained = shm.drain_into_store(&forge.store(), 100).unwrap();
+            assert_eq!(drained, 1);
+            assert!(forge.store().snapshot().iter().any(|e| e.message == "rust-shm-ok"));
+        }
+        {
+            use std::io::{Seek, SeekFrom, Write};
+            let mut raw = std::fs::OpenOptions::new().write(true).open(&shm_path).unwrap();
+            raw.seek(SeekFrom::Start(8)).unwrap();
+            raw.write_all(&u64::MAX.to_le_bytes()).unwrap();
+            assert!(SharedMemoryRingTransport::create_or_open(&shm_path, 65536).is_err());
+        }
 
         // 5. DVR Replay from .lfcol and .lfpack
         let rep_store = LogEventStore::new(100);

@@ -219,6 +219,10 @@ public static class Program
 
         Assert(LogQueryEvaluator.Matches(evt, new LogFilter { SearchQuery = "ClipNumber=42 ElapsedMs>500 has:screenshot level>=warn" }),
             "Compound query should match.");
+        Assert(LogQueryEvaluator.Matches(evt, new LogFilter { SearchQuery = "ClipNumber>=42 ElapsedMs>=820.5" }),
+            "Numeric >= boundary equality should match.");
+        Assert(LogQueryEvaluator.Matches(evt, new LogFilter { SearchQuery = "ClipNumber<=42 ElapsedMs<=820.5" }),
+            "Numeric <= boundary equality should match.");
         Assert(!LogQueryEvaluator.Matches(evt, new LogFilter { SearchQuery = "ClipNumber=99" }),
             "Mismatched ClipNumber should not match.");
         Assert(LogQueryEvaluator.Matches(evt, new LogFilter { SearchQuery = "\"rink 2\" PageId~rink" }),
@@ -1130,6 +1134,41 @@ public static class Program
         Log.Error("bt-trigger");
         Assert(list.Count == 4 && list[0].Message == "bt-trigger" && list[1].Message == "bt-2" && list[3].Message == "bt-4",
             "Backtrace auto-dump failed.");
+
+        // Directed mutation boundaries: module hierarchy ("auth" must not block "author"), sampling_initial cap=2 with thereafter=0, patcher redaction, NaN/Inf JSON safety
+        list.Clear();
+        Log.ClearPatchers();
+        Log.DisableBacktrace();
+        Log.AddPatcher(r =>
+        {
+            var p = new Dictionary<string, object?>(r.Properties, StringComparer.OrdinalIgnoreCase) { ["token"] = "CANARY_PATCH_CS" };
+            return r with { Properties = new ReadOnlyDictionary<string, object?>(p) };
+        });
+        Log.Configure(c =>
+        {
+            c.Application = "CsEdge";
+            c.FilterSpec = "auth=off,info";
+            c.SamplingInitial = 2;
+            c.SamplingThereafter = 0;
+            c.RedactEnabled = true;
+        });
+        Log.LogEvent(StaticLogLevel.Error, "auth-blocked", logger: "auth");
+        Log.LogEvent(StaticLogLevel.Error, "auth-login-blocked", logger: "auth.login");
+        Log.LogEvent(StaticLogLevel.Info, "author-allowed", logger: "author");
+        Assert(list.Count == 1 && list[0].Message == "author-allowed", $"Module prefix bleed detected: count={list.Count}");
+        Assert(list[0].Properties["token"]?.ToString() == "[REDACTED]", "Patcher-injected secret not redacted.");
+
+        list.Clear();
+        for (int i = 0; i < 6; i++)
+            Log.Info("cs-cap2", ("NanVal", double.NaN), ("InfVal", double.PositiveInfinity));
+        Assert(list.Count == 2, $"Expected exact sampling_initial=2 cap, got {list.Count}");
+        var strictJson = Utf8FastJsonWriter.SerializeToNdjsonLine(list[0] with { ElapsedMs = double.NaN });
+        using (var doc = JsonDocument.Parse(strictJson))
+        {
+            Assert(doc.RootElement.GetProperty("elapsedMs").ValueKind == JsonValueKind.Null, "NaN elapsedMs must serialize as null.");
+        }
+        Log.ClearPatchers();
+
         Assert(Log.RemoveSink(sid), "RemoveSink(id) failed.");
         Log.ClearSinks();
         Log.Shutdown();
@@ -1765,12 +1804,25 @@ public static class Program
                 Message = "NVENC encoder timeout while encoding frame 112 for rink beta"
             });
 
-            // 1. CLP Columnar (.lfcol) encode + lossless decode
+            // 1. CLP Columnar (.lfcol) encode + lossless decode (including delta timestamps, \x01/\x02 sentinels, and malformed input rejection)
             var allEvents = forge.Store.GetSnapshot();
             var colEnc = ColumnarLogCodec.Encode(allEvents);
             Assert(colEnc.EventCount == allEvents.Count && colEnc.Bytes.Length > 16, "Columnar encode failed.");
             var decoded = ColumnarLogCodec.Decode(colEnc.Bytes);
             Assert(decoded.Count == allEvents.Count && decoded[^2].Message == err1.Message, "Columnar lossless decode mismatch.");
+            for (int i = 0; i < allEvents.Count; i++)
+                Assert(decoded[i].TimestampUtc.ToUnixTimeMilliseconds() == allEvents[i].TimestampUtc.ToUnixTimeMilliseconds(), $"Columnar timestamp mismatch at {i}");
+
+            var sentinelEvt = new LogEvent { SequenceId = 999, TimestampUtc = DateTimeOffset.UtcNow, Message = "ctrl\x01mid\x02num 42 end 0x7f" };
+            var sentinelDec = ColumnarLogCodec.Decode(ColumnarLogCodec.Encode(new[] { sentinelEvt }).Bytes);
+            Assert(sentinelDec[0].Message == sentinelEvt.Message, "Columnar sentinel escaping failed.");
+
+            var badMagicBytes = (byte[])colEnc.Bytes.Clone();
+            badMagicBytes[0] = (byte)'X';
+            bool badMagicThrew = false;
+            try { _ = ColumnarLogCodec.Decode(badMagicBytes); }
+            catch (InvalidDataException) { badMagicThrew = true; }
+            Assert(badMagicThrew, "Columnar decoder must reject bad magic header.");
             var lfcolPath = Path.Combine(tempDir, "archive.lfcol");
             await File.WriteAllBytesAsync(lfcolPath, colEnc.Bytes);
 
@@ -1787,7 +1839,7 @@ public static class Program
                 "NVENC spike", "RIG-01", forge.Store, null, forge.Annotations, null, tempDir);
             Assert(trig.Epoch == 1 && !string.IsNullOrEmpty(trig.BundlePath) && File.Exists(trig.BundlePath), "FlightRecorder auto-bundle failed.");
 
-            // 4. Shared-Memory Ring Buffer IPC
+            // 4. Shared-Memory Ring Buffer IPC + corrupt header capacity guard
             var shmPath = Path.Combine(tempDir, "ring.shm");
             using (var shm = SharedMemoryRingTransport.CreateOrOpen(shmPath, 65536, ownsBackingFile: true))
             {
@@ -1795,6 +1847,20 @@ public static class Program
                 int drained = shm.DrainIntoStore(forge.Store);
                 Assert(drained == 1 && forge.Store.GetSnapshot().Any(e => e.Message == "shm-ring-evt"), "SHM drain failed.");
             }
+            var badShmPath = Path.Combine(tempDir, "bad_ring.shm");
+            using (var bfs = new FileStream(badShmPath, FileMode.Create, FileAccess.ReadWrite))
+            {
+                bfs.SetLength(4096 + 64);
+                var hdr = new byte[16];
+                System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(hdr.AsSpan(0, 4), 0x4D52464Cu);
+                System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(hdr.AsSpan(4, 4), 1u);
+                System.Buffers.Binary.BinaryPrimitives.WriteInt64LittleEndian(hdr.AsSpan(8, 8), 999_999_999L);
+                bfs.Write(hdr);
+            }
+            bool badShmThrew = false;
+            try { using var _ = SharedMemoryRingTransport.CreateOrOpen(badShmPath, 4096); }
+            catch (InvalidDataException) { badShmThrew = true; }
+            Assert(badShmThrew, "Corrupt SHM ring capacity must be rejected.");
 
             // 5. Incident DVR Replayer (from .lfcol & .lfpack)
             var replayStore = new LogEventStore(100);

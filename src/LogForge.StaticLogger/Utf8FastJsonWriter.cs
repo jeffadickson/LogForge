@@ -41,7 +41,12 @@ public static class Utf8FastJsonWriter
         if (record.Stage is not null)
             jw.WriteString("stage", record.Stage);
         if (record.ElapsedMs.HasValue)
-            jw.WriteNumber("elapsedMs", record.ElapsedMs.Value);
+        {
+            if (double.IsFinite(record.ElapsedMs.Value))
+                jw.WriteNumber("elapsedMs", record.ElapsedMs.Value);
+            else
+                jw.WriteNull("elapsedMs");
+        }
 
         if (record.Properties.Count > 0)
         {
@@ -123,9 +128,16 @@ public static class Utf8FastJsonWriter
                 jw.WriteStartObject();
                 jw.WriteNumber("version", q.Version);
                 jw.WriteString("kind", q.Kind);
-                jw.WriteNumber("siValue", q.SiValue);
+                if (double.IsFinite(q.SiValue)) jw.WriteNumber("siValue", q.SiValue);
+                else jw.WriteNull("siValue");
                 if (q.DisplayUnit is not null) jw.WriteString("displayUnit", q.DisplayUnit);
-                if (q.StandardUncertainty.HasValue) jw.WriteNumber("standardUncertainty", q.StandardUncertainty.Value);
+                if (q.StandardUncertainty.HasValue)
+                {
+                    if (double.IsFinite(q.StandardUncertainty.Value))
+                        jw.WriteNumber("standardUncertainty", q.StandardUncertainty.Value);
+                    else
+                        jw.WriteNull("standardUncertainty");
+                }
                 if (q.Dimension is not null) jw.WriteString("dimension", q.Dimension);
                 jw.WriteEndObject();
                 break;

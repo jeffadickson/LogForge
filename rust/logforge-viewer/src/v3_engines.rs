@@ -197,9 +197,14 @@ pub struct ColumnarEncodeResult {
 }
 
 fn split_template_and_vars(message: &str) -> (String, Vec<String>) {
-    let mut tpl = String::with_capacity(message.len());
+    let escaped = if message.contains('\x01') || message.contains('\x02') {
+        message.replace('\x02', "\x02\x02").replace('\x01', "\x02\x01")
+    } else {
+        message.to_string()
+    };
+    let mut tpl = String::with_capacity(escaped.len());
     let mut vars = Vec::new();
-    let bytes = message.as_bytes();
+    let bytes = escaped.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
         let c = bytes[i];
@@ -216,11 +221,11 @@ fn split_template_and_vars(message: &str) -> (String, Vec<String>) {
                     i += 1;
                 }
             }
-            vars.push(message[start..i].to_string());
+            vars.push(escaped[start..i].to_string());
             tpl.push('\x01');
             continue;
         }
-        let ch = message[i..].chars().next().unwrap();
+        let ch = escaped[i..].chars().next().unwrap();
         tpl.push(ch);
         i += ch.len_utf8();
     }
@@ -228,13 +233,18 @@ fn split_template_and_vars(message: &str) -> (String, Vec<String>) {
 }
 
 fn reconstruct_message(template: &str, vars: &[String]) -> String {
-    if vars.is_empty() {
+    if vars.is_empty() && !template.contains('\x02') {
         return template.to_string();
     }
     let mut out = String::with_capacity(template.len() + vars.len() * 6);
     let mut vi = 0;
-    for ch in template.chars() {
-        if ch == '\x01' && vi < vars.len() {
+    let mut chars = template.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\x02' {
+            if let Some(next) = chars.next() {
+                out.push(next);
+            }
+        } else if ch == '\x01' && vi < vars.len() {
             out.push_str(&vars[vi]);
             vi += 1;
         } else {
@@ -392,35 +402,65 @@ pub fn decode_columnar(payload: &[u8]) -> Result<Vec<LogEvent>, String> {
     let exceptions = root.get_ci("exceptions").and_then(|v| v.as_array()).ok_or("Missing exceptions")?;
     let props = root.get_ci("props").and_then(|v| v.as_array()).ok_or("Missing props")?;
 
+    let count = seqs.len();
+    if delta_ts.len() < count
+        || levels.len() < count
+        || tpl_ids.len() < count
+        || tpl_vars.len() < count
+        || log_ids.len() < count
+        || mac_ids.len() < count
+        || run_ids.len() < count
+        || stg_ids.len() < count
+        || elapseds.len() < count
+        || exceptions.len() < count
+        || props.len() < count
+    {
+        return Err("Mismatched column lengths in .lfcol payload.".into());
+    }
+
     let mut ts = base_ts;
-    let mut out = Vec::with_capacity(seqs.len());
-    for i in 0..seqs.len() {
-        ts += delta_ts.get(i).and_then(|v| v.as_i64()).unwrap_or(0);
-        let t_idx = tpl_ids.get(i).and_then(|v| v.as_i64()).unwrap_or(-1);
-        let tpl = if t_idx >= 0 { d_tpl.get(t_idx as usize).map(|s| s.as_str()).unwrap_or("") } else { "" };
-        let vars: Vec<String> = tpl_vars
-            .get(i)
-            .and_then(|v| v.as_array())
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let delta = delta_ts[i].as_i64().unwrap_or(0);
+        ts = ts
+            .checked_add(delta)
+            .ok_or_else(|| "Timestamp delta overflow in .lfcol payload.".to_string())?;
+        let t_idx = tpl_ids[i].as_i64().unwrap_or(-1);
+        let tpl = if t_idx == -1 {
+            ""
+        } else if t_idx >= 0 && (t_idx as usize) < d_tpl.len() {
+            d_tpl[t_idx as usize].as_str()
+        } else {
+            return Err("Template dictionary index out of range.".into());
+        };
+        let vars: Vec<String> = tpl_vars[i]
+            .as_array()
             .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
             .unwrap_or_default();
-        let lookup = |ids: &[JsonValue], dict: &[String]| -> Option<String> {
-            let idx = ids.get(i).and_then(|v| v.as_i64()).unwrap_or(-1);
-            if idx >= 0 { dict.get(idx as usize).cloned() } else { None }
+        let lookup_checked = |ids: &[JsonValue], dict: &[String]| -> Result<Option<String>, String> {
+            let idx = ids[i].as_i64().unwrap_or(-1);
+            if idx == -1 {
+                Ok(None)
+            } else if idx >= 0 && (idx as usize) < dict.len() {
+                Ok(Some(dict[idx as usize].clone()))
+            } else {
+                Err("Column dictionary index out of range.".into())
+            }
         };
 
         out.push(LogEvent {
-            sequence_id: seqs[i].as_i64().unwrap_or(0) as u64,
+            sequence_id: seqs[i].as_i64().unwrap_or(0).max(0) as u64,
             timestamp_utc: epoch_ms_to_iso(ts),
             timestamp_epoch_ms: ts,
-            level: levels.get(i).and_then(|v| v.as_str()).and_then(LogSeverity::parse).unwrap_or(LogSeverity::Info),
+            level: levels[i].as_str().and_then(LogSeverity::parse).unwrap_or(LogSeverity::Info),
             message: reconstruct_message(tpl, &vars),
-            logger: lookup(log_ids, &d_log).unwrap_or_else(|| "Default".into()),
-            machine: lookup(mac_ids, &d_mac).unwrap_or_else(|| "LOCAL".into()),
-            run_id: lookup(run_ids, &d_run),
-            stage: lookup(stg_ids, &d_stg),
-            elapsed_ms: elapseds.get(i).and_then(|v| v.as_f64()),
-            exception: exceptions.get(i).and_then(|v| v.as_str()).map(|s| s.to_string()),
-            properties: props.get(i).and_then(|v| v.as_object()).cloned().unwrap_or_default(),
+            logger: lookup_checked(log_ids, &d_log)?.unwrap_or_else(|| "Default".into()),
+            machine: lookup_checked(mac_ids, &d_mac)?.unwrap_or_else(|| "LOCAL".into()),
+            run_id: lookup_checked(run_ids, &d_run)?,
+            stage: lookup_checked(stg_ids, &d_stg)?,
+            elapsed_ms: elapseds[i].as_f64(),
+            exception: exceptions[i].as_str().map(|s| s.to_string()),
+            properties: props[i].as_object().cloned().unwrap_or_default(),
             ..LogEvent::default()
         });
     }
@@ -653,12 +693,15 @@ pub struct SharedMemoryRingTransport {
 
 impl SharedMemoryRingTransport {
     pub fn create_or_open(path: &Path, ring_capacity: u64) -> io::Result<Self> {
-        let mut cap = ring_capacity.max(4096);
+        const SHM_MAX_CAPACITY: u64 = 256 * 1024 * 1024;
+        let mut cap = ring_capacity.clamp(4096, SHM_MAX_CAPACITY);
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
         let mut file = OpenOptions::new().read(true).write(true).create(true).open(path)?;
-        let total = SHM_HEADER_BYTES + cap;
+        let total = SHM_HEADER_BYTES
+            .checked_add(cap)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "SHM capacity overflow"))?;
         if file.metadata()?.len() < total {
             file.set_len(total)?;
         }
@@ -675,7 +718,17 @@ impl SharedMemoryRingTransport {
             file.write_all(&init)?;
             file.flush()?;
         } else {
-            cap = u64::from_le_bytes(hdr[8..16].try_into().unwrap()).max(4096);
+            let header_cap = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
+            let file_len = file.metadata()?.len();
+            if !(4096..=SHM_MAX_CAPACITY).contains(&header_cap)
+                || SHM_HEADER_BYTES.checked_add(header_cap).map_or(true, |req| req > file_len)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("Invalid SHM header capacity: {header_cap}"),
+                ));
+            }
+            cap = header_cap;
         }
 
         Ok(Self {
@@ -696,6 +749,9 @@ impl SharedMemoryRingTransport {
             return Ok(false);
         }
         let (write_pos, read_pos) = self.read_cursors()?;
+        if write_pos < read_pos {
+            return Ok(false);
+        }
         if (write_pos - read_pos) + frame_len > self.ring_capacity {
             return Ok(false);
         }

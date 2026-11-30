@@ -412,6 +412,50 @@ class PythonLogForgeTests(unittest.TestCase):
             srv.server_close()
             Log.shutdown()
 
+    def test_directed_mutation_boundaries_and_nan_json(self) -> None:
+        from logforge import _dumps_strict_ndjson
+        import math
+
+        captured: list[dict] = []
+        Log.clear_sinks()
+        Log.clear_patchers()
+        Log.configure(
+            LogConfig(
+                application="PyEdge",
+                minimum_level="Info",
+                sampling_initial=2,
+                sampling_thereafter=0,
+                redact_enabled=True,
+                filter_spec="auth=off,info",
+            )
+        )
+        Log.add_sink(captured.append)
+        Log.add_patcher(lambda r: r["properties"].update({"token": "CANARY_PATCH_LEAK"}))
+
+        # Hierarchical module prefix check: "auth" must NOT suppress "author"
+        Log.opt(logger="auth", record_caller=False).error("auth-blocked")
+        Log.opt(logger="auth.login", record_caller=False).error("auth-login-blocked")
+        Log.opt(logger="author", record_caller=False).info("author-allowed")
+        self.assertEqual([e["message"] for e in captured], ["author-allowed"])
+        self.assertEqual(captured[0]["properties"]["token"], "[REDACTED]")
+
+        # Exact sampling_initial boundary with sampling_thereafter=0
+        captured.clear()
+        for _ in range(5):
+            Log.info("cap2-same")
+        self.assertEqual(len(captured), 2)
+
+        # NaN / Infinity JSON strictness
+        captured.clear()
+        Log.info("nan-check", BadF=float("nan"), InfF=float("inf"))
+        line = _dumps_strict_ndjson(captured[0])
+        parsed = json.loads(line, parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)))
+        self.assertIsNone(parsed["properties"]["BadF"])
+        self.assertIsNone(parsed["properties"]["InfF"])
+        Log.clear_sinks()
+        Log.clear_patchers()
+        Log.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()

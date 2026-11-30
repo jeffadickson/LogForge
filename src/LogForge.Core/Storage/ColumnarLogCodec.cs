@@ -123,18 +123,85 @@ public static partial class ColumnarLogCodec
         if (payload.Length < Magic.Length || !payload[..Magic.Length].SequenceEqual(Magic))
             throw new InvalidDataException("Invalid .lfcol columnar header.");
 
-        using var ms = new MemoryStream(payload[Magic.Length..].ToArray());
-        using var gz = new GZipStream(ms, CompressionMode.Decompress);
-        var block = JsonSerializer.Deserialize<ColumnarBlock>(gz, LogEventSerializer.JsonOptions)
-            ?? throw new InvalidDataException("Corrupt .lfcol payload.");
-
-        var result = new List<LogEvent>(block.SequenceIds.Count);
-        long ts = block.BaseTimestampMs;
-        for (int i = 0; i < block.SequenceIds.Count; i++)
+        const int maxDecompressedBytes = 64 * 1024 * 1024;
+        ColumnarBlock block;
+        using (var ms = new MemoryStream(payload[Magic.Length..].ToArray()))
+        using (var gz = new GZipStream(ms, CompressionMode.Decompress))
+        using (var bounded = new MemoryStream())
         {
-            ts += block.DeltaTimestampMs[i];
-            var tpl = block.TemplateIds[i] >= 0 ? block.DictTemplates[block.TemplateIds[i]] : string.Empty;
-            var msg = ReconstructMessage(tpl, block.TemplateVars[i]);
+            byte[] copyBuf = new byte[8192];
+            int totalRead = 0;
+            int read;
+            while ((read = gz.Read(copyBuf, 0, copyBuf.Length)) > 0)
+            {
+                totalRead += read;
+                if (totalRead > maxDecompressedBytes)
+                    throw new InvalidDataException("Columnar payload exceeds maximum decompressed size.");
+                bounded.Write(copyBuf, 0, read);
+            }
+            bounded.Position = 0;
+            block = JsonSerializer.Deserialize<ColumnarBlock>(bounded, LogEventSerializer.JsonOptions)
+                ?? throw new InvalidDataException("Corrupt .lfcol payload.");
+        }
+
+        if (block.SequenceIds is null || block.DeltaTimestampMs is null || block.Levels is null ||
+            block.TemplateIds is null || block.TemplateVars is null || block.LoggerIds is null ||
+            block.MachineIds is null || block.RunIds is null || block.StageIds is null ||
+            block.ElapsedMs is null || block.Exceptions is null || block.PropertiesJson is null ||
+            block.DictTemplates is null || block.DictLoggers is null || block.DictMachines is null ||
+            block.DictRuns is null || block.DictStages is null)
+        {
+            throw new InvalidDataException("Missing columnar arrays or dictionaries in .lfcol payload.");
+        }
+
+        int count = block.SequenceIds.Count;
+        if (block.DeltaTimestampMs.Count < count || block.Levels.Count < count ||
+            block.TemplateIds.Count < count || block.TemplateVars.Count < count ||
+            block.LoggerIds.Count < count || block.MachineIds.Count < count ||
+            block.RunIds.Count < count || block.StageIds.Count < count ||
+            block.ElapsedMs.Count < count || block.Exceptions.Count < count ||
+            block.PropertiesJson.Count < count)
+        {
+            throw new InvalidDataException("Mismatched column lengths in .lfcol payload.");
+        }
+
+        static string LookupRequired(List<string> dict, int idx, string fallback)
+        {
+            if (idx == -1) return fallback;
+            if (idx < -1 || idx >= dict.Count)
+                throw new InvalidDataException($"Columnar dictionary index {idx} out of range (size {dict.Count}).");
+            return dict[idx];
+        }
+
+        static string? LookupOptional(List<string> dict, int idx)
+        {
+            if (idx == -1) return null;
+            if (idx < -1 || idx >= dict.Count)
+                throw new InvalidDataException($"Columnar dictionary index {idx} out of range (size {dict.Count}).");
+            return dict[idx];
+        }
+
+        long minMs = DateTimeOffset.MinValue.ToUnixTimeMilliseconds();
+        long maxMs = DateTimeOffset.MaxValue.ToUnixTimeMilliseconds();
+
+        var result = new List<LogEvent>(count);
+        long ts = block.BaseTimestampMs;
+        for (int i = 0; i < count; i++)
+        {
+            try
+            {
+                ts = checked(ts + block.DeltaTimestampMs[i]);
+            }
+            catch (OverflowException ex)
+            {
+                throw new InvalidDataException("Columnar timestamp delta overflow.", ex);
+            }
+            if (ts < minMs || ts > maxMs)
+                throw new InvalidDataException("Columnar timestamp out of DateTimeOffset bounds.");
+
+            var tpl = LookupRequired(block.DictTemplates, block.TemplateIds[i], string.Empty);
+            var vars = block.TemplateVars[i] ?? throw new InvalidDataException("Null template vars entry.");
+            var msg = ReconstructMessage(tpl, vars);
             var props = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
             var pj = block.PropertiesJson[i];
             if (!string.IsNullOrWhiteSpace(pj))
@@ -153,10 +220,10 @@ public static partial class ColumnarLogCodec
                 TimestampUtc = DateTimeOffset.FromUnixTimeMilliseconds(ts),
                 Level = (LogSeverity)block.Levels[i],
                 Message = msg,
-                Logger = block.LoggerIds[i] >= 0 ? block.DictLoggers[block.LoggerIds[i]] : "Default",
-                Machine = block.MachineIds[i] >= 0 ? block.DictMachines[block.MachineIds[i]] : "LOCAL",
-                RunId = block.RunIds[i] >= 0 ? block.DictRuns[block.RunIds[i]] : null,
-                Stage = block.StageIds[i] >= 0 ? block.DictStages[block.StageIds[i]] : null,
+                Logger = LookupRequired(block.DictLoggers, block.LoggerIds[i], "Default"),
+                Machine = LookupRequired(block.DictMachines, block.MachineIds[i], "LOCAL"),
+                RunId = LookupOptional(block.DictRuns, block.RunIds[i]),
+                Stage = LookupOptional(block.DictStages, block.StageIds[i]),
                 ElapsedMs = block.ElapsedMs[i],
                 Exception = block.Exceptions[i],
                 Properties = props
@@ -167,8 +234,13 @@ public static partial class ColumnarLogCodec
 
     private static (string Template, List<string> Vars) SplitTemplateAndVars(string message)
     {
+        // Escape literal control sentinels (\x01, \x02) before substituting variable slots (\x01)
+        var escaped = message.Contains('\x01') || message.Contains('\x02')
+            ? message.Replace("\x02", "\x02\x02", StringComparison.Ordinal)
+                     .Replace("\x01", "\x02\x01", StringComparison.Ordinal)
+            : message;
         var vars = new List<string>();
-        var tpl = VariableTokenRegex().Replace(message, m =>
+        var tpl = VariableTokenRegex().Replace(escaped, m =>
         {
             vars.Add(m.Value);
             return "\x01";
@@ -178,15 +250,25 @@ public static partial class ColumnarLogCodec
 
     private static string ReconstructMessage(string template, List<string> vars)
     {
-        if (vars.Count == 0) return template;
+        if (vars.Count == 0 && !template.Contains('\x02')) return template;
         var sb = new StringBuilder(template.Length + vars.Count * 8);
         int vi = 0;
-        foreach (char c in template)
+        for (int i = 0; i < template.Length; i++)
         {
-            if (c == '\x01' && vi < vars.Count)
+            char c = template[i];
+            if (c == '\x02' && i + 1 < template.Length)
+            {
+                sb.Append(template[i + 1]);
+                i++;
+            }
+            else if (c == '\x01' && vi < vars.Count)
+            {
                 sb.Append(vars[vi++]);
+            }
             else
+            {
                 sb.Append(c);
+            }
         }
         return sb.ToString();
     }

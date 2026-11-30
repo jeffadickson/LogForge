@@ -63,7 +63,15 @@ public sealed class SharedMemoryRingTransport : IDisposable
         }
         else
         {
-            cap = view.ReadInt64(8);
+            long headerCap = view.ReadInt64(8);
+            long maxCap = 256L * 1024L * 1024L;
+            if (headerCap < 4096 || headerCap > maxCap || HeaderBytes + headerCap > total)
+            {
+                view.Dispose();
+                mmf.Dispose();
+                throw new InvalidDataException($"Invalid shared memory ring capacity in header: {headerCap}.");
+            }
+            cap = headerCap;
         }
 
         return new SharedMemoryRingTransport(mmf, view, cap, backingFilePath, ownsBackingFile);
@@ -76,6 +84,7 @@ public sealed class SharedMemoryRingTransport : IDisposable
 
         long writePos = _view.ReadInt64(16);
         long readPos = _view.ReadInt64(24);
+        if (readPos < 0 || writePos < readPos) return false;
         long used = writePos - readPos;
         if (used + frameLen > _ringCapacity)
             return false;

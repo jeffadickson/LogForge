@@ -19,6 +19,7 @@ import hmac
 import inspect
 import json
 import logging
+import math
 import mimetypes
 import os
 import queue
@@ -230,6 +231,25 @@ def _format_pretty_line(record: dict[str, Any], colorize: bool) -> str:
     else:
         head = f"{ts} | {lvl_label:<7}"
     return f"{head} | {logger_name}{caller} - {msg}"
+
+
+def _sanitize_json_value(val: Any, depth: int = 0) -> Any:
+    if depth >= 16:
+        return str(val)
+    if isinstance(val, float):
+        return val if math.isfinite(val) else None
+    if isinstance(val, dict):
+        return {str(k): _sanitize_json_value(v, depth + 1) for k, v in val.items()}
+    if isinstance(val, (list, tuple)):
+        return [_sanitize_json_value(x, depth + 1) for x in val]
+    return val
+
+
+def _dumps_strict_ndjson(record: dict[str, Any]) -> str:
+    try:
+        return json.dumps(record, default=str, separators=(",", ":"), allow_nan=False)
+    except ValueError:
+        return json.dumps(_sanitize_json_value(record), default=str, separators=(",", ":"), allow_nan=False)
 
 
 class _BackgroundDispatcher:
@@ -787,7 +807,12 @@ class Log:
         best_len = -1
         best_ord: Optional[int] = None
         for mod, lvl in cls._env_rules.items():
-            if (name_l == mod or name_l.startswith(mod + ".") or mod in name_l) and len(mod) > best_len:
+            matched = (
+                name_l.startswith(mod[:-1])
+                if mod.endswith("*")
+                else (name_l == mod or name_l.startswith(mod + "."))
+            )
+            if matched and len(mod) > best_len:
                 best_len = len(mod)
                 best_ord = lvl
         if best_ord is not None:
@@ -1335,7 +1360,7 @@ class Log:
 
         if disp is not None:
             pretty = _format_pretty_line(record, cfg.console_colorize) if cfg.console_pretty else ""
-            disp.enqueue(json.dumps(record, default=str, separators=(",", ":")), pretty)
+            disp.enqueue(_dumps_strict_ndjson(record), pretty)
 
     @classmethod
     def _emit(

@@ -1354,23 +1354,6 @@ impl Log {
             props.insert(k, v);
         }
 
-        if cfg.redact_enabled && !cfg.redact_keys.is_empty() {
-            let redact_set: Vec<String> = cfg.redact_keys.iter().map(|s| s.to_ascii_lowercase()).collect();
-            for (k, v) in props.iter_mut() {
-                if redact_set.iter().any(|rk| rk == &k.to_ascii_lowercase()) {
-                    let raw = match v {
-                        LogValue::Text(s) => s.clone(),
-                        LogValue::Int(i) => i.to_string(),
-                        LogValue::Float(f) => f.to_string(),
-                        LogValue::Bool(b) => b.to_string(),
-                        LogValue::Null => String::new(),
-                        LogValue::Quantity { si_value, .. } => si_value.to_string(),
-                    };
-                    *v = LogValue::Text(format_redacted_value(&raw, cfg.redact_mode, &cfg.redact_hmac_key));
-                }
-            }
-        }
-
         let run_id = match props.get("RunId").or_else(|| props.get("runId")) {
             Some(LogValue::Text(s)) => Some(s.clone()),
             _ => cfg.run_id.clone(),
@@ -1400,6 +1383,23 @@ impl Log {
 
         for p in patchers {
             p(&mut record);
+        }
+
+        if cfg.redact_enabled && !cfg.redact_keys.is_empty() {
+            let redact_set: Vec<String> = cfg.redact_keys.iter().map(|s| s.to_ascii_lowercase()).collect();
+            for (k, v) in record.properties.iter_mut() {
+                if redact_set.iter().any(|rk| rk == &k.to_ascii_lowercase()) {
+                    let raw = match v {
+                        LogValue::Text(s) => s.clone(),
+                        LogValue::Int(i) => i.to_string(),
+                        LogValue::Float(f) => f.to_string(),
+                        LogValue::Bool(b) => b.to_string(),
+                        LogValue::Null => String::new(),
+                        LogValue::Quantity { si_value, .. } => si_value.to_string(),
+                    };
+                    *v = LogValue::Text(format_redacted_value(&raw, cfg.redact_mode, &cfg.redact_hmac_key));
+                }
+            }
         }
 
         if should_buffer {
@@ -1476,7 +1476,11 @@ pub fn serialize_record(r: &LogRecord) -> String {
         push_kv_str(&mut out, "stage", st, true);
     }
     if let Some(ms) = r.elapsed_ms {
-        out.push_str(&format!(",\"elapsedMs\":{ms:.3}"));
+        if ms.is_finite() {
+            out.push_str(&format!(",\"elapsedMs\":{ms:.3}"));
+        } else {
+            out.push_str(",\"elapsedMs\":null");
+        }
     }
     if let Some(ref ex) = r.exception {
         push_kv_str(&mut out, "exception", ex, true);
@@ -1495,7 +1499,13 @@ pub fn serialize_record(r: &LogRecord) -> String {
             LogValue::Null => out.push_str("null"),
             LogValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
             LogValue::Int(i) => out.push_str(&i.to_string()),
-            LogValue::Float(f) => out.push_str(&f.to_string()),
+            LogValue::Float(f) => {
+                if f.is_finite() {
+                    out.push_str(&f.to_string());
+                } else {
+                    out.push_str("null");
+                }
+            }
             LogValue::Text(s) => push_json_str(&mut out, s),
             LogValue::Quantity {
                 kind,
@@ -1505,12 +1515,20 @@ pub fn serialize_record(r: &LogRecord) -> String {
             } => {
                 out.push_str("{\"version\":1,");
                 push_kv_str(&mut out, "kind", kind, false);
-                out.push_str(&format!(",\"siValue\":{si_value}"));
+                if si_value.is_finite() {
+                    out.push_str(&format!(",\"siValue\":{si_value}"));
+                } else {
+                    out.push_str(",\"siValue\":null");
+                }
                 if let Some(ref du) = display_unit {
                     push_kv_str(&mut out, "displayUnit", du, true);
                 }
                 if let Some(unc) = standard_uncertainty {
-                    out.push_str(&format!(",\"standardUncertainty\":{unc}"));
+                    if unc.is_finite() {
+                        out.push_str(&format!(",\"standardUncertainty\":{unc}"));
+                    } else {
+                        out.push_str(",\"standardUncertainty\":null");
+                    }
                 }
                 out.push('}');
             }
@@ -2312,6 +2330,38 @@ mod tests {
             assert!(g.iter().any(|r| r.message == "worker-debug-visible"));
             assert!(!g.iter().any(|r| r.message == "other-debug-filtered"));
         }
+
+        // Directed mutation boundaries: sampling_initial exact cap, patcher-injected redaction, NaN/Inf JSON safety
+        captured.lock().unwrap().clear();
+        Log::clear_sinks();
+        Log::clear_patchers();
+        Log::add_patcher(|r| {
+            r.properties.insert("secret".to_string(), LogValue::Text("CANARY_RUST_PATCH".to_string()));
+        });
+        Log::configure(LogConfig {
+            application: "RustEdge".into(),
+            minimum_level: LogLevel::Info,
+            sampling_initial: 2,
+            sampling_thereafter: 0,
+            redact_enabled: true,
+            ..LogConfig::default()
+        });
+        let cap_edge = Arc::clone(&captured);
+        Log::add_sink(move |rec| cap_edge.lock().unwrap().push(rec.clone()));
+        for _ in 0..5 {
+            lf_info!("rs-cap2", "BadF" => f64::NAN, "InfF" => f64::INFINITY);
+        }
+        {
+            let g = captured.lock().unwrap();
+            assert_eq!(g.len(), 2);
+            match g[0].properties.get("secret") {
+                Some(LogValue::Text(s)) => assert_eq!(s, "[REDACTED]"),
+                other => panic!("patcher-injected secret not redacted: {other:?}"),
+            }
+            let json = serialize_record(&g[0]);
+            assert!(json.contains("\"BadF\":null") && json.contains("\"InfF\":null"), "bad JSON: {json}");
+        }
+        Log::clear_patchers();
         Log::clear_sinks();
         Log::shutdown();
     }

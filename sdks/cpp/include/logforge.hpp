@@ -25,6 +25,7 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
@@ -271,9 +272,13 @@ inline std::string serialize_record(const LogRecord& r) {
     out += ",\"processId\":" + std::to_string(r.process_id);
     if (r.stage) add_str("stage", *r.stage, true);
     if (r.elapsed_ms) {
-        std::ostringstream oss;
-        oss << std::fixed << std::setprecision(3) << *r.elapsed_ms;
-        out += ",\"elapsedMs\":" + oss.str();
+        if (std::isfinite(*r.elapsed_ms)) {
+            std::ostringstream oss;
+            oss << std::fixed << std::setprecision(3) << *r.elapsed_ms;
+            out += ",\"elapsedMs\":" + oss.str();
+        } else {
+            out += ",\"elapsedMs\":null";
+        }
     }
     if (r.exception) add_str("exception", *r.exception, true);
 
@@ -293,9 +298,13 @@ inline std::string serialize_record(const LogRecord& r) {
             } else if constexpr (std::is_same_v<T, int64_t>) {
                 out += std::to_string(v);
             } else if constexpr (std::is_same_v<T, double>) {
-                std::ostringstream oss;
-                oss << v;
-                out += oss.str();
+                if (std::isfinite(v)) {
+                    std::ostringstream oss;
+                    oss << v;
+                    out += oss.str();
+                } else {
+                    out += "null";
+                }
             } else if constexpr (std::is_same_v<T, std::string>) {
                 append_json_string(out, v);
             } else if constexpr (std::is_same_v<T, QuantityValue>) {
@@ -303,9 +312,13 @@ inline std::string serialize_record(const LogRecord& r) {
                 append_json_string(out, "kind");
                 out.push_back(':');
                 append_json_string(out, v.kind);
-                std::ostringstream oss;
-                oss << v.si_value;
-                out += ",\"siValue\":" + oss.str();
+                if (std::isfinite(v.si_value)) {
+                    std::ostringstream oss;
+                    oss << v.si_value;
+                    out += ",\"siValue\":" + oss.str();
+                } else {
+                    out += ",\"siValue\":null";
+                }
                 if (v.display_unit) {
                     out.push_back(',');
                     append_json_string(out, "displayUnit");
@@ -313,9 +326,13 @@ inline std::string serialize_record(const LogRecord& r) {
                     append_json_string(out, *v.display_unit);
                 }
                 if (v.standard_uncertainty) {
-                    std::ostringstream uoss;
-                    uoss << *v.standard_uncertainty;
-                    out += ",\"standardUncertainty\":" + uoss.str();
+                    if (std::isfinite(*v.standard_uncertainty)) {
+                        std::ostringstream uoss;
+                        uoss << *v.standard_uncertainty;
+                        out += ",\"standardUncertainty\":" + uoss.str();
+                    } else {
+                        out += ",\"standardUncertainty\":null";
+                    }
                 }
                 out.push_back('}');
             }
@@ -595,6 +612,10 @@ inline void rotate_and_prune_file(const std::string& path_str, size_t retention)
 }
 
 // Lock-free Single-Producer Single-Consumer (SPSC) ring buffer for ultra-low-latency deferred logging
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable: 4324)
+#endif
 template <typename T, size_t Capacity = 4096>
 class SpscRingBuffer {
     static_assert((Capacity & (Capacity - 1)) == 0 && Capacity >= 2, "Capacity must be a power of 2 >= 2");
@@ -629,6 +650,9 @@ private:
     alignas(64) std::atomic<size_t> head_{0};
     alignas(64) std::atomic<size_t> tail_{0};
 };
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
 
 class Dispatcher {
 public:

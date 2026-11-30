@@ -1,15 +1,20 @@
+using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.Net;
 using System.Net.Http;
 using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
+using LogForge.Core.Analytics;
+using LogForge.Core.Ingestion;
 using LogForge.Core.Models;
 using LogForge.Core.Protocol;
 using LogForge.Core.Query;
+using LogForge.Core.Security;
 using LogForge.Core.Storage;
 using LogForge.Host;
 using LogForge.Host.Web;
+using LogForge.StaticLogger;
 
 namespace LogForge.Tests;
 
@@ -25,6 +30,8 @@ internal static class FuzzRunner
         long parserOps = 0;
         long queryOps = 0;
         long ingestOps = 0;
+        long v3Ops = 0;
+        long sdkOps = 0;
         long unexpectedFailures = 0;
         var failureSamples = new System.Collections.Concurrent.ConcurrentDictionary<string, int>();
         void RecordFailure(string area, Exception ex)
@@ -189,14 +196,202 @@ internal static class FuzzRunner
             }
         });
 
-        await Task.WhenAll(parserTask, queryTask, soakTask).ConfigureAwait(false);
+        var v3Task = Task.Run(() =>
+        {
+            var rng = new Random(0x51A7_0004);
+            const string canary = "CANARY_DOTNET_FUZZ_SECRET_999";
+            var redactors = new[]
+            {
+                new RedactionPipeline(new RedactionOptions { Enabled = true, Mode = RedactionMode.Erase }),
+                new RedactionPipeline(new RedactionOptions { Enabled = true, Mode = RedactionMode.Mask }),
+                new RedactionPipeline(new RedactionOptions { Enabled = true, Mode = RedactionMode.HmacHash, HmacKey = "fuzz-k" })
+            };
+            var shmPath = Path.Combine(walDir, "fuzz_shm.ring");
+            using var shm = SharedMemoryRingTransport.CreateOrOpen(shmPath, 8192, ownsBackingFile: true);
+            var shmStore = new LogEventStore(128);
+            string[] pipeTemplates =
+            [
+                "| stats count() by logger | sort -count",
+                "level>=warn | where ClipNumber=42 | head 5",
+                "has:quantity | stats avg(ElapsedMs) by stage",
+                "| invalid pipe stage )))",
+                ""
+            ];
+
+            byte[] corruptBuf = new byte[256];
+            while (!ct.IsCancellationRequested)
+            {
+                try
+                {
+                    // 1. CLP Columnar round-trip with sentinels (\x01, \x02) + distinct timestamps
+                    var batch = new List<LogEvent>(4);
+                    long baseMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                    for (int i = 0; i < 4; i++)
+                    {
+                        batch.Add(new LogEvent
+                        {
+                            SequenceId = i + 1,
+                            TimestampUtc = DateTimeOffset.FromUnixTimeMilliseconds(baseMs + i * (rng.Next(1, 500))),
+                            Level = (LogSeverity)(rng.Next(0, 6)),
+                            Logger = $"Fuzz.{rng.Next(3)}",
+                            Machine = "FUZZ-NET",
+                            Stage = "StageA",
+                            ElapsedMs = rng.Next(1, 2000),
+                            Message = $"ctrl\x01mid\x02num {rng.Next()} hex 0x{rng.Next():x} ok",
+                            Properties = new Dictionary<string, object?> { ["k"] = rng.Next(100) }
+                        });
+                    }
+                    var enc = ColumnarLogCodec.Encode(batch);
+                    var dec = ColumnarLogCodec.Decode(enc.Bytes);
+                    if (dec.Count != batch.Count ||
+                        dec[^1].Message != batch[^1].Message ||
+                        dec[^1].TimestampUtc.ToUnixTimeMilliseconds() != batch[^1].TimestampUtc.ToUnixTimeMilliseconds())
+                    {
+                        RecordFailure("ColumnarRoundTrip", new InvalidOperationException("Round-trip mismatch"));
+                    }
+
+                    // Corrupted .lfcol rejection
+                    rng.NextBytes(corruptBuf);
+                    if (rng.Next(2) == 0 && enc.Bytes.Length > 10)
+                    {
+                        var mutatedBytes = (byte[])enc.Bytes.Clone();
+                        mutatedBytes[rng.Next(mutatedBytes.Length)] ^= 0xFF;
+                        try { _ = ColumnarLogCodec.Decode(mutatedBytes); }
+                        catch (Exception ex) when (ex is InvalidDataException or JsonException or NotSupportedException or FormatException) { }
+                    }
+                    else
+                    {
+                        try { _ = ColumnarLogCodec.Decode(corruptBuf); }
+                        catch (Exception ex) when (ex is InvalidDataException or JsonException or NotSupportedException or FormatException) { }
+                    }
+
+                    // 2. Redaction zero-canary-leak check
+                    var red = redactors[rng.Next(redactors.Length)];
+                    var rawEvt = new LogEvent
+                    {
+                        Message = $"Req Bearer {canary} api_key={canary}",
+                        Exception = $"secret={canary}",
+                        Properties = new ReadOnlyDictionary<string, object?>(new Dictionary<string, object?>
+                        {
+                            ["password"] = canary,
+                            ["nested"] = new Dictionary<string, object?> { ["token"] = canary },
+                            ["safe"] = "ok"
+                        })
+                    };
+                    var redacted = red.Apply(rawEvt);
+                    var line = LogEventSerializer.SerializeNdjsonLine(redacted);
+                    if (line.Contains(canary, StringComparison.Ordinal))
+                        RecordFailure("RedactionCanaryLeak", new InvalidOperationException("Canary leaked in redacted event"));
+
+                    // 3. SHM ring wrap-around + Drain + DrainPatternMiner + PipeQueryEngine + Anomaly
+                    _ = shm.TryWriteUtf8("{\"message\":\"shm-fuzz\",\"level\":\"Info\"}");
+                    _ = shm.DrainIntoStore(shmStore, 16);
+                    _ = DrainPatternMiner.Mine(batch, 10);
+                    _ = PipeQueryEngine.Execute(batch, pipeTemplates[rng.Next(pipeTemplates.Length)]);
+                    _ = AnomalyAndSimilarityEngine.InvestigateIncident(batch);
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+                catch (Exception ex) when (ex is not OutOfMemoryException)
+                {
+                    RecordFailure("V3Engines", ex);
+                }
+                Interlocked.Increment(ref v3Ops);
+            }
+        });
+
+        var sdkTask = Task.Run(() =>
+        {
+            const string sdkCanary = "CANARY_SDK_CS_987";
+            Log.ClearSinks();
+            Log.ClearPatchers();
+            Log.Configure(c =>
+            {
+                c.Application = "CsSdkFuzz";
+                c.MinimumLevel = StaticLogLevel.Warn;
+                c.RedactEnabled = true;
+                c.SamplingInitial = 4;
+                c.SamplingThereafter = 2;
+            });
+            Log.EnableBacktrace(8, StaticLogLevel.Debug, autoDumpOnError: true);
+            Log.AddSink(rec =>
+            {
+                try
+                {
+                    foreach (var sk in new[] { "password", "token", "api_key", "secret" })
+                    {
+                        if (rec.Properties.TryGetValue(sk, out var v) && v?.ToString()?.Contains(sdkCanary, StringComparison.Ordinal) == true)
+                            RecordFailure("SdkRedactionLeak", new InvalidOperationException($"Canary leaked in {sk}"));
+                    }
+                    var json = Utf8FastJsonWriter.SerializeToNdjsonLine(rec);
+                    using var _ = JsonDocument.Parse(json);
+                }
+                catch (Exception ex)
+                {
+                    RecordFailure("SdkSinkJson", ex);
+                }
+            });
+
+            try
+            {
+                var rng = new Random(0x51A7_0005);
+                string[] mods = ["auth", "auth.login", "author", "worker"];
+                long i = 0;
+                while (!ct.IsCancellationRequested)
+                {
+                    i++;
+                    try
+                    {
+                        var mod = mods[rng.Next(mods.Length)];
+                        var b = Log.Bind(("password", sdkCanary), ("WeirdNan", double.NaN), ("Inf", double.PositiveInfinity), ("Safe", i));
+                        switch (rng.Next(7))
+                        {
+                            case 0: b.Debug($"dbg-{i}"); break;
+                            case 1: b.Error($"err-{i}", ("api_key", sdkCanary)); break;
+                            case 2: Log.EveryN("f_ev", 5, StaticLogLevel.Warn, $"ev-{i}"); break;
+                            case 3: Log.FirstN("f_fn", 3, StaticLogLevel.Warn, $"fn-{i}"); break;
+                            case 4: Log.SetFilterSpec(rng.Next(2) == 0 ? "auth=off,warn" : "warn,worker=debug"); break;
+                            case 5:
+                                Log.AddPatcher(r =>
+                                {
+                                    var d = new Dictionary<string, object?>(r.Properties, StringComparer.OrdinalIgnoreCase) { ["token"] = sdkCanary };
+                                    return r with { Properties = new ReadOnlyDictionary<string, object?>(d) };
+                                });
+                                if (rng.Next(4) == 0) Log.ClearPatchers();
+                                break;
+                            default:
+                                Log.Quantity("Volt", double.NaN, "si.voltage", "V", double.PositiveInfinity);
+                                break;
+                        }
+                        if (i % 50 == 0 && string.Equals(mod, "auth", StringComparison.Ordinal))
+                            Log.LogEvent(StaticLogLevel.Warn, "auth-check", logger: "author");
+                    }
+                    catch (Exception ex) when (ex is not OutOfMemoryException)
+                    {
+                        RecordFailure("SdkLoop", ex);
+                    }
+                    Interlocked.Increment(ref sdkOps);
+                }
+            }
+            finally
+            {
+                Log.ClearPatchers();
+                Log.ClearSinks();
+                Log.DisableBacktrace();
+                Log.Shutdown();
+            }
+        });
+
+        await Task.WhenAll(parserTask, queryTask, soakTask, v3Task, sdkTask).ConfigureAwait(false);
 
         proc.Refresh();
         double endRssMb = proc.WorkingSet64 / (1024.0 * 1024.0);
         try { Directory.Delete(walDir, recursive: true); } catch { }
 
         Console.WriteLine(
-            $"[Fuzz-.NET11] Completed {durationSeconds}s | ParserOps={parserOps:N0} | QueryOps={queryOps:N0} | IngestSoakOps={ingestOps:N0} | " +
+            $"[Fuzz-.NET11] Completed {durationSeconds}s | ParserOps={parserOps:N0} | QueryOps={queryOps:N0} | IngestSoakOps={ingestOps:N0} | V3Ops={v3Ops:N0} | SdkOps={sdkOps:N0} | " +
             $"Stored={forge.Store.Count} | DroppedOversized={forge.Store.DroppedOversizedCount} | Failures={unexpectedFailures} | RSS={startRssMb:F1}MB->{endRssMb:F1}MB");
         foreach (var kv in failureSamples.OrderByDescending(k => k.Value).Take(10))
         {
