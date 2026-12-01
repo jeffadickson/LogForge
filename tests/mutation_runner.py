@@ -299,6 +299,29 @@ MUTANTS: list[Mutant] = [
         "if (count < n)\n            Write(level, message, null, null, null, null, null, fields);",
         "dotnet",
     ),
+
+    # --- C++26 Reflection SDK (sdks/cpp26/include/logforge26.hpp) ---
+    Mutant(
+        "CPP26-01", "cpp26", "sdks/cpp26/include/logforge26.hpp",
+        "Bypass parse_function_signature parameter stripping",
+        "std::string_view head = (paren_pos != std::string_view::npos) ? trim_view(raw.substr(0, paren_pos)) : raw;",
+        "std::string_view head = raw;",
+        "cpp26",
+    ),
+    Mutant(
+        "CPP26-02", "cpp26", "sdks/cpp26/include/logforge26.hpp",
+        "Bypass Log26::log_fmt is_enabled fast-path gate",
+        "    static void log_fmt(LogLevel lvl, FormatLoc<std::type_identity_t<Args>...> fmt_loc, Args&&... args) {\n        if (!Log::is_enabled(lvl)) return;",
+        "    static void log_fmt(LogLevel lvl, FormatLoc<std::type_identity_t<Args>...> fmt_loc, Args&&... args) {\n        if (false && !Log::is_enabled(lvl)) return;",
+        "cpp26",
+    ),
+    Mutant(
+        "CPP26-03", "cpp26", "sdks/cpp26/include/logforge26.hpp",
+        "Invert Log26::inspect_expected error check (!exp -> exp)",
+        "if (!exp.has_value() && Log::is_enabled(LogLevel::Error)) {",
+        "if (exp.has_value() && Log::is_enabled(LogLevel::Error)) {",
+        "cpp26",
+    ),
 ]
 
 
@@ -335,6 +358,17 @@ def _run_suite(suite: str, timeout: int = 120) -> tuple[bool, str]:
             f'cmd /c "call "{VCVARS64}" >nul && '
             f'cl /nologo /std:c++20 /EHsc /W4 /I sdks\\cpp\\include sdks\\cpp\\tests\\test_logforge.cpp '
             f'/Fe:{exe} /Fo:{obj} && {exe}"'
+        )
+        shell = False
+    elif suite == "cpp26":
+        cpp_out = os.path.join(SCRATCH, "cpp_out")
+        os.makedirs(cpp_out, exist_ok=True)
+        exe = os.path.join(cpp_out, "mut_test_logforge26.exe")
+        obj = os.path.join(cpp_out, "mut_test_logforge26.obj")
+        cmd = (
+            f'cmd /c "call "{VCVARS64}" >nul && '
+            f'cl /nologo /std:c++latest /EHsc /W4 /Zc:__cplusplus /I sdks\\cpp26\\include /I sdks\\cpp\\include '
+            f'sdks\\cpp26\\tests\\test_logforge26.cpp /Fe:{exe} /Fo:{obj} && {exe}"'
         )
         shell = False
     elif suite == "rust_sdk":
@@ -379,7 +413,7 @@ def _run_suite(suite: str, timeout: int = 120) -> tuple[bool, str]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="LogForge Multi-Language Directed Mutation Runner")
-    parser.add_argument("--lang", choices=["all", "python", "cpp", "rust", "dotnet"], default="all")
+    parser.add_argument("--lang", choices=["all", "python", "cpp", "cpp26", "rust", "dotnet"], default="all")
     parser.add_argument("--json", dest="json_path", default=None)
     parser.add_argument("--fail-on-survivor", action="store_true")
     args = parser.parse_args()

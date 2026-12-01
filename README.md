@@ -60,6 +60,13 @@ Every LogForge static SDK unifies ergonomic highlights from **Loguru**, **spdlog
 | **Retention & Compression** | Loguru file lifecycle | `FileRetentionCount`, `.gz` rotation | `file_retention` pruning | `file_retention`, `.gz` / `.zip` compression | `file_retention` pruning |
 | **Pretty Console & Caller** | Loguru color & `opt()` | `ConsolePretty`, `WithCaller`, `Success` | `console_pretty`, `lf_success!`, `module_path!`/`line!` | `opt(depth, lazy, diagnose)`, `console_pretty`, `success`, `await complete()` | `console_pretty`, `with_caller` (`std::source_location`), `success` / `LOGFORGE_SUCCESS` |
 
+### C++26 Static Reflection SDK ([sdks/cpp26/include/logforge26.hpp](sdks/cpp26/include/logforge26.hpp))
+
+- **Yes — C++26 gives compile-time function, type, enum, and struct reflection:**
+  - **Function names (`Log26::info`, `Log26::auto_stage`)**: Automatically attaches clean `FunctionName`, `QualifiedFunction`, `SourceFile`, `SourceLine`, and `SourceColumn` with zero macros via `std::source_location` + `consteval` signature parsing (and P2996 `std::meta::identifier_of(^^Fn)` for `call_traced<^^fn>()` when `__cpp_impl_reflection >= 202506L` / `<meta>` is available).
+  - **Zero-macro struct & enum logging (`Log26::info_struct`)**: Uses C++26 `template for` over `std::meta::nonstatic_data_members_of(^^T)` / `enumerators_of(^^E)` natively on P2996 compilers, and portable `LOGFORGE26_REFLECT_STRUCT` / `LOGFORGE26_REFLECT_ENUM` traits (plus zero-macro compile-time `enum_value_name<Enum::Val>()`) on current `/std:c++latest` compilers (MSVC 19.44+, GCC, Clang) — while still passing through `pino` secret redaction automatically.
+  - **Modern STL integration**: Compile-time checked `std::format_string`, monadic `std::expected` inspection/capture (`Log26::inspect_expected`, `Log26::catch_expected`), and native `std::stacktrace` capture (`Log26::error_with_trace`).
+
 ---
 
 ## `SharpUnits` Physical Quantity Support
