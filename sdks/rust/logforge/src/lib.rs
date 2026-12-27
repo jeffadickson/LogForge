@@ -4,8 +4,8 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fmt::Debug;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufWriter, Write};
 use std::net::{TcpStream, UdpSocket};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
@@ -131,6 +131,77 @@ impl Default for RedactionMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RollInterval {
+    None,
+    Hourly,
+    Daily,
+}
+
+impl Default for RollInterval {
+    fn default() -> Self {
+        RollInterval::None
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriterPriority {
+    Lowest,
+    BelowNormal,
+    Normal,
+}
+
+impl Default for WriterPriority {
+    fn default() -> Self {
+        WriterPriority::BelowNormal
+    }
+}
+
+#[cfg(windows)]
+fn set_current_thread_priority(priority: WriterPriority) {
+    extern "system" {
+        fn GetCurrentThread() -> *mut std::ffi::c_void;
+        fn SetThreadPriority(h_thread: *mut std::ffi::c_void, n_priority: i32) -> i32;
+    }
+    let level = match priority {
+        WriterPriority::Lowest => -2,       // THREAD_PRIORITY_LOWEST
+        WriterPriority::BelowNormal => -1,  // THREAD_PRIORITY_BELOW_NORMAL
+        WriterPriority::Normal => 0,        // THREAD_PRIORITY_NORMAL
+    };
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), level);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn set_current_thread_priority(priority: WriterPriority) {
+    let nice = match priority {
+        WriterPriority::Lowest => 15,
+        WriterPriority::BelowNormal => 10,
+        WriterPriority::Normal => 0,
+    };
+    extern "C" {
+        fn syscall(number: std::ffi::c_long, ...) -> std::ffi::c_long;
+        fn setpriority(which: i32, who: u32, prio: i32) -> i32;
+    }
+    #[cfg(target_arch = "x86_64")]
+    const SYS_GETTID: std::ffi::c_long = 186;
+    #[cfg(target_arch = "aarch64")]
+    const SYS_GETTID: std::ffi::c_long = 178;
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    unsafe {
+        let tid = syscall(SYS_GETTID);
+        if tid > 0 {
+            let _ = setpriority(0 /* PRIO_PROCESS */, tid as u32, nice);
+        }
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let _ = nice;
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn set_current_thread_priority(_priority: WriterPriority) {}
+
 #[derive(Debug, Clone)]
 pub struct LogConfig {
     pub enabled: bool,
@@ -144,10 +215,21 @@ pub struct LogConfig {
     pub file_path: Option<String>,
     pub max_file_bytes: u64,
     pub file_retention: usize,
+    pub compress_rotated_files: bool,
+    pub roll_interval: RollInterval,
+    pub max_age_days: u32,
+    pub max_total_bytes: u64,
+    pub circular_max_bytes: u64,
+    pub circular_segments: usize,
+    pub spool_dir: Option<String>,
+    pub max_spool_bytes: u64,
     pub tcp_endpoint: Option<String>,
     pub udp_endpoint: Option<String>,
     pub http_endpoint: Option<String>,
     pub queue_capacity: usize,
+    pub file_buffer_bytes: usize,
+    pub flush_interval_ms: u64,
+    pub writer_priority: WriterPriority,
     pub filter_spec: Option<String>,
     pub redact_enabled: bool,
     pub redact_mode: RedactionMode,
@@ -171,10 +253,21 @@ impl Default for LogConfig {
             file_path: None,
             max_file_bytes: 10 * 1024 * 1024,
             file_retention: 5,
+            compress_rotated_files: false,
+            roll_interval: RollInterval::None,
+            max_age_days: 0,
+            max_total_bytes: 0,
+            circular_max_bytes: 0,
+            circular_segments: 4,
+            spool_dir: None,
+            max_spool_bytes: 16 * 1024 * 1024,
             tcp_endpoint: None,
             udp_endpoint: None,
             http_endpoint: None,
-            queue_capacity: 16384,
+            queue_capacity: 65536,
+            file_buffer_bytes: 64 * 1024,
+            flush_interval_ms: 250,
+            writer_priority: WriterPriority::BelowNormal,
             filter_spec: None,
             redact_enabled: true,
             redact_mode: RedactionMode::Erase,
@@ -213,43 +306,150 @@ enum WorkerMsg {
 struct Dispatcher {
     tx: SyncSender<WorkerMsg>,
     handle: Option<JoinHandle<()>>,
+    dropped_count: Arc<AtomicU64>,
 }
 
 impl Dispatcher {
     fn start(cfg: LogConfig) -> Self {
         let (tx, rx) = mpsc::sync_channel::<WorkerMsg>(cfg.queue_capacity.max(64));
+        let dropped_count = Arc::new(AtomicU64::new(0));
+        let flush_interval = Duration::from_millis(cfg.flush_interval_ms.max(10));
         let handle = thread::Builder::new()
             .name("logforge-rust-dispatcher".to_string())
             .spawn(move || {
+                set_current_thread_priority(cfg.writer_priority);
                 let mut tcp_stream: Option<TcpStream> = None;
+                let mut file_writer: Option<BufWriter<File>> = None;
+                let mut file_dirty = false;
+                let mut last_flush = Instant::now();
+                let mut current_file_bytes: u64 = cfg
+                    .file_path
+                    .as_deref()
+                    .and_then(|p| fs::metadata(p).ok().map(|m| m.len()))
+                    .unwrap_or(0);
+                let mut last_bucket: u64 = roll_bucket(unix_epoch_secs(), cfg.roll_interval);
                 let mut rotate_seq: u64 = 0;
                 let udp_socket = cfg
                     .udp_endpoint
                     .as_ref()
                     .and_then(|_| UdpSocket::bind("0.0.0.0:0").ok());
 
-                while let Ok(msg) = rx.recv() {
+                let handle_one = |msg: WorkerMsg,
+                                  tcp_stream: &mut Option<TcpStream>,
+                                  file_writer: &mut Option<BufWriter<File>>,
+                                  file_dirty: &mut bool,
+                                  last_flush: &mut Instant,
+                                  current_file_bytes: &mut u64,
+                                  last_bucket: &mut u64,
+                                  rotate_seq: &mut u64|
+                 -> bool {
                     match msg {
                         WorkerMsg::Line { json, pretty } => {
-                            dispatch_line(&cfg, &json, pretty.as_deref(), &mut tcp_stream, udp_socket.as_ref(), &mut rotate_seq);
+                            dispatch_line(
+                                &cfg,
+                                &json,
+                                pretty.as_deref(),
+                                tcp_stream,
+                                file_writer,
+                                current_file_bytes,
+                                last_bucket,
+                                udp_socket.as_ref(),
+                                rotate_seq,
+                            );
+                            *file_dirty = true;
+                            true
                         }
                         WorkerMsg::Flush(ack) => {
+                            if let Some(ref mut w) = file_writer {
+                                let _ = w.flush();
+                            }
+                            *file_dirty = false;
+                            *last_flush = Instant::now();
                             if let Some(ref mut s) = tcp_stream {
                                 let _ = s.flush();
                             }
                             let _ = ack.send(());
+                            true
                         }
-                        WorkerMsg::Shutdown => break,
+                        WorkerMsg::Shutdown => false,
                     }
+                };
+
+                'outer: loop {
+                    match rx.recv_timeout(flush_interval) {
+                        Ok(msg) => {
+                            if !handle_one(
+                                msg,
+                                &mut tcp_stream,
+                                &mut file_writer,
+                                &mut file_dirty,
+                                &mut last_flush,
+                                &mut current_file_bytes,
+                                &mut last_bucket,
+                                &mut rotate_seq,
+                            ) {
+                                break 'outer;
+                            }
+                            // Batch-drain queued messages before flushing buffered I/O
+                            for _ in 0..1024 {
+                                match rx.try_recv() {
+                                    Ok(next) => {
+                                        if !handle_one(
+                                            next,
+                                            &mut tcp_stream,
+                                            &mut file_writer,
+                                            &mut file_dirty,
+                                            &mut last_flush,
+                                            &mut current_file_bytes,
+                                            &mut last_bucket,
+                                            &mut rotate_seq,
+                                        ) {
+                                            break 'outer;
+                                        }
+                                        if last_flush.elapsed() >= flush_interval {
+                                            break;
+                                        }
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                            if file_dirty && (last_flush.elapsed() >= flush_interval) {
+                                if let Some(ref mut w) = file_writer {
+                                    let _ = w.flush();
+                                }
+                                file_dirty = false;
+                                last_flush = Instant::now();
+                            }
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            if file_dirty {
+                                if let Some(ref mut w) = file_writer {
+                                    let _ = w.flush();
+                                }
+                                file_dirty = false;
+                                last_flush = Instant::now();
+                            }
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break 'outer,
+                    }
+                }
+                if let Some(ref mut w) = file_writer {
+                    let _ = w.flush();
                 }
             })
             .ok();
 
-        Self { tx, handle }
+        Self { tx, handle, dropped_count }
     }
 
     fn enqueue(&self, json: String, pretty: Option<String>) {
-        let _ = self.tx.try_send(WorkerMsg::Line { json, pretty });
+        if let Err(mpsc::TrySendError::Full(_)) = self.tx.try_send(WorkerMsg::Line { json, pretty }) {
+            self.dropped_count.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn dropped_count(&self) -> u64 {
+        self.dropped_count.load(Ordering::Relaxed)
     }
 
     fn flush(&self, timeout: Duration) -> bool {
@@ -268,11 +468,228 @@ impl Dispatcher {
     }
 }
 
+fn roll_bucket(unix_secs: u64, interval: RollInterval) -> u64 {
+    match interval {
+        RollInterval::Hourly => unix_secs / 3600,
+        RollInterval::Daily => unix_secs / 86400,
+        RollInterval::None => 0,
+    }
+}
+
+pub fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+struct GzBitWriter {
+    out: Vec<u8>,
+    buf: u64,
+    bits: u32,
+}
+
+impl GzBitWriter {
+    fn with_capacity(cap: usize) -> Self {
+        Self { out: Vec::with_capacity(cap), buf: 0, bits: 0 }
+    }
+    #[inline]
+    fn write_bits_lsb(&mut self, val: u32, count: u32) {
+        self.buf |= (val as u64) << self.bits;
+        self.bits += count;
+        while self.bits >= 8 {
+            self.out.push((self.buf & 0xFF) as u8);
+            self.buf >>= 8;
+            self.bits -= 8;
+        }
+    }
+    #[inline]
+    fn write_bits_msb(&mut self, val: u32, count: u32) {
+        let mut rev = 0u32;
+        let mut v = val;
+        for _ in 0..count {
+            rev = (rev << 1) | (v & 1);
+            v >>= 1;
+        }
+        self.write_bits_lsb(rev, count);
+    }
+    fn finish(mut self) -> Vec<u8> {
+        if self.bits > 0 {
+            self.out.push((self.buf & 0xFF) as u8);
+        }
+        self.out
+    }
+}
+
+pub fn gzip_compress(data: &[u8]) -> Vec<u8> {
+    const LENGTH_BASE: [u16; 29] = [
+        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
+        131, 163, 195, 227, 258,
+    ];
+    const LENGTH_EXTRA: [u8; 29] = [
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+    ];
+    const DIST_BASE: [u16; 30] = [
+        1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+        2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+    ];
+    const DIST_EXTRA: [u8; 30] = [
+        0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12,
+        13, 13,
+    ];
+    #[inline]
+    fn write_litlen(bw: &mut GzBitWriter, sym: u16) {
+        if sym <= 143 {
+            bw.write_bits_msb(0x30 + sym as u32, 8);
+        } else if sym <= 255 {
+            bw.write_bits_msb(0x190 + (sym as u32 - 144), 9);
+        } else if sym <= 279 {
+            bw.write_bits_msb(sym as u32 - 256, 7);
+        } else {
+            bw.write_bits_msb(0xC0 + (sym as u32 - 280), 8);
+        }
+    }
+    #[inline]
+    fn hash3(b: &[u8], i: usize) -> usize {
+        let v = ((b[i] as usize) << 16) | ((b[i + 1] as usize) << 8) | (b[i + 2] as usize);
+        ((v.wrapping_mul(2654435761)) >> 19) & 0x1FFF
+    }
+
+    let mut bw = GzBitWriter::with_capacity(data.len() / 2 + 16);
+    bw.write_bits_lsb(1, 1);
+    bw.write_bits_lsb(1, 2);
+    const WIN_SIZE: usize = 32768;
+    const WIN_MASK: usize = WIN_SIZE - 1;
+    let mut head = vec![usize::MAX; 8192];
+    let mut prev = vec![usize::MAX; WIN_SIZE];
+    let n = data.len();
+    let mut i = 0usize;
+    while i < n {
+        let mut best_len = 0usize;
+        let mut best_dist = 0usize;
+        if i + 3 <= n {
+            let h = hash3(data, i);
+            let mut cand = head[h];
+            let mut steps = 0usize;
+            let max_len = (n - i).min(258);
+            while cand != usize::MAX && i > cand && (i - cand) <= WIN_SIZE && steps < 16 {
+                let mut m = 0usize;
+                while m < max_len && data[cand + m] == data[i + m] {
+                    m += 1;
+                }
+                if m >= 3 && m > best_len {
+                    best_len = m;
+                    best_dist = i - cand;
+                    if best_len >= 64 { break; }
+                }
+                let next_c = prev[cand & WIN_MASK];
+                if next_c >= cand { break; }
+                cand = next_c;
+                steps += 1;
+            }
+            prev[i & WIN_MASK] = head[h];
+            head[h] = i;
+        }
+        if best_len >= 3 {
+            let l_idx = LENGTH_BASE.iter().rposition(|&b| best_len >= b as usize).unwrap_or(0);
+            write_litlen(&mut bw, (257 + l_idx) as u16);
+            if LENGTH_EXTRA[l_idx] > 0 {
+                bw.write_bits_lsb((best_len - LENGTH_BASE[l_idx] as usize) as u32, LENGTH_EXTRA[l_idx] as u32);
+            }
+            let d_idx = DIST_BASE.iter().rposition(|&b| best_dist >= b as usize).unwrap_or(0);
+            bw.write_bits_msb(d_idx as u32, 5);
+            if DIST_EXTRA[d_idx] > 0 {
+                bw.write_bits_lsb((best_dist - DIST_BASE[d_idx] as usize) as u32, DIST_EXTRA[d_idx] as u32);
+            }
+            let end = (i + best_len).min(n);
+            for k in (i + 1)..end {
+                if k + 3 <= n {
+                    let h = hash3(data, k);
+                    prev[k & WIN_MASK] = head[h];
+                    head[h] = k;
+                }
+            }
+            i += best_len;
+        } else {
+            write_litlen(&mut bw, data[i] as u16);
+            i += 1;
+        }
+    }
+    write_litlen(&mut bw, 256);
+    let deflated = bw.finish();
+    let mut out = Vec::with_capacity(10 + deflated.len() + 8);
+    out.extend_from_slice(&[0x1F, 0x8B, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF]);
+    out.extend_from_slice(&deflated);
+    out.extend_from_slice(&crc32(data).to_le_bytes());
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out
+}
+
+fn enqueue_spool(cfg: &LogConfig, kind: &str, line: &str) {
+    let Some(ref dir) = cfg.spool_dir else { return };
+    if fs::create_dir_all(dir).is_err() { return; }
+    let sp = Path::new(dir).join(format!("logforge-spool-{kind}.ndjson"));
+    let payload = format!("{line}\n");
+    let max_b = if cfg.max_spool_bytes > 0 { cfg.max_spool_bytes } else { 16 * 1024 * 1024 };
+    let existing = fs::metadata(&sp).map(|m| m.len()).unwrap_or(0);
+    if existing + payload.len() as u64 > max_b {
+        return;
+    }
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&sp) {
+        let _ = f.write_all(payload.as_bytes());
+    }
+}
+
+fn drain_spool_tcp(cfg: &LogConfig, stream: &mut TcpStream) {
+    let Some(ref dir) = cfg.spool_dir else { return };
+    let sp = Path::new(dir).join("logforge-spool-tcp.ndjson");
+    let Ok(raw) = fs::read_to_string(&sp) else { return };
+    let _ = fs::remove_file(&sp);
+    let lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
+    let mut sent = 0usize;
+    for ln in &lines {
+        if stream.write_all(format!("{ln}\n").as_bytes()).is_err() || stream.flush().is_err() {
+            break;
+        }
+        sent += 1;
+    }
+    for ln in &lines[sent..] {
+        enqueue_spool(cfg, "tcp", ln);
+    }
+}
+
+fn drain_spool_http(cfg: &LogConfig, http_url: &str) {
+    let Some(ref dir) = cfg.spool_dir else { return };
+    let sp = Path::new(dir).join("logforge-spool-http.ndjson");
+    let Ok(raw) = fs::read_to_string(&sp) else { return };
+    let _ = fs::remove_file(&sp);
+    let lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
+    let mut sent = 0usize;
+    for ln in &lines {
+        if send_http_post(http_url, ln).is_err() {
+            break;
+        }
+        sent += 1;
+    }
+    for ln in &lines[sent..] {
+        enqueue_spool(cfg, "http", ln);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn dispatch_line(
     cfg: &LogConfig,
     line: &str,
     pretty: Option<&str>,
     tcp_stream: &mut Option<TcpStream>,
+    file_writer: &mut Option<BufWriter<File>>,
+    current_file_bytes: &mut u64,
+    last_bucket: &mut u64,
     udp_socket: Option<&UdpSocket>,
     rotate_seq: &mut u64,
 ) {
@@ -290,31 +707,68 @@ fn dispatch_line(
                 let _ = fs::create_dir_all(parent);
             }
         }
-        if let Ok(meta) = fs::metadata(path) {
-            if meta.len() >= cfg.max_file_bytes {
-                *rotate_seq += 1;
-                let rotated = format!("{path}.{}.{:04}.bak", unix_epoch_secs(), *rotate_seq);
-                let _ = fs::rename(path, rotated);
-                prune_rotated_files(path, cfg.file_retention);
+        let (eff_max_file, eff_retention, eff_max_total) = if cfg.circular_max_bytes > 0 {
+            let segs = cfg.circular_segments.max(2);
+            ((cfg.circular_max_bytes / segs as u64).max(256), segs - 1, cfg.circular_max_bytes)
+        } else {
+            (cfg.max_file_bytes.max(256), cfg.file_retention, cfg.max_total_bytes)
+        };
+        let now_secs = unix_epoch_secs();
+        let bucket = roll_bucket(now_secs, cfg.roll_interval);
+        let time_roll = cfg.roll_interval != RollInterval::None && bucket != *last_bucket && *current_file_bytes > 0;
+        let size_roll = *current_file_bytes >= eff_max_file && *current_file_bytes > 0;
+        if time_roll || size_roll {
+            if let Some(mut w) = file_writer.take() {
+                let _ = w.flush();
+            }
+            *last_bucket = bucket;
+            *rotate_seq += 1;
+            let rotated = format!("{path}.{now_secs}.{:04}.bak", *rotate_seq);
+            let _ = fs::rename(path, &rotated);
+            if cfg.compress_rotated_files {
+                if let Ok(raw) = fs::read(&rotated) {
+                    let gz = gzip_compress(&raw);
+                    let gz_path = format!("{rotated}.gz");
+                    if fs::write(&gz_path, gz).is_ok() {
+                        let _ = fs::remove_file(&rotated);
+                    }
+                }
+            }
+            *current_file_bytes = 0;
+            prune_rotated_files(path, eff_retention, cfg.max_age_days, eff_max_total, 0);
+        }
+        if file_writer.is_none() {
+            if let Ok(f) = OpenOptions::new().create(true).append(true).open(path) {
+                *current_file_bytes = f.metadata().map(|m| m.len()).unwrap_or(0);
+                let buf_bytes = cfg.file_buffer_bytes.clamp(4096, 4 * 1024 * 1024);
+                *file_writer = Some(BufWriter::with_capacity(buf_bytes, f));
             }
         }
-        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
-            let _ = writeln!(f, "{line}");
+        if let Some(ref mut w) = file_writer {
+            if writeln!(w, "{line}").is_ok() {
+                *current_file_bytes += (line.len() + 1) as u64;
+            }
         }
     }
 
     if let Some(ref endpoint) = cfg.tcp_endpoint {
         let payload = format!("{line}\n");
+        let mut sent = false;
         for _ in 0..2 {
             if tcp_stream.is_none() {
                 *tcp_stream = TcpStream::connect(endpoint).ok();
             }
             if let Some(ref mut s) = tcp_stream {
                 if s.write_all(payload.as_bytes()).is_ok() && s.flush().is_ok() {
+                    drain_spool_tcp(cfg, s);
+                    sent = true;
                     break;
                 }
             }
             *tcp_stream = None;
+        }
+        if !sent {
+            enqueue_spool(cfg, "tcp", line);
         }
     }
 
@@ -324,7 +778,11 @@ fn dispatch_line(
     }
 
     if let Some(ref http_url) = cfg.http_endpoint {
-        let _ = send_http_post(http_url, line);
+        if send_http_post(http_url, line).is_ok() {
+            drain_spool_http(cfg, http_url);
+        } else {
+            enqueue_spool(cfg, "http", line);
+        }
     }
 }
 
@@ -345,10 +803,7 @@ fn send_http_post(url: &str, body_line: &str) -> Result<(), ()> {
     stream.flush().map_err(|_| ())
 }
 
-fn prune_rotated_files(base_path: &str, retention: usize) {
-    if retention == 0 {
-        return;
-    }
+fn prune_rotated_files(base_path: &str, retention: usize, max_age_days: u32, max_total_bytes: u64, active_bytes: u64) {
     let p = Path::new(base_path);
     let parent = p.parent().filter(|x| !x.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     let base_name = match p.file_name().and_then(|s| s.to_str()) {
@@ -367,9 +822,40 @@ fn prune_rotated_files(base_path: &str, retention: usize) {
             })
             .collect();
         rotated.sort();
-        while rotated.len() > retention {
-            let old = rotated.remove(0);
-            let _ = fs::remove_file(old);
+        if max_age_days > 0 {
+            let cutoff = SystemTime::now()
+                .checked_sub(Duration::from_secs(max_age_days as u64 * 86400))
+                .unwrap_or(UNIX_EPOCH);
+            rotated.retain(|fp| {
+                let expired = fs::metadata(fp)
+                    .and_then(|m| m.modified())
+                    .map(|mt| mt < cutoff)
+                    .unwrap_or(false);
+                if expired {
+                    let _ = fs::remove_file(fp);
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        if retention > 0 {
+            while rotated.len() > retention {
+                let old = rotated.remove(0);
+                let _ = fs::remove_file(old);
+            }
+        }
+        if max_total_bytes > 0 {
+            let mut total: u64 = active_bytes + rotated
+                .iter()
+                .filter_map(|fp| fs::metadata(fp).ok().map(|m| m.len()))
+                .sum::<u64>();
+            while !rotated.is_empty() && total > max_total_bytes {
+                let old = rotated.remove(0);
+                let sz = fs::metadata(&old).map(|m| m.len()).unwrap_or(0);
+                let _ = fs::remove_file(old);
+                total = total.saturating_sub(sz);
+            }
         }
     }
 }
@@ -742,6 +1228,16 @@ impl Log {
         }
     }
 
+    pub fn dropped_count() -> u64 {
+        state()
+            .lock()
+            .unwrap()
+            .dispatcher
+            .as_ref()
+            .map(|d| d.dropped_count())
+            .unwrap_or(0)
+    }
+
     pub fn configure(cfg: LogConfig) {
         let mut guard = state().lock().unwrap();
         if let Some(old) = guard.dispatcher.take() {
@@ -971,6 +1467,54 @@ impl Log {
                 }
                 None
             }
+        }
+    }
+
+    pub fn install_panic_hook() {
+        #[cfg(not(feature = "disable_all"))]
+        {
+            static INSTALLED: OnceLock<()> = OnceLock::new();
+            static IN_PANIC_HOOK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            INSTALLED.get_or_init(|| {
+                let prev = std::panic::take_hook();
+                std::panic::set_hook(Box::new(move |info| {
+                    if IN_PANIC_HOOK.swap(true, Ordering::SeqCst) {
+                        prev(info);
+                        return;
+                    }
+                    // Skip logging if the global state mutex is currently held or poisoned
+                    // on this thread to prevent re-entrant deadlock during a panic.
+                    if state().try_lock().is_ok() {
+                        let msg = if let Some(s) = info.payload().downcast_ref::<&str>() {
+                            (*s).to_string()
+                        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+                            s.clone()
+                        } else {
+                            "panic".to_string()
+                        };
+                        let loc = info
+                            .location()
+                            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+                            .unwrap_or_else(|| "unknown".to_string());
+                        if Self::is_enabled(LogLevel::Fatal) {
+                            Self::emit_internal(
+                                LogLevel::Fatal,
+                                &format!("Unhandled panic at {loc}: {msg}"),
+                                Some(format!("panic at {loc}: {msg}")),
+                                None,
+                                None,
+                                None,
+                                Vec::new(),
+                                vec![("PanicLocation".to_string(), LogValue::Text(loc))],
+                            );
+                        }
+                        let _ = Self::dump_backtrace();
+                        let _ = Self::flush(Duration::from_millis(250));
+                    }
+                    IN_PANIC_HOOK.store(false, Ordering::SeqCst);
+                    prev(info);
+                }));
+            });
         }
     }
 
@@ -2364,5 +2908,131 @@ mod tests {
         Log::clear_patchers();
         Log::clear_sinks();
         Log::shutdown();
+    }
+
+    #[test]
+    fn gzip_rotation_max_total_bytes_spool_drain_and_panic_hook() {
+        let _g = test_lock();
+        Log::clear_sinks();
+        let dir = std::env::temp_dir().join(format!("lf-rs-sdk-gz-{}", unix_epoch_secs()));
+        let spool = dir.join("spool");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join("app.ndjson");
+
+        Log::configure(LogConfig {
+            application: "RustGzTest".into(),
+            file_path: Some(log_path.to_string_lossy().into_owned()),
+            max_file_bytes: 160,
+            file_retention: 20,
+            compress_rotated_files: true,
+            roll_interval: RollInterval::Hourly,
+            max_total_bytes: 600,
+            spool_dir: Some(spool.to_string_lossy().into_owned()),
+            tcp_endpoint: Some("127.0.0.1:1".into()),
+            ..LogConfig::default()
+        });
+        for i in 0..10 {
+            let msg = format!("rs-gz-{i}-{}", "X".repeat(120));
+            lf_info!(&msg);
+        }
+        Log::flush(Duration::from_secs(3));
+        Log::shutdown();
+
+        let gz_files: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("gz"))
+            .collect();
+        assert!(!gz_files.is_empty(), "expected at least one rotated .gz file");
+        let first_gz = fs::read(&gz_files[0]).unwrap();
+        assert!(first_gz.len() >= 18 && first_gz[0] == 0x1F && first_gz[1] == 0x8B && first_gz[2] == 0x08);
+        let total_gz: u64 = gz_files.iter().filter_map(|p| fs::metadata(p).ok().map(|m| m.len())).sum();
+        assert!(total_gz <= 600, "max_total_bytes exceeded: {total_gz}");
+
+        let spool_file = spool.join("logforge-spool-tcp.ndjson");
+        assert!(spool_file.exists(), "expected offline TCP spool file");
+
+        // Start a real TCP listener and confirm spool auto-drains (non-blocking with bounded timeout)
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let _ = listener.set_nonblocking(true);
+        let addr = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            let mut buf = String::new();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut s, _)) => {
+                        use std::io::Read;
+                        let _ = s.set_nonblocking(false);
+                        let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                        let _ = s.read_to_string(&mut buf);
+                        break;
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+            buf
+        });
+        Log::configure(LogConfig {
+            application: "RustGzTest".into(),
+            spool_dir: Some(spool.to_string_lossy().into_owned()),
+            tcp_endpoint: Some(addr.to_string()),
+            ..LogConfig::default()
+        });
+        lf_info!("rs-drain-trigger");
+        Log::flush(Duration::from_secs(3));
+        Log::shutdown();
+        let received = handle.join().unwrap();
+        assert!(!spool_file.exists(), "spool file should be drained");
+        assert!(received.lines().count() >= 2, "expected drained + live events, got: {received}");
+
+        Log::install_panic_hook();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn circular_log_budget_and_low_priority_buffered_writer() {
+        let _g = test_lock();
+        Log::clear_sinks();
+        let dir = std::env::temp_dir().join(format!("lf-rs-circ-{}", unix_epoch_secs()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join("circ.ndjson");
+
+        Log::configure(LogConfig {
+            application: "RustCirc".into(),
+            file_path: Some(log_path.to_string_lossy().into_owned()),
+            circular_max_bytes: 4096,
+            circular_segments: 4,
+            queue_capacity: 1024,
+            file_buffer_bytes: 64 * 1024,
+            flush_interval_ms: 200,
+            writer_priority: WriterPriority::Lowest,
+            ..LogConfig::default()
+        });
+        for i in 0..60 {
+            let msg = format!("rs-circ-{i:03}-{}", "C".repeat(220));
+            lf_info!(&msg);
+        }
+        assert!(Log::flush(Duration::from_secs(5)));
+        Log::shutdown();
+
+        let files: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.file_name().and_then(|s| s.to_str()).map(|n| n.starts_with("circ.ndjson")).unwrap_or(false))
+            .collect();
+        assert!(files.len() >= 2 && files.len() <= 4, "expected 2..=4 circular files, got {}", files.len());
+        let total: u64 = files.iter().filter_map(|p| fs::metadata(p).ok().map(|m| m.len())).sum();
+        assert!(total <= 4096 + 1024, "circular log exceeded budget: {total}");
+        let active = fs::read_to_string(&log_path).unwrap();
+        assert!(active.contains("rs-circ-059"), "newest circular event missing");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

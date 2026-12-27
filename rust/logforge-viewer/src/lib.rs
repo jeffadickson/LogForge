@@ -7,6 +7,7 @@ pub mod bundle;
 pub mod demo;
 pub mod embedded;
 pub mod gui;
+pub mod gzip;
 pub mod ingest;
 pub mod json;
 pub mod mcp;
@@ -513,6 +514,9 @@ mod tests {
                     message: format!("rust-wal-msg-{i:02}-padding-for-segment-rollover"),
                     ..LogEvent::default()
                 });
+            }
+            if let Some(w) = store.wal() {
+                w.flush();
             }
             assert!(store.wal_bytes_written() > 1024);
         }
@@ -1456,5 +1460,200 @@ mod tests {
         assert!(String::from_utf8_lossy(&mcp_call).contains("executiveSummary"));
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn gzip_interop_wal_hashchain_glob_tailer_and_archive_import() {
+        use crate::gzip::{deflate_compress, deflate_decompress, gzip_compress, gzip_decompress};
+        use crate::wal::{DiskWal, RollInterval, WalOptions};
+
+        // 1. Zero-dep DEFLATE + GZip round-trip + CRC32 tamper detection
+        let sample = "LogForge repeated NDJSON telemetry payload! ".repeat(200);
+        let def = deflate_compress(sample.as_bytes());
+        assert!(def.len() < sample.len() / 2);
+        let inf = deflate_decompress(&def, 1024 * 1024).unwrap();
+        assert_eq!(inf, sample.as_bytes());
+
+        let mut gz = gzip_compress(sample.as_bytes());
+        assert_eq!(gzip_decompress(&gz, 1024 * 1024).unwrap(), sample.as_bytes());
+        let last = gz.len() - 5;
+        gz[last] ^= 0xFF;
+        assert!(gzip_decompress(&gz, 1024 * 1024).is_err());
+
+        // 2. Compressed .lfcol header verification
+        let evts = vec![
+            LogEvent {
+                sequence_id: 1,
+                timestamp_epoch_ms: 1_765_000_000_000,
+                timestamp_utc: crate::model::epoch_ms_to_iso(1_765_000_000_000),
+                level: LogSeverity::Warn,
+                logger: "Codec".into(),
+                machine: "M1".into(),
+                message: "Repeated frame 42 encoded".into(),
+                ..LogEvent::default()
+            },
+            LogEvent {
+                sequence_id: 2,
+                timestamp_epoch_ms: 1_765_000_000_500,
+                timestamp_utc: crate::model::epoch_ms_to_iso(1_765_000_000_500),
+                level: LogSeverity::Error,
+                logger: "Codec".into(),
+                machine: "M1".into(),
+                message: "Repeated frame 43 encoded".into(),
+                ..LogEvent::default()
+            },
+        ];
+        let col = crate::v3_engines::encode_columnar(&evts);
+        assert_eq!(&col.bytes[8..10], &[0x1F, 0x8B]); // GZip magic inside .lfcol
+        let dec = crate::v3_engines::decode_columnar(&col.bytes).unwrap();
+        assert_eq!(dec.len(), 2);
+        assert_eq!(dec[1].level, LogSeverity::Error);
+        assert_eq!(dec[1].timestamp_epoch_ms, 1_765_000_000_500);
+
+        // 3. WAL gzip rotation, total-bytes pruning, and SHA-256 hash chain verification
+        let dir = unique_temp_file("logforge_rs_wal_gz");
+        let _ = std::fs::remove_file(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut opts = WalOptions::new(dir.clone());
+        opts.max_segment_bytes = 1024;
+        opts.max_segments = 10;
+        opts.compress_rotated_segments = true;
+        opts.roll_interval = RollInterval::Hourly;
+        opts.enable_hash_chain = true;
+        {
+            let wal = DiskWal::open(opts).unwrap();
+            let batch: Vec<LogEvent> = (0..25)
+                .map(|i| LogEvent {
+                    sequence_id: i + 1,
+                    timestamp_epoch_ms: 1_765_000_000_000 + (i as i64) * 100,
+                    timestamp_utc: crate::model::epoch_ms_to_iso(1_765_000_000_000 + (i as i64) * 100),
+                    level: LogSeverity::Info,
+                    logger: "Chain".into(),
+                    machine: "W1".into(),
+                    message: format!("chained-wal-event-{i:02}-padding-{}", "X".repeat(80)),
+                    ..LogEvent::default()
+                })
+                .collect();
+            wal.append_batch(&batch);
+            wal.flush();
+            let gz_count = std::fs::read_dir(&dir)
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().ends_with(".ndjson.gz"))
+                .count();
+            assert!(gz_count >= 1, "Expected compressed .ndjson.gz WAL segments");
+            assert_eq!(wal.replay_all().len(), 25);
+            let (valid, verified, err) = wal.verify_hash_chain();
+            assert!(valid && verified == 25, "Hash chain failed: {err:?}");
+
+            // Tamper with a WAL segment (.ndjson or .ndjson.gz) and verify detection
+            let mut tampered = false;
+            for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+                let p = entry.path();
+                let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                if name.ends_with(".ndjson") {
+                    if let Ok(txt) = std::fs::read_to_string(&p) {
+                        if txt.contains("chained-wal-event-") {
+                            let mod_txt = txt.replacen("chained-wal-event-", "TAMPER-wal-event-", 1);
+                            std::fs::write(&p, mod_txt).unwrap();
+                            tampered = true;
+                            break;
+                        }
+                    }
+                } else if name.ends_with(".ndjson.gz") {
+                    if let Ok(raw) = std::fs::read(&p) {
+                        if let Ok(dec) = gzip_decompress(&raw, crate::gzip::DEFAULT_MAX_DECOMPRESSED_BYTES) {
+                            if let Ok(txt) = String::from_utf8(dec) {
+                                if txt.contains("chained-wal-event-") {
+                                    let mod_txt = txt.replacen("chained-wal-event-", "TAMPER-wal-event-", 1);
+                                    std::fs::write(&p, gzip_compress(mod_txt.as_bytes())).unwrap();
+                                    tampered = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(tampered, "Expected to find chained-wal-event- segment to tamper");
+            let (tamper_valid, _, _) = wal.verify_hash_chain();
+            assert!(!tamper_valid, "Tampered Rust WAL hash chain must fail verification");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 4. Glob + .gz file tailer
+        let tail_dir = unique_temp_file("logforge_rs_glob_tail");
+        let _ = std::fs::remove_file(&tail_dir);
+        std::fs::create_dir_all(&tail_dir).unwrap();
+        let gz_file = tail_dir.join("app-1.ndjson.gz");
+        std::fs::write(&gz_file, gzip_compress(b"{\"message\":\"gz-tailed\",\"level\":\"Warn\"}\n")).unwrap();
+        let t_store = std::sync::Arc::new(LogEventStore::new(50));
+        let _tailer = crate::ingest::NdjsonFileTailer::start(std::sync::Arc::clone(&t_store), tail_dir.join("app-*.gz")).unwrap();
+        for _ in 0..40 {
+            if t_store.count() >= 1 { break; }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(t_store.snapshot().iter().any(|e| e.message == "gz-tailed"));
+        let _ = std::fs::remove_dir_all(&tail_dir);
+
+        // 5. POST /api/import/archive (.lfcol & .gz)
+        let forge = LogForgeEmbedded::start(EmbeddedOptions {
+            web_port: Some(0),
+            tcp_port: None,
+            udp_port: None,
+            attach_static_logger: false,
+            ..EmbeddedOptions::default()
+        }).unwrap();
+        let p = forge.web_port().unwrap();
+        let req = format!(
+            "POST /api/import/archive?filename=test.lfcol HTTP/1.1\r\nHost: 127.0.0.1:{p}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            col.bytes.len()
+        );
+        let mut s = TcpStream::connect(format!("127.0.0.1:{p}")).unwrap();
+        s.write_all(req.as_bytes()).unwrap();
+        s.write_all(&col.bytes).unwrap();
+        let mut resp = Vec::new();
+        s.read_to_end(&mut resp).unwrap();
+        let rs = String::from_utf8_lossy(&resp);
+        assert!(rs.contains("200 OK") && rs.contains("\"imported\":2"), "Archive import failed: {rs}");
+    }
+
+    #[test]
+    fn wal_async_low_priority_circular_budget() {
+        let dir = unique_temp_file("logforge_rs_wal_circ");
+        let _ = std::fs::remove_file(&dir);
+        let mut opts = crate::wal::WalOptions::new(&dir);
+        opts.circular_max_bytes = 6144;
+        opts.circular_segments = 3;
+        opts.async_write = true;
+        opts.write_queue_capacity = 4096;
+        opts.file_buffer_bytes = 64 * 1024;
+        let wal = crate::wal::DiskWal::open(opts).unwrap();
+        for i in 0..40 {
+            let evt = LogEvent {
+                sequence_id: i + 1,
+                level: LogSeverity::Info,
+                logger: "CircWal".into(),
+                message: format!("rs-wal-circ-{i:03}-{}", "W".repeat(260)),
+                ..LogEvent::default()
+            };
+            wal.append_batch(std::slice::from_ref(&evt));
+        }
+        wal.flush();
+        let replayed = wal.replay_all();
+        assert!(replayed.iter().any(|e| e.message.contains("rs-wal-circ-039")), "newest circular WAL event missing");
+        drop(wal);
+
+        let segs: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                let n = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                n.starts_with("logforge-wal-") && (n.ends_with(".ndjson") || n.ends_with(".ndjson.gz"))
+            })
+            .collect();
+        assert!(segs.len() <= 3, "expected <= 3 circular WAL segments, got {}", segs.len());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

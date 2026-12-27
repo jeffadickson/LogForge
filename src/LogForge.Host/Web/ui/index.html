@@ -304,6 +304,8 @@
     <button id="btnDemo" class="primary">Emit Demo</button>
     <button id="btnExport">Export NDJSON</button>
     <button id="btnExportBundle" title="Export self-contained .lfpack incident bundle">Export .lfpack</button>
+    <button id="btnImportArchive" title="Open .lfcol, .lfpack, .zip, .gz, or .ndjson archive">Open Archive</button>
+    <input id="archiveFileInput" type="file" accept=".lfcol,.lfpack,.zip,.gz,.ndjson,.log,.txt" style="display:none" />
     <button id="btnColorRules" title="Row color-coding rules">Colors</button>
     <button id="btnClear" class="danger">Clear</button>
     <button id="btnToken" title="Set API Bearer Token">Token</button>
@@ -1926,6 +1928,35 @@ document.getElementById('btnExportBundle').onclick = () => {
   const lvls = encodeURIComponent([...state.activeLevels].join(','));
   window.location.href = authUrl(`/api/export/bundle?levels=${lvls}&q=${q}`);
 };
+async function importArchiveFile(file) {
+  if (!file) return;
+  try {
+    const buf = await file.arrayBuffer();
+    const res = await apiFetch(`/api/import/archive?filename=${encodeURIComponent(file.name)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body: buf
+    });
+    const data = await res.json();
+    if (!res.ok) { alert(`Import failed: ${data.error || res.statusText}`); return; }
+    await loadInitial();
+  } catch (e) {
+    alert(`Import failed: ${e.message}`);
+  }
+}
+const archiveInput = document.getElementById('archiveFileInput');
+document.getElementById('btnImportArchive').onclick = () => archiveInput.click();
+archiveInput.onchange = async () => {
+  if (archiveInput.files && archiveInput.files[0]) await importArchiveFile(archiveInput.files[0]);
+  archiveInput.value = '';
+};
+window.addEventListener('dragover', e => { e.preventDefault(); });
+window.addEventListener('drop', async e => {
+  e.preventDefault();
+  if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0]) {
+    await importArchiveFile(e.dataTransfer.files[0]);
+  }
+});
 document.getElementById('btnColorRules').onclick = () => {
   renderColorRulesModal();
   els.colorRulesModal.style.display = 'flex';

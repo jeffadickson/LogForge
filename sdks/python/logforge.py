@@ -8,6 +8,7 @@ glog every_n/first_n, zap sampling, and EnvFilter (LOGFORGE_FILTER).
 from __future__ import annotations
 
 import asyncio
+import atexit
 from collections import deque
 import contextvars
 import dataclasses
@@ -91,10 +92,21 @@ class LogConfig:
     max_file_bytes: int = 10 * 1024 * 1024
     file_retention: int = 5
     file_compression: Optional[str] = None  # None | "gz" | "zip"
+    roll_interval: str = "none"  # "none" | "hourly" | "daily"
+    max_age_days: int = 0
+    max_total_bytes: int = 0
+    spool_dir: Optional[str] = None
+    max_spool_bytes: int = 16 * 1024 * 1024
+    flush_on_exit: bool = True
     tcp_endpoint: Optional[str] = None
     udp_endpoint: Optional[str] = None
     http_endpoint: Optional[str] = None
-    queue_capacity: int = 16384
+    queue_capacity: int = 65536
+    file_buffer_bytes: int = 64 * 1024
+    flush_interval_ms: int = 250
+    writer_priority: str = "below_normal"  # "lowest" | "below_normal" | "normal"
+    circular_max_bytes: int = 0
+    circular_segments: int = 4
     filter_spec: Optional[str] = None
     diagnose_exceptions: bool = False
     capture_caller: bool = False
@@ -252,10 +264,35 @@ def _dumps_strict_ndjson(record: dict[str, Any]) -> str:
         return json.dumps(_sanitize_json_value(record), default=str, separators=(",", ":"), allow_nan=False)
 
 
+def _roll_bucket(interval: str) -> int:
+    iv = (interval or "none").strip().lower()
+    now = int(time.time())
+    if iv == "hourly":
+        return now // 3600
+    if iv == "daily":
+        return now // 86400
+    return 0
+
+
+def _set_current_thread_priority(priority: str) -> None:
+    """Best-effort OS-level background thread priority (Windows only; zero deps)."""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        p = (priority or "below_normal").strip().lower()
+        win_prio = -2 if p == "lowest" else (0 if p == "normal" else -1)
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.GetCurrentThread()
+        kernel32.SetThreadPriority(handle, win_prio)
+    except Exception:
+        pass
+
+
 class _BackgroundDispatcher:
     def __init__(self, config: LogConfig) -> None:
         self._config = config
-        self._queue: queue.Queue[Optional[tuple[str, str]]] = queue.Queue(maxsize=max(64, config.queue_capacity))
+        self._queue: queue.Queue[Any] = queue.Queue(maxsize=max(64, config.queue_capacity))
         self._stop_event = threading.Event()
         self._tcp_sock: Optional[socket.socket] = None
         self._udp_sock: Optional[socket.socket] = (
@@ -263,8 +300,25 @@ class _BackgroundDispatcher:
         )
         self._udp_target = _parse_host_port(config.udp_endpoint) if config.udp_endpoint else None
         self._rotate_seq = 0
+        self._last_bucket = _roll_bucket(config.roll_interval)
+        self._spool_lock = threading.Lock()
+        self._dropped_count = 0
+        self._dropped_lock = threading.Lock()
+        self._file_fh: Any = None
+        self._file_bytes = 0
+        self._file_dirty = False
+        self._last_flush = time.monotonic()
+        self._flush_interval = max(0.01, (config.flush_interval_ms or 250) / 1000.0)
         self._thread = threading.Thread(target=self._run, name="logforge-dispatcher", daemon=True)
         self._thread.start()
+
+    @property
+    def dropped_count(self) -> int:
+        return self._dropped_count
+
+    def _inc_dropped(self) -> None:
+        with self._dropped_lock:
+            self._dropped_count += 1
 
     def enqueue(self, ndjson_line: str, pretty_line: str = "") -> None:
         item = (ndjson_line, pretty_line or ndjson_line)
@@ -272,17 +326,27 @@ class _BackgroundDispatcher:
             self._queue.put_nowait(item)
         except queue.Full:
             try:
-                self._queue.get_nowait()
+                old = self._queue.get_nowait()
+                if isinstance(old, tuple):
+                    self._inc_dropped()
                 self._queue.put_nowait(item)
             except Exception:
-                pass
+                self._inc_dropped()
 
     def flush(self, timeout: float = 5.0) -> bool:
+        done = threading.Event()
+        sentinel = ("__FLUSH__", done)
         deadline = time.monotonic() + timeout
-        while not self._queue.empty() and time.monotonic() < deadline:
-            time.sleep(0.01)
-        time.sleep(0.025)
-        return self._queue.empty()
+        while time.monotonic() < deadline:
+            try:
+                self._queue.put_nowait(sentinel)
+                break
+            except queue.Full:
+                time.sleep(0.005)
+        else:
+            return False
+        remaining = max(0.01, deadline - time.monotonic())
+        return done.wait(timeout=remaining)
 
     def shutdown(self) -> None:
         self._stop_event.set()
@@ -291,6 +355,7 @@ class _BackgroundDispatcher:
         except queue.Full:
             pass
         self._thread.join(timeout=2.0)
+        self._close_file()
         self._close_tcp()
         if self._udp_sock is not None:
             try:
@@ -299,23 +364,74 @@ class _BackgroundDispatcher:
                 pass
             self._udp_sock = None
 
+    def _flush_file(self) -> None:
+        if self._file_fh is not None and self._file_dirty:
+            try:
+                self._file_fh.flush()
+            except Exception:
+                pass
+            self._file_dirty = False
+            self._last_flush = time.monotonic()
+
+    def _close_file(self) -> None:
+        if self._file_fh is not None:
+            try:
+                if self._file_dirty:
+                    self._file_fh.flush()
+                self._file_fh.close()
+            except Exception:
+                pass
+            self._file_fh = None
+            self._file_dirty = False
+
+    def _handle_item(self, item: Any) -> bool:
+        if item is None:
+            self._flush_file()
+            return False
+        if isinstance(item, tuple) and len(item) == 2 and item[0] == "__FLUSH__":
+            self._flush_file()
+            item[1].set()
+            return True
+        self._dispatch_item(item[0], item[1])
+        return True
+
     def _run(self) -> None:
+        _set_current_thread_priority(self._config.writer_priority)
         while True:
             try:
-                item = self._queue.get(timeout=0.1)
+                item = self._queue.get(timeout=self._flush_interval)
             except queue.Empty:
+                self._flush_file()
                 if self._stop_event.is_set():
                     break
                 continue
 
-            if item is None:
-                self._queue.task_done()
-                break
-
             try:
-                self._dispatch_item(item[0], item[1])
+                keep_going = self._handle_item(item)
             finally:
                 self._queue.task_done()
+            if not keep_going:
+                break
+
+            # Batch-drain queued records to minimize disk/network flush syscalls.
+            drained = 0
+            while drained < 1024:
+                try:
+                    nxt = self._queue.get_nowait()
+                except queue.Empty:
+                    break
+                try:
+                    keep_going = self._handle_item(nxt)
+                finally:
+                    self._queue.task_done()
+                if not keep_going:
+                    return
+                drained += 1
+                if time.monotonic() - self._last_flush >= self._flush_interval:
+                    self._flush_file()
+            if time.monotonic() - self._last_flush >= self._flush_interval:
+                self._flush_file()
+        self._flush_file()
 
     def _dispatch_item(self, line: str, pretty: str) -> None:
         if self._config.console_enabled:
@@ -334,6 +450,7 @@ class _BackgroundDispatcher:
                 pass
 
         if self._config.http_endpoint:
+            sent = False
             try:
                 req = urllib.request.Request(
                     self._config.http_endpoint,
@@ -341,20 +458,41 @@ class _BackgroundDispatcher:
                     headers={"Content-Type": "application/x-ndjson"},
                     method="POST",
                 )
-                with urllib.request.urlopen(req, timeout=5.0):
-                    pass
+                with urllib.request.urlopen(req, timeout=5.0) as resp:
+                    sent = 200 <= getattr(resp, "status", 200) < 300
             except Exception:
                 pass
+            if sent:
+                self._drain_spool_http()
+            else:
+                self._enqueue_spool("http", line)
+
+    def _effective_file_limits(self) -> tuple[int, int, int]:
+        if self._config.circular_max_bytes > 0:
+            segs = max(2, int(self._config.circular_segments or 4))
+            slot = max(256, int(self._config.circular_max_bytes) // segs)
+            return slot, segs - 1, int(self._config.circular_max_bytes)
+        return max(256, int(self._config.max_file_bytes)), int(self._config.file_retention), int(self._config.max_total_bytes)
 
     def _write_file(self, line: str) -> None:
         path = self._config.file_path
         if not path:
             return
         try:
+            eff_max_file, eff_retention, eff_max_total = self._effective_file_limits()
             parent = os.path.dirname(path)
             if parent:
                 os.makedirs(parent, exist_ok=True)
-            if os.path.exists(path) and os.path.getsize(path) >= self._config.max_file_bytes:
+            if self._file_fh is None:
+                buf_size = max(4096, min(4 * 1024 * 1024, int(self._config.file_buffer_bytes or 65536)))
+                self._file_bytes = os.path.getsize(path) if os.path.exists(path) else 0
+                self._file_fh = open(path, "a", encoding="utf-8", buffering=buf_size)
+            bucket = _roll_bucket(self._config.roll_interval)
+            time_roll = (self._config.roll_interval or "none").lower() != "none" and bucket != self._last_bucket and self._file_bytes > 0
+            size_roll = self._file_bytes >= eff_max_file and self._file_bytes > 0
+            if time_roll or size_roll:
+                self._close_file()
+                self._last_bucket = bucket
                 self._rotate_seq += 1
                 stamp = f"{int(time.time())}.{self._rotate_seq:04d}"
                 rotated = f"{path}.{stamp}.bak"
@@ -370,16 +508,18 @@ class _BackgroundDispatcher:
                     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
                         zf.write(rotated, arcname=os.path.basename(rotated))
                     os.remove(rotated)
-                self._prune_rotated(path)
-            with open(path, "a", encoding="utf-8") as fh:
-                fh.write(line + "\n")
+                self._file_bytes = 0
+                self._prune_rotated(path, eff_retention, eff_max_total, 0)
+                buf_size = max(4096, min(4 * 1024 * 1024, int(self._config.file_buffer_bytes or 65536)))
+                self._file_fh = open(path, "a", encoding="utf-8", buffering=buf_size)
+            payload = line + "\n"
+            self._file_fh.write(payload)
+            self._file_bytes += len(payload.encode("utf-8"))
+            self._file_dirty = True
         except Exception:
             pass
 
-    def _prune_rotated(self, base_path: str) -> None:
-        retention = self._config.file_retention
-        if retention <= 0:
-            return
+    def _prune_rotated(self, base_path: str, retention: int, max_total_bytes: int, active_bytes: int) -> None:
         parent = os.path.dirname(base_path) or "."
         base_name = os.path.basename(base_path) + "."
         try:
@@ -389,14 +529,115 @@ class _BackgroundDispatcher:
                 if f.startswith(base_name) and ".bak" in f
             ]
             rotated.sort()
-            while len(rotated) > retention:
-                oldest = rotated.pop(0)
-                try:
-                    os.remove(oldest)
-                except Exception:
-                    pass
+            if self._config.max_age_days > 0:
+                cutoff = time.time() - (self._config.max_age_days * 86400.0)
+                kept = []
+                for p in rotated:
+                    try:
+                        if os.path.getmtime(p) < cutoff:
+                            os.remove(p)
+                        else:
+                            kept.append(p)
+                    except Exception:
+                        kept.append(p)
+                rotated = kept
+            if retention > 0:
+                while len(rotated) > retention:
+                    oldest = rotated.pop(0)
+                    try:
+                        os.remove(oldest)
+                    except Exception:
+                        pass
+            if max_total_bytes > 0:
+                total = active_bytes
+                for p in rotated:
+                    try:
+                        total += os.path.getsize(p)
+                    except Exception:
+                        pass
+                while rotated and total > max_total_bytes:
+                    oldest = rotated.pop(0)
+                    try:
+                        sz = os.path.getsize(oldest)
+                        os.remove(oldest)
+                        total -= sz
+                    except Exception:
+                        break
         except Exception:
             pass
+
+    def _enqueue_spool(self, kind: str, line: str) -> None:
+        sdir = self._config.spool_dir
+        if not sdir:
+            return
+        try:
+            with self._spool_lock:
+                os.makedirs(sdir, exist_ok=True)
+                sp = os.path.join(sdir, f"logforge-spool-{kind}.ndjson")
+                payload = (line + "\n").encode("utf-8")
+                max_b = self._config.max_spool_bytes if self._config.max_spool_bytes > 0 else 16 * 1024 * 1024
+                cur_b = os.path.getsize(sp) if os.path.exists(sp) else 0
+                if cur_b + len(payload) > max_b:
+                    return
+                with open(sp, "ab") as fh:
+                    fh.write(payload)
+        except Exception:
+            pass
+
+    def _drain_spool_tcp(self) -> None:
+        sdir = self._config.spool_dir
+        if not sdir or self._tcp_sock is None:
+            return
+        sp = os.path.join(sdir, "logforge-spool-tcp.ndjson")
+        with self._spool_lock:
+            if not os.path.exists(sp):
+                return
+            try:
+                with open(sp, "r", encoding="utf-8") as fh:
+                    lines = [ln for ln in fh.read().splitlines() if ln.strip()]
+                os.remove(sp)
+            except Exception:
+                return
+        sent = 0
+        try:
+            for ln in lines:
+                self._tcp_sock.sendall((ln + "\n").encode("utf-8"))
+                sent += 1
+        except Exception:
+            for ln in lines[sent:]:
+                self._enqueue_spool("tcp", ln)
+
+    def _drain_spool_http(self) -> None:
+        sdir = self._config.spool_dir
+        ep = self._config.http_endpoint
+        if not sdir or not ep:
+            return
+        sp = os.path.join(sdir, "logforge-spool-http.ndjson")
+        with self._spool_lock:
+            if not os.path.exists(sp):
+                return
+            try:
+                with open(sp, "r", encoding="utf-8") as fh:
+                    lines = [ln for ln in fh.read().splitlines() if ln.strip()]
+                os.remove(sp)
+            except Exception:
+                return
+        sent = 0
+        try:
+            for ln in lines:
+                req = urllib.request.Request(
+                    ep,
+                    data=(ln + "\n").encode("utf-8"),
+                    headers={"Content-Type": "application/x-ndjson"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=5.0) as resp:
+                    if not (200 <= getattr(resp, "status", 200) < 300):
+                        raise RuntimeError("http spool drain failed")
+                sent += 1
+        except Exception:
+            for ln in lines[sent:]:
+                self._enqueue_spool("http", ln)
 
     def _write_tcp(self, line: str) -> None:
         target = _parse_host_port(self._config.tcp_endpoint or "")
@@ -408,9 +649,11 @@ class _BackgroundDispatcher:
                 if self._tcp_sock is None:
                     self._tcp_sock = socket.create_connection(target, timeout=3.0)
                 self._tcp_sock.sendall(payload)
+                self._drain_spool_tcp()
                 return
             except Exception:
                 self._close_tcp()
+        self._enqueue_spool("tcp", line)
 
     def _close_tcp(self) -> None:
         if self._tcp_sock is not None:
@@ -880,6 +1123,18 @@ class Log:
         max_file_bytes: int = 10 * 1024 * 1024,
         file_retention: int = 5,
         file_compression: Optional[str] = None,
+        roll_interval: str = "none",
+        max_age_days: int = 0,
+        max_total_bytes: int = 0,
+        circular_max_bytes: int = 0,
+        circular_segments: int = 4,
+        spool_dir: Optional[str] = None,
+        max_spool_bytes: int = 16 * 1024 * 1024,
+        flush_on_exit: bool = True,
+        queue_capacity: int = 65536,
+        file_buffer_bytes: int = 64 * 1024,
+        flush_interval_ms: int = 250,
+        writer_priority: str = "below_normal",
         tcp_endpoint: Optional[str] = None,
         udp_endpoint: Optional[str] = None,
         http_endpoint: Optional[str] = None,
@@ -906,6 +1161,18 @@ class Log:
             max_file_bytes=max_file_bytes,
             file_retention=file_retention,
             file_compression=file_compression,
+            roll_interval=roll_interval,
+            max_age_days=max_age_days,
+            max_total_bytes=max_total_bytes,
+            circular_max_bytes=circular_max_bytes,
+            circular_segments=circular_segments,
+            spool_dir=spool_dir,
+            max_spool_bytes=max_spool_bytes,
+            flush_on_exit=flush_on_exit,
+            queue_capacity=queue_capacity,
+            file_buffer_bytes=file_buffer_bytes,
+            flush_interval_ms=flush_interval_ms,
+            writer_priority=writer_priority,
             tcp_endpoint=tcp_endpoint,
             udp_endpoint=udp_endpoint,
             http_endpoint=http_endpoint,
@@ -928,6 +1195,9 @@ class Log:
                 [cfg.console_enabled, cfg.file_path, cfg.tcp_endpoint, cfg.udp_endpoint, cfg.http_endpoint]
             )
             cls._dispatcher = _BackgroundDispatcher(cfg) if needs_bg else None
+            if cfg.enabled and cfg.flush_on_exit and not getattr(cls, "_exit_hook_installed", False):
+                cls._exit_hook_installed = True
+                atexit.register(lambda: cls.flush(1.0))
             cls._recompute_effective_level()
 
     @classmethod
@@ -1260,6 +1530,11 @@ class Log:
             return
         art = {"kind": kind, "path": path, "label": label, "mimeType": mime_type or _infer_mime(kind, path)}
         cls._emit("Info", message, artifacts=[art], fields=fields)
+
+    @classmethod
+    def dropped_count(cls) -> int:
+        disp = cls._dispatcher
+        return disp.dropped_count if disp is not None else 0
 
     @classmethod
     def flush(cls, timeout: float = 5.0) -> bool:

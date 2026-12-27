@@ -120,6 +120,18 @@ enum class RedactionMode {
     Mask = 1
 };
 
+enum class RollInterval {
+    None = 0,
+    Hourly = 1,
+    Daily = 2
+};
+
+enum class WriterPriority {
+    Lowest = 0,
+    BelowNormal = 1,
+    Normal = 2
+};
+
 struct LogConfig {
     bool enabled = true;
     std::string application = "cpp-app";
@@ -132,9 +144,21 @@ struct LogConfig {
     std::optional<std::string> file_path;
     uint64_t max_file_bytes = 10ULL * 1024ULL * 1024ULL;
     size_t file_retention = 5;
+    bool compress_rotated_files = false;
+    RollInterval roll_interval = RollInterval::None;
+    uint32_t max_age_days = 0;
+    uint64_t max_total_bytes = 0;
+    uint64_t circular_max_bytes = 0;
+    size_t circular_segments = 4;
+    std::optional<std::string> spool_dir;
+    uint64_t max_spool_bytes = 16ULL * 1024ULL * 1024ULL;
+    bool flush_on_exit = true;
     std::optional<std::string> tcp_endpoint;
     std::optional<std::string> udp_endpoint;
-    size_t queue_capacity = 16384;
+    size_t queue_capacity = 65536;
+    size_t file_buffer_bytes = 64 * 1024;
+    uint32_t flush_interval_ms = 250;
+    WriterPriority writer_priority = WriterPriority::BelowNormal;
     std::optional<std::string> filter_spec;
     bool include_caller = false;
     bool redact_enabled = true;
@@ -576,7 +600,179 @@ inline void redact_record_if_enabled(LogRecord& rec, const LogConfig& cfg) {
     }
 }
 
-inline void rotate_and_prune_file(const std::string& path_str, size_t retention) {
+inline uint64_t roll_bucket_now(RollInterval interval) {
+    if (interval == RollInterval::None) return 0;
+    auto secs = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count());
+    return interval == RollInterval::Hourly ? (secs / 3600ULL) : (secs / 86400ULL);
+}
+
+inline uint32_t crc32_bytes(const uint8_t* data, size_t len) noexcept {
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0; i < len; ++i) {
+        crc ^= static_cast<uint32_t>(data[i]);
+        for (int b = 0; b < 8; ++b) {
+            uint32_t mask = (crc & 1u) ? 0xFFFFFFFFu : 0u;
+            crc = (crc >> 1) ^ (0xEDB88320u & mask);
+        }
+    }
+    return ~crc;
+}
+
+inline std::vector<uint8_t> gzip_compress_bytes(const std::vector<uint8_t>& data) {
+    static constexpr uint16_t kLenBase[29] = {
+        3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258
+    };
+    static constexpr uint8_t kLenExtra[29] = {
+        0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0
+    };
+    static constexpr uint16_t kDistBase[30] = {
+        1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,1025,1537,2049,3073,4097,6145,8193,12289,16385,24577
+    };
+    static constexpr uint8_t kDistExtra[30] = {
+        0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13
+    };
+
+    struct BitWriter {
+        std::vector<uint8_t> out;
+        uint64_t buf = 0;
+        uint32_t bits = 0;
+        void write_lsb(uint32_t val, uint32_t count) {
+            buf |= (static_cast<uint64_t>(val) << bits);
+            bits += count;
+            while (bits >= 8) {
+                out.push_back(static_cast<uint8_t>(buf & 0xFFu));
+                buf >>= 8;
+                bits -= 8;
+            }
+        }
+        void write_msb(uint32_t val, uint32_t count) {
+            uint32_t rev = 0;
+            for (uint32_t k = 0; k < count; ++k) {
+                rev = (rev << 1) | (val & 1u);
+                val >>= 1;
+            }
+            write_lsb(rev, count);
+        }
+        void write_litlen(uint16_t sym) {
+            if (sym <= 143) write_msb(0x30u + sym, 8);
+            else if (sym <= 255) write_msb(0x190u + (sym - 144u), 9);
+            else if (sym <= 279) write_msb(sym - 256u, 7);
+            else write_msb(0xC0u + (sym - 280u), 8);
+        }
+        void finish() {
+            if (bits > 0) out.push_back(static_cast<uint8_t>(buf & 0xFFu));
+        }
+    };
+
+    BitWriter bw;
+    bw.out.reserve(data.size() / 2 + 16);
+    // BFINAL=1, BTYPE=01 (Fixed Huffman)
+    bw.write_lsb(1, 1);
+    bw.write_lsb(1, 2);
+
+    constexpr size_t kWinSize = 32768;
+    constexpr size_t kWinMask = kWinSize - 1;
+    constexpr size_t kHashSize = 8192;
+    constexpr size_t kInvalid = static_cast<size_t>(-1);
+    std::vector<size_t> head(kHashSize, kInvalid);
+    std::vector<size_t> prev(kWinSize, kInvalid);
+
+    auto hash3 = [&](size_t i) -> size_t {
+        uint32_t v = (static_cast<uint32_t>(data[i]) << 16) |
+                     (static_cast<uint32_t>(data[i + 1]) << 8) |
+                     static_cast<uint32_t>(data[i + 2]);
+        return ((v * 2654435761u) >> 19) & (kHashSize - 1);
+    };
+
+    const size_t n = data.size();
+    size_t i = 0;
+    while (i < n) {
+        size_t best_len = 0, best_dist = 0;
+        if (i + 3 <= n) {
+            size_t h = hash3(i);
+            size_t cand = head[h];
+            size_t steps = 0;
+            size_t max_len = std::min<size_t>(n - i, 258);
+            while (cand != kInvalid && i > cand && (i - cand) <= kWinSize && steps < 16) {
+                size_t m = 0;
+                while (m < max_len && data[cand + m] == data[i + m]) ++m;
+                if (m >= 3 && m > best_len) {
+                    best_len = m;
+                    best_dist = i - cand;
+                    if (best_len >= 64) break;
+                }
+                size_t next_c = prev[cand & kWinMask];
+                if (next_c >= cand) break;
+                cand = next_c;
+                ++steps;
+            }
+            prev[i & kWinMask] = head[h];
+            head[h] = i;
+        }
+        if (best_len >= 3) {
+            size_t l_idx = 0;
+            for (size_t k = 29; k-- > 0;) {
+                if (best_len >= kLenBase[k]) { l_idx = k; break; }
+            }
+            bw.write_litlen(static_cast<uint16_t>(257 + l_idx));
+            if (kLenExtra[l_idx] > 0)
+                bw.write_lsb(static_cast<uint32_t>(best_len - kLenBase[l_idx]), kLenExtra[l_idx]);
+            size_t d_idx = 0;
+            for (size_t k = 30; k-- > 0;) {
+                if (best_dist >= kDistBase[k]) { d_idx = k; break; }
+            }
+            bw.write_msb(static_cast<uint32_t>(d_idx), 5);
+            if (kDistExtra[d_idx] > 0)
+                bw.write_lsb(static_cast<uint32_t>(best_dist - kDistBase[d_idx]), kDistExtra[d_idx]);
+            size_t end = std::min(i + best_len, n);
+            for (size_t k = i + 1; k < end; ++k) {
+                if (k + 3 <= n) {
+                    size_t h = hash3(k);
+                    prev[k & kWinMask] = head[h];
+                    head[h] = k;
+                }
+            }
+            i += best_len;
+        } else {
+            bw.write_litlen(data[i]);
+            ++i;
+        }
+    }
+    bw.write_litlen(256);
+    bw.finish();
+
+    std::vector<uint8_t> gz;
+    gz.reserve(10 + bw.out.size() + 8);
+    // RFC 1952 GZip header
+    const uint8_t hdr[10] = { 0x1F, 0x8B, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF };
+    gz.insert(gz.end(), hdr, hdr + 10);
+    gz.insert(gz.end(), bw.out.begin(), bw.out.end());
+    uint32_t crc = crc32_bytes(data.data(), data.size());
+    uint32_t isize = static_cast<uint32_t>(data.size());
+    for (int s = 0; s < 4; ++s) gz.push_back(static_cast<uint8_t>((crc >> (s * 8)) & 0xFFu));
+    for (int s = 0; s < 4; ++s) gz.push_back(static_cast<uint8_t>((isize >> (s * 8)) & 0xFFu));
+    return gz;
+}
+
+inline void set_current_thread_priority(WriterPriority prio) noexcept {
+#ifdef _WIN32
+    int win_prio = THREAD_PRIORITY_BELOW_NORMAL;
+    if (prio == WriterPriority::Lowest) win_prio = THREAD_PRIORITY_LOWEST;
+    else if (prio == WriterPriority::Normal) win_prio = THREAD_PRIORITY_NORMAL;
+    SetThreadPriority(GetCurrentThread(), win_prio);
+#else
+    (void)prio;
+#endif
+}
+
+inline void rotate_and_prune_file(
+    const std::string& path_str,
+    size_t retention,
+    bool compress_gz = false,
+    uint32_t max_age_days = 0,
+    uint64_t max_total_bytes = 0,
+    uint64_t active_bytes = 0) {
     static std::atomic<uint64_t> rot_seq{1};
     std::error_code ec;
     auto p = std::filesystem::path(path_str);
@@ -589,24 +785,69 @@ inline void rotate_and_prune_file(const std::string& path_str, size_t retention)
         bak = parent / (fname + "." + std::to_string(seq) + ".bak");
     }
     std::filesystem::rename(p, bak, ec);
-    if (retention == 0) return;
+    if (!ec && compress_gz) {
+        std::ifstream src(bak, std::ios::binary);
+        if (src) {
+            std::vector<uint8_t> raw((std::istreambuf_iterator<char>(src)), std::istreambuf_iterator<char>());
+            src.close();
+            auto gz = gzip_compress_bytes(raw);
+            auto gz_path = std::filesystem::path(bak.string() + ".gz");
+            std::ofstream dst(gz_path, std::ios::binary | std::ios::trunc);
+            if (dst) {
+                dst.write(reinterpret_cast<const char*>(gz.data()), static_cast<std::streamsize>(gz.size()));
+                dst.close();
+                std::filesystem::remove(bak, ec);
+            }
+        }
+    }
 
     std::vector<std::pair<std::filesystem::file_time_type, std::filesystem::path>> rotated;
     std::string prefix = fname + ".";
     for (const auto& entry : std::filesystem::directory_iterator(parent, ec)) {
         if (!entry.is_regular_file(ec)) continue;
         auto ename = entry.path().filename().string();
-        if (ename.rfind(prefix, 0) == 0 && ename.size() > 4 &&
-            ename.substr(ename.size() - 4) == ".bak") {
+        bool is_bak = (ename.size() > 4 && ename.substr(ename.size() - 4) == ".bak");
+        bool is_gz = (ename.size() > 7 && ename.substr(ename.size() - 7) == ".bak.gz");
+        if (ename.rfind(prefix, 0) == 0 && (is_bak || is_gz)) {
             rotated.emplace_back(entry.last_write_time(ec), entry.path());
         }
     }
-    if (rotated.size() > retention) {
-        std::sort(rotated.begin(), rotated.end(), [](const auto& a, const auto& b) {
-            return a.first > b.first;
-        });
+    // Sort newest first
+    std::sort(rotated.begin(), rotated.end(), [](const auto& a, const auto& b) {
+        return a.first > b.first;
+    });
+
+    if (max_age_days > 0) {
+        auto now_ft = std::filesystem::file_time_type::clock::now();
+        auto cutoff = now_ft - std::chrono::hours(static_cast<int64_t>(max_age_days) * 24);
+        std::vector<std::pair<std::filesystem::file_time_type, std::filesystem::path>> kept;
+        for (auto& item : rotated) {
+            if (item.first < cutoff) std::filesystem::remove(item.second, ec);
+            else kept.push_back(std::move(item));
+        }
+        rotated.swap(kept);
+    }
+
+    if (retention > 0 && rotated.size() > retention) {
         for (size_t i = retention; i < rotated.size(); ++i) {
             std::filesystem::remove(rotated[i].second, ec);
+        }
+        rotated.resize(retention);
+    }
+
+    if (max_total_bytes > 0) {
+        uint64_t total = active_bytes;
+        for (const auto& item : rotated) {
+            auto sz = std::filesystem::file_size(item.second, ec);
+            if (!ec) total += sz;
+        }
+        while (!rotated.empty() && total > max_total_bytes) {
+            auto oldest = rotated.back().second;
+            rotated.pop_back();
+            auto sz = std::filesystem::file_size(oldest, ec);
+            if (!ec && total >= sz) total -= sz;
+            else total = 0;
+            std::filesystem::remove(oldest, ec);
         }
     }
 }
@@ -665,11 +906,17 @@ public:
     void enqueue(DispatchItem item) {
         std::lock_guard<std::mutex> lk(mu_);
         if (stopping_) return;
-        if (queue_.size() >= cfg_.queue_capacity) {
+        size_t cap = std::max<size_t>(64, cfg_.queue_capacity);
+        if (queue_.size() >= cap) {
             queue_.pop_front();
+            dropped_count_.fetch_add(1, std::memory_order_relaxed);
         }
         queue_.push_back(std::move(item));
         cv_.notify_one();
+    }
+
+    uint64_t dropped_count() const noexcept {
+        return dropped_count_.load(std::memory_order_relaxed);
     }
 
     void enqueue_deferred(LogRecord rec) {
@@ -685,7 +932,11 @@ public:
 
     bool flush(std::chrono::milliseconds timeout) {
         std::unique_lock<std::mutex> lk(mu_);
-        return cv_flushed_.wait_for(lk, timeout, [&] { return queue_.empty() && spsc_.empty() && !in_flight_; });
+        force_flush_ = true;
+        cv_.notify_one();
+        return cv_flushed_.wait_for(lk, timeout, [&] {
+            return queue_.empty() && spsc_.empty() && !in_flight_ && !force_flush_;
+        });
     }
 
     void shutdown() {
@@ -696,12 +947,27 @@ public:
         }
         cv_.notify_all();
         if (worker_.joinable()) worker_.join();
+        if (file_stream_.is_open()) {
+            file_stream_.flush();
+            file_stream_.close();
+        }
         close_socket(tcp_sock_);
         tcp_sock_ = kInvalidSocket;
     }
 
 private:
+    void flush_file_if_dirty() {
+        if (file_dirty_ && file_stream_.is_open()) {
+            file_stream_.flush();
+            file_dirty_ = false;
+            last_flush_ = std::chrono::steady_clock::now();
+        }
+    }
+
     void run() {
+        set_current_thread_priority(cfg_.writer_priority);
+        auto flush_iv = std::chrono::milliseconds(std::max<uint32_t>(10, cfg_.flush_interval_ms));
+        last_flush_ = std::chrono::steady_clock::now();
         while (true) {
             LogRecord deferred_rec;
             if (spsc_.try_pop(deferred_rec)) {
@@ -715,39 +981,59 @@ private:
                     item.pretty = format_pretty_console(deferred_rec, cfg_.console_colorize);
                 }
                 dispatch(item);
+                if (std::chrono::steady_clock::now() - last_flush_ >= flush_iv) {
+                    flush_file_if_dirty();
+                }
                 {
                     std::lock_guard<std::mutex> lk(mu_);
                     in_flight_ = false;
-                    if (queue_.empty() && spsc_.empty()) cv_flushed_.notify_all();
+                    if (queue_.empty() && spsc_.empty()) {
+                        flush_file_if_dirty();
+                        force_flush_ = false;
+                        cv_flushed_.notify_all();
+                    }
                 }
                 continue;
             }
 
             DispatchItem item;
+            bool do_flush = false;
             {
                 std::unique_lock<std::mutex> lk(mu_);
-                cv_.wait_for(lk, std::chrono::milliseconds(5), [&] {
-                    return stopping_ || !queue_.empty() || !spsc_.empty();
+                cv_.wait_for(lk, std::chrono::milliseconds(10), [&] {
+                    return stopping_ || !queue_.empty() || !spsc_.empty() || force_flush_;
                 });
                 if (!spsc_.empty()) continue;
-                if (stopping_ && queue_.empty()) {
-                    cv_flushed_.notify_all();
-                    break;
+                if (queue_.empty()) {
+                    if (force_flush_ || std::chrono::steady_clock::now() - last_flush_ >= flush_iv || stopping_) {
+                        flush_file_if_dirty();
+                        force_flush_ = false;
+                        cv_flushed_.notify_all();
+                    }
+                    if (stopping_) break;
+                    continue;
                 }
-                if (queue_.empty()) continue;
                 item = std::move(queue_.front());
                 queue_.pop_front();
                 in_flight_ = true;
+                do_flush = queue_.empty() || force_flush_;
             }
 
             dispatch(item);
+            if (do_flush || std::chrono::steady_clock::now() - last_flush_ >= flush_iv) {
+                flush_file_if_dirty();
+            }
 
             {
                 std::lock_guard<std::mutex> lk(mu_);
                 in_flight_ = false;
-                if (queue_.empty() && spsc_.empty()) cv_flushed_.notify_all();
+                if (queue_.empty() && spsc_.empty()) {
+                    force_flush_ = false;
+                    cv_flushed_.notify_all();
+                }
             }
         }
+        flush_file_if_dirty();
     }
 
     void dispatch(const DispatchItem& item) {
@@ -763,17 +1049,47 @@ private:
             std::error_code ec;
             auto p = std::filesystem::path(*cfg_.file_path);
             if (p.has_parent_path()) std::filesystem::create_directories(p.parent_path(), ec);
-            if (std::filesystem::exists(p, ec) && std::filesystem::file_size(p, ec) >= cfg_.max_file_bytes) {
-                rotate_and_prune_file(*cfg_.file_path, cfg_.file_retention);
+            uint64_t eff_max_file = std::max<uint64_t>(256, cfg_.max_file_bytes);
+            size_t eff_retention = cfg_.file_retention;
+            uint64_t eff_max_total = cfg_.max_total_bytes;
+            if (cfg_.circular_max_bytes > 0) {
+                size_t segs = std::max<size_t>(2, cfg_.circular_segments);
+                eff_max_file = std::max<uint64_t>(256, cfg_.circular_max_bytes / segs);
+                eff_retention = segs - 1;
+                eff_max_total = cfg_.circular_max_bytes;
             }
-            std::ofstream ofs(*cfg_.file_path, std::ios::app | std::ios::binary);
-            if (ofs) {
-                ofs.write(line.data(), static_cast<std::streamsize>(line.size()));
-                ofs.put('\n');
+            uint64_t bucket = roll_bucket_now(cfg_.roll_interval);
+            bool time_roll = (cfg_.roll_interval != RollInterval::None && bucket != last_bucket_ && current_file_bytes_ > 0);
+            bool size_roll = (current_file_bytes_ >= eff_max_file && current_file_bytes_ > 0);
+            if (time_roll || size_roll) {
+                if (file_stream_.is_open()) {
+                    file_stream_.flush();
+                    file_stream_.close();
+                    file_dirty_ = false;
+                }
+                last_bucket_ = bucket;
+                rotate_and_prune_file(*cfg_.file_path, eff_retention, cfg_.compress_rotated_files, cfg_.max_age_days, eff_max_total, 0);
+                current_file_bytes_ = 0;
+            }
+            if (!file_stream_.is_open()) {
+                size_t buf_bytes = std::clamp<size_t>(cfg_.file_buffer_bytes, 4096, 4 * 1024 * 1024);
+                if (file_buf_.size() != buf_bytes) {
+                    file_buf_.resize(buf_bytes);
+                    file_stream_.rdbuf()->pubsetbuf(file_buf_.data(), static_cast<std::streamsize>(file_buf_.size()));
+                }
+                current_file_bytes_ = std::filesystem::exists(p, ec) ? std::filesystem::file_size(p, ec) : 0;
+                file_stream_.open(*cfg_.file_path, std::ios::app | std::ios::binary);
+            }
+            if (file_stream_) {
+                file_stream_.write(line.data(), static_cast<std::streamsize>(line.size()));
+                file_stream_.put('\n');
+                current_file_bytes_ += static_cast<uint64_t>(line.size() + 1);
+                file_dirty_ = true;
             }
         }
         if (cfg_.tcp_endpoint) {
             std::string payload = line + "\n";
+            bool delivered = false;
             for (int attempt = 0; attempt < 2; ++attempt) {
                 if (tcp_sock_ == kInvalidSocket) {
                     tcp_sock_ = connect_tcp(*cfg_.tcp_endpoint);
@@ -786,11 +1102,16 @@ private:
                         if (n <= 0) { ok = false; break; }
                         sent += static_cast<size_t>(n);
                     }
-                    if (ok) break;
+                    if (ok) {
+                        drain_tcp_spool();
+                        delivered = true;
+                        break;
+                    }
                     close_socket(tcp_sock_);
                     tcp_sock_ = kInvalidSocket;
                 }
             }
+            if (!delivered) enqueue_tcp_spool(line);
         }
         if (cfg_.udp_endpoint) {
             ensure_wsa();
@@ -813,6 +1134,53 @@ private:
         }
     }
 
+    void enqueue_tcp_spool(const std::string& line) {
+        if (!cfg_.spool_dir || cfg_.spool_dir->empty()) return;
+        std::error_code ec;
+        std::filesystem::create_directories(*cfg_.spool_dir, ec);
+        auto sp = std::filesystem::path(*cfg_.spool_dir) / "logforge-spool-tcp.ndjson";
+        uint64_t max_b = cfg_.max_spool_bytes > 0 ? cfg_.max_spool_bytes : (16ULL * 1024ULL * 1024ULL);
+        uint64_t existing = std::filesystem::exists(sp, ec) ? std::filesystem::file_size(sp, ec) : 0;
+        if (existing + line.size() + 1 > max_b) return;
+        std::ofstream ofs(sp, std::ios::app | std::ios::binary);
+        if (ofs) {
+            ofs.write(line.data(), static_cast<std::streamsize>(line.size()));
+            ofs.put('\n');
+        }
+    }
+
+    void drain_tcp_spool() {
+        if (!cfg_.spool_dir || cfg_.spool_dir->empty() || tcp_sock_ == kInvalidSocket) return;
+        std::error_code ec;
+        auto sp = std::filesystem::path(*cfg_.spool_dir) / "logforge-spool-tcp.ndjson";
+        if (!std::filesystem::exists(sp, ec)) return;
+        std::vector<std::string> lines;
+        {
+            std::ifstream ifs(sp);
+            std::string ln;
+            while (std::getline(ifs, ln)) {
+                if (!ln.empty() && ln.back() == '\r') ln.pop_back();
+                if (!ln.empty()) lines.push_back(std::move(ln));
+            }
+        }
+        std::filesystem::remove(sp, ec);
+        size_t sent_idx = 0;
+        for (; sent_idx < lines.size(); ++sent_idx) {
+            std::string payload = lines[sent_idx] + "\n";
+            size_t sent = 0;
+            bool ok = true;
+            while (sent < payload.size()) {
+                int n = send(tcp_sock_, payload.data() + sent, static_cast<int>(payload.size() - sent), 0);
+                if (n <= 0) { ok = false; break; }
+                sent += static_cast<size_t>(n);
+            }
+            if (!ok) break;
+        }
+        for (size_t k = sent_idx; k < lines.size(); ++k) {
+            enqueue_tcp_spool(lines[k]);
+        }
+    }
+
     LogConfig cfg_;
     std::mutex mu_;
     std::condition_variable cv_;
@@ -824,6 +1192,14 @@ private:
     uint64_t enqueued_seq_ = 0;
     std::thread worker_;
     SocketHandle tcp_sock_ = kInvalidSocket;
+    std::ofstream file_stream_;
+    std::vector<char> file_buf_;
+    bool file_dirty_ = false;
+    bool force_flush_ = false;
+    std::chrono::steady_clock::time_point last_flush_{};
+    std::atomic<uint64_t> dropped_count_{0};
+    uint64_t current_file_bytes_ = 0;
+    uint64_t last_bucket_ = 0;
 };
 
 inline std::vector<std::vector<Field>>& thread_scope_stack() {
@@ -1005,6 +1381,30 @@ public:
 #endif
     }
 
+    static inline uint64_t dropped_count() noexcept {
+#ifdef LOGFORGE_DISABLED
+        return 0;
+#else
+        auto& st = detail::global_state();
+        std::lock_guard<std::mutex> lk(st.mu);
+        return st.dispatcher ? st.dispatcher->dropped_count() : 0;
+#endif
+    }
+
+    static void install_exit_flush() {
+#ifndef LOGFORGE_DISABLED
+        static std::atomic<bool> installed{false};
+        bool expected = false;
+        if (installed.compare_exchange_strong(expected, true)) {
+            std::atexit([] {
+                try {
+                    Log::flush(std::chrono::milliseconds(1500));
+                } catch (...) {}
+            });
+        }
+#endif
+    }
+
     static void configure(LogConfig cfg) {
         if (cfg.machine.empty()) cfg.machine = detail::default_hostname();
         auto spec = cfg.filter_spec;
@@ -1015,6 +1415,7 @@ public:
 
         auto& st = detail::global_state();
         std::unique_ptr<detail::Dispatcher> old;
+        bool install_exit = false;
         {
             std::lock_guard<std::mutex> lk(st.mu);
             old = std::move(st.dispatcher);
@@ -1027,8 +1428,10 @@ public:
             if (needs_bg) {
                 st.dispatcher = std::make_unique<detail::Dispatcher>(st.config);
             }
+            install_exit = st.config.enabled && st.config.flush_on_exit;
             detail::recompute_effective_min_level(st);
         }
+        if (install_exit) install_exit_flush();
         old.reset();
     }
 

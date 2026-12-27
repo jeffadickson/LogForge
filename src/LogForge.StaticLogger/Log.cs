@@ -51,6 +51,23 @@ public static class Log
     private static volatile int _effectiveMinLevel = (int)StaticLogLevel.Off;
     private static CancellationTokenSource? _remoteControlCts;
     private static Task? _remoteControlTask;
+    private static int _processExitHookInstalled;
+
+    public static void InstallProcessExitFlush()
+    {
+        if (Interlocked.Exchange(ref _processExitHookInstalled, 1) != 0)
+            return;
+        AppDomain.CurrentDomain.ProcessExit += (_, _) =>
+        {
+            try
+            {
+                if (_btCapacity > 0 && _btAutoDump)
+                    DumpBacktrace();
+                Flush(TimeSpan.FromSeconds(2));
+            }
+            catch { }
+        };
+    }
 
     public static bool Enabled
     {
@@ -63,6 +80,15 @@ public static class Log
     {
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         get => _effectiveMinLevel < (int)StaticLogLevel.Off;
+    }
+
+    public static long DroppedCount => _dispatcher?.DroppedCount ?? 0;
+
+    public static (int? ThreadId, ThreadPriority? Priority) GetWriterThreadInfo()
+    {
+        BackgroundDispatcher? d;
+        lock (Gate) { d = _dispatcher; }
+        return d is null ? (null, null) : (d.WorkerManagedThreadId, d.WorkerThreadPriority);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -163,6 +189,8 @@ public static class Log
             _dispatcher = next.Enabled && NeedsBackgroundDispatcher(next)
                 ? new BackgroundDispatcher(next)
                 : null;
+            if (next.Enabled && next.FlushOnProcessExit)
+                InstallProcessExitFlush();
             RecomputeEffectiveMinLevelLocked();
         }
     }

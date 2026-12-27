@@ -456,6 +456,98 @@ class PythonLogForgeTests(unittest.TestCase):
         Log.clear_patchers()
         Log.shutdown()
 
+    def test_roll_interval_max_total_bytes_and_offline_spool_drain(self) -> None:
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = os.path.join(tmp, "py_roll.ndjson")
+            spool_dir = os.path.join(tmp, "spool")
+            # Unreachable TCP endpoint triggers offline spooling
+            Log.configure(
+                application="PySpool",
+                file_path=log_path,
+                max_file_bytes=160,
+                file_retention=20,
+                file_compression="gz",
+                roll_interval="hourly",
+                max_total_bytes=450,
+                spool_dir=spool_dir,
+                tcp_endpoint="127.0.0.1:1",
+                flush_on_exit=True,
+            )
+            for i in range(10):
+                Log.info(f"spool-rot-{i}-" + ("X" * 120))
+            Log.flush(3.0)
+            Log.shutdown()
+
+            gz_files = [f for f in os.listdir(tmp) if f.endswith(".gz")]
+            self.assertGreaterEqual(len(gz_files), 1)
+            total_gz = sum(os.path.getsize(os.path.join(tmp, f)) for f in gz_files)
+            self.assertLessEqual(total_gz, 450)
+            spool_file = os.path.join(spool_dir, "logforge-spool-tcp.ndjson")
+            self.assertTrue(os.path.exists(spool_file))
+
+            # Now start a real TCP listener and verify spool auto-drains
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv.bind(("127.0.0.1", 0))
+            srv.listen(1)
+            port = srv.getsockname()[1]
+            received: list[str] = []
+
+            def accept_loop() -> None:
+                srv.settimeout(3.0)
+                try:
+                    conn, _ = srv.accept()
+                    with conn:
+                        data = b""
+                        while True:
+                            chunk = conn.recv(4096)
+                            if not chunk:
+                                break
+                            data += chunk
+                        received.extend(ln for ln in data.decode("utf-8").splitlines() if ln.strip())
+                except Exception:
+                    pass
+                finally:
+                    srv.close()
+
+            t = threading.Thread(target=accept_loop, daemon=True)
+            t.start()
+            Log.configure(application="PySpool", spool_dir=spool_dir, tcp_endpoint=f"127.0.0.1:{port}")
+            Log.info("trigger-drain")
+            Log.flush(3.0)
+            Log.shutdown()
+            t.join(timeout=3.0)
+            self.assertFalse(os.path.exists(spool_file))
+            self.assertGreaterEqual(len(received), 2)
+
+    def test_circular_log_budget_and_low_priority_buffered_writer(self) -> None:
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = os.path.join(tmp, "circ.ndjson")
+            Log.configure(
+                application="PyCirc",
+                file_path=log_path,
+                circular_max_bytes=4096,
+                circular_segments=4,
+                queue_capacity=1024,
+                file_buffer_bytes=65536,
+                flush_interval_ms=200,
+                writer_priority="lowest",
+            )
+            for i in range(60):
+                Log.info(f"py-circ-{i:03d}-" + ("C" * 220))
+            self.assertTrue(Log.flush(5.0))
+            Log.shutdown()
+
+            files = [os.path.join(tmp, f) for f in os.listdir(tmp) if f.startswith("circ.ndjson")]
+            self.assertGreaterEqual(len(files), 2)
+            self.assertLessEqual(len(files), 4)
+            total_bytes = sum(os.path.getsize(f) for f in files)
+            self.assertLessEqual(total_bytes, 4096 + 1024)
+            with open(log_path, "r", encoding="utf-8") as fh:
+                content = fh.read()
+            self.assertIn("py-circ-059", content)
+
 
 if __name__ == "__main__":
     unittest.main()

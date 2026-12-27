@@ -107,6 +107,7 @@ impl LogForgeEmbedded {
                     tail_sampling_enabled: opts.tail_sampling_enabled,
                     tail_slow_stage_ms: 1000.0,
                     tail_healthy_sample_rate: 10,
+                    ..WalOptions::new(dir.clone())
                 },
             )?),
             None => Arc::new(LogEventStore::new(opts.store_capacity)),

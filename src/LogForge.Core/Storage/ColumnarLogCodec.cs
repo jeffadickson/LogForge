@@ -125,10 +125,13 @@ public static partial class ColumnarLogCodec
 
         const int maxDecompressedBytes = 64 * 1024 * 1024;
         ColumnarBlock block;
-        using (var ms = new MemoryStream(payload[Magic.Length..].ToArray()))
-        using (var gz = new GZipStream(ms, CompressionMode.Decompress))
-        using (var bounded = new MemoryStream())
+        var body = payload[Magic.Length..].ToArray();
+        bool isGzip = body.Length >= 2 && body[0] == 0x1F && body[1] == 0x8B;
+        if (isGzip)
         {
+            using var ms = new MemoryStream(body);
+            using var gz = new GZipStream(ms, CompressionMode.Decompress);
+            using var bounded = new MemoryStream();
             byte[] copyBuf = new byte[8192];
             int totalRead = 0;
             int read;
@@ -141,6 +144,13 @@ public static partial class ColumnarLogCodec
             }
             bounded.Position = 0;
             block = JsonSerializer.Deserialize<ColumnarBlock>(bounded, LogEventSerializer.JsonOptions)
+                ?? throw new InvalidDataException("Corrupt .lfcol payload.");
+        }
+        else
+        {
+            if (body.Length > maxDecompressedBytes)
+                throw new InvalidDataException("Columnar payload exceeds maximum decompressed size.");
+            block = JsonSerializer.Deserialize<ColumnarBlock>(body, LogEventSerializer.JsonOptions)
                 ?? throw new InvalidDataException("Corrupt .lfcol payload.");
         }
 

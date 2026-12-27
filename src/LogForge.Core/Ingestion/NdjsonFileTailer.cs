@@ -6,11 +6,19 @@ using LogForge.Core.Storage;
 namespace LogForge.Core.Ingestion;
 
 /// <summary>
-/// Tails NDJSON, Serilog CLEF, Chainsaw XML, logfmt, Syslog, or .gz compressed log files,
-/// ingesting existing and newly appended lines and resetting cleanly on truncation/rotation.
+/// Tails NDJSON, Serilog CLEF, Chainsaw XML, logfmt, Syslog, or .gz compressed log files.
+/// Supports single files, directories, and glob patterns (* / ?), and catches up on rollover
+/// (.bak) files when an active file shrinks.
 /// </summary>
 public sealed class NdjsonFileTailer : IAsyncDisposable
 {
+    private sealed class TailCursor
+    {
+        public long Offset;
+        public long LastGzLength = -1;
+        public string Remainder = string.Empty;
+    }
+
     private readonly LogEventStore _store;
     private readonly string _filePath;
     private readonly TimeSpan _pollInterval;
@@ -37,66 +45,21 @@ public sealed class NdjsonFileTailer : IAsyncDisposable
 
     private async Task TailLoopAsync(CancellationToken ct)
     {
-        long offset = 0;
-        long lastGzLength = -1;
-        string remainder = string.Empty;
-        bool isGzip = _filePath.EndsWith(".gz", StringComparison.OrdinalIgnoreCase);
+        var cursors = new Dictionary<string, TailCursor>(StringComparer.OrdinalIgnoreCase);
 
         while (!ct.IsCancellationRequested)
         {
             try
             {
-                if (File.Exists(_filePath))
+                var targets = ResolveTargetFiles(_filePath);
+                foreach (var target in targets)
                 {
-                    if (isGzip)
+                    if (!cursors.TryGetValue(target, out var cursor))
                     {
-                        var len = new FileInfo(_filePath).Length;
-                        if (len != lastGzLength && len > 0)
-                        {
-                            await using var fs = new FileStream(_filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-                            await using var gz = new GZipStream(fs, CompressionMode.Decompress);
-                            using var reader = new StreamReader(gz, Encoding.UTF8);
-                            var content = await reader.ReadToEndAsync(ct).ConfigureAwait(false);
-                            lastGzLength = len;
-                            if (LogEventSerializer.TryParsePayload(content, out var events))
-                            {
-                                _store.AppendRange(events);
-                            }
-                        }
+                        cursor = new TailCursor();
+                        cursors[target] = cursor;
                     }
-                    else
-                    {
-                        await using var fs = new FileStream(_filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-                        if (fs.Length < offset)
-                        {
-                            offset = 0;
-                            remainder = string.Empty;
-                        }
-
-                        if (fs.Length > offset)
-                        {
-                            fs.Seek(offset, SeekOrigin.Begin);
-                            using var reader = new StreamReader(fs, Encoding.UTF8, detectEncodingFromByteOrderMarks: offset == 0, bufferSize: 8192, leaveOpen: true);
-                            var chunk = await reader.ReadToEndAsync(ct).ConfigureAwait(false);
-                            offset = fs.Position;
-
-                            var combined = remainder + chunk;
-                            int lastNewline = combined.LastIndexOf('\n');
-                            if (lastNewline >= 0)
-                            {
-                                var complete = combined[..(lastNewline + 1)];
-                                remainder = combined[(lastNewline + 1)..];
-                                if (LogEventSerializer.TryParsePayload(complete, out var events))
-                                {
-                                    _store.AppendRange(events);
-                                }
-                            }
-                            else
-                            {
-                                remainder = combined;
-                            }
-                        }
-                    }
+                    await ReadTargetAsync(target, cursor, ct).ConfigureAwait(false);
                 }
             }
             catch (OperationCanceledException)
@@ -117,6 +80,116 @@ public sealed class NdjsonFileTailer : IAsyncDisposable
                 break;
             }
         }
+    }
+
+    private async Task ReadTargetAsync(string path, TailCursor cursor, CancellationToken ct)
+    {
+        if (!File.Exists(path)) return;
+        bool isGzip = path.EndsWith(".gz", StringComparison.OrdinalIgnoreCase);
+        if (isGzip)
+        {
+            var len = new FileInfo(path).Length;
+            if (len != cursor.LastGzLength && len > 0)
+            {
+                await using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                await using var gz = new GZipStream(fs, CompressionMode.Decompress);
+                using var reader = new StreamReader(gz, Encoding.UTF8);
+                var content = await reader.ReadToEndAsync(ct).ConfigureAwait(false);
+                cursor.LastGzLength = len;
+                if (LogEventSerializer.TryParsePayload(content, out var events))
+                {
+                    _store.AppendRange(events);
+                }
+            }
+            return;
+        }
+
+        await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        if (stream.Length < cursor.Offset)
+        {
+            // Catch up any tail bytes in the newest rollover .bak file before resetting cursor.
+            TryCatchUpLatestRollover(path, cursor.Offset);
+            cursor.Offset = 0;
+            cursor.Remainder = string.Empty;
+        }
+
+        if (stream.Length > cursor.Offset)
+        {
+            stream.Seek(cursor.Offset, SeekOrigin.Begin);
+            using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: cursor.Offset == 0, bufferSize: 8192, leaveOpen: true);
+            var chunk = await reader.ReadToEndAsync(ct).ConfigureAwait(false);
+            cursor.Offset = stream.Position;
+
+            var combined = cursor.Remainder + chunk;
+            int lastNewline = combined.LastIndexOf('\n');
+            if (lastNewline >= 0)
+            {
+                var complete = combined[..(lastNewline + 1)];
+                cursor.Remainder = combined[(lastNewline + 1)..];
+                if (LogEventSerializer.TryParsePayload(complete, out var events))
+                {
+                    _store.AppendRange(events);
+                }
+            }
+            else
+            {
+                cursor.Remainder = combined;
+            }
+        }
+    }
+
+    private void TryCatchUpLatestRollover(string activePath, long previousOffset)
+    {
+        try
+        {
+            var dir = Path.GetDirectoryName(activePath);
+            if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) return;
+            var name = Path.GetFileName(activePath);
+            var candidate = Directory.GetFiles(dir, $"{name}.*.bak", SearchOption.TopDirectoryOnly)
+                .OrderByDescending(f => f, StringComparer.Ordinal)
+                .FirstOrDefault();
+            if (candidate is null) return;
+            using var fs = new FileStream(candidate, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            if (fs.Length <= previousOffset) return;
+            fs.Seek(previousOffset, SeekOrigin.Begin);
+            using var reader = new StreamReader(fs, Encoding.UTF8);
+            var tail = reader.ReadToEnd();
+            if (!string.IsNullOrWhiteSpace(tail) && LogEventSerializer.TryParsePayload(tail, out var events))
+            {
+                _store.AppendRange(events);
+            }
+        }
+        catch { }
+    }
+
+    internal static IReadOnlyList<string> ResolveTargetFiles(string spec)
+    {
+        if (Directory.Exists(spec))
+        {
+            return Directory.GetFiles(spec, "*", SearchOption.TopDirectoryOnly)
+                .Where(IsSupportedLogFile)
+                .OrderBy(f => f, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+        }
+
+        if (spec.Contains('*') || spec.Contains('?'))
+        {
+            var dir = Path.GetDirectoryName(spec);
+            if (string.IsNullOrEmpty(dir)) dir = ".";
+            if (!Directory.Exists(dir)) return Array.Empty<string>();
+            var pattern = Path.GetFileName(spec);
+            return Directory.GetFiles(dir, pattern, SearchOption.TopDirectoryOnly)
+                .OrderBy(f => f, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+        }
+
+        return [spec];
+    }
+
+    private static bool IsSupportedLogFile(string path)
+    {
+        var ext = Path.GetExtension(path).ToLowerInvariant();
+        return ext is ".ndjson" or ".log" or ".clef" or ".gz" or ".txt";
     }
 
     public async ValueTask DisposeAsync()

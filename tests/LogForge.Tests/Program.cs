@@ -87,7 +87,9 @@ public static class Program
             ("V2_WebServer_Routes_Auth_And_McpServer", TestV2WebRoutesAndMcpAsync),
             ("V2_CSharpSdk_FastWriterTemplatesHmacAndRemoteControl", TestV2CSharpSdkFeaturesAsync),
             ("V2_ExtendedTransports_LanDiscovery_Ipc_TlsTcp_Serial", TestV2ExtendedTransportsAsync),
-            ("V3_FlightRecorder_Columnar_AnomalySimilarity_Shm_Replay_Mcp", TestV3EnginesAsync)
+            ("V3_FlightRecorder_Columnar_AnomalySimilarity_Shm_Replay_Mcp", TestV3EnginesAsync),
+            ("SliceB_RawLfcol_WalHashChain_GlobTailer_ArchiveImport_SpoolZip", TestSliceBRollingHashChainArchiveAndSpoolAsync),
+            ("CircularLogs_LowPriorityBufferedWriter_And_AsyncWal", TestCircularAndLowPriorityWriterAsync)
         };
 
         int failed = 0;
@@ -856,6 +858,7 @@ public static class Program
             {
                 for (int i = 0; i < 40; i++)
                     store.Append(new LogEvent { Message = $"wal-msg-{i:D2}-payload-padding-for-rotation" });
+                store.Wal?.Flush();
                 Assert(store.WalBytesWritten > 1024, "WAL bytes written should reflect rotated batches.");
             }
 
@@ -1730,6 +1733,7 @@ public static class Program
             var msg = Encoding.UTF8.GetBytes("{\"message\":\"hello-over-tls-tcp\",\"level\":\"Warn\"}\n");
             await ssl.WriteAsync(msg);
             await ssl.FlushAsync();
+            await ssl.ShutdownAsync();
         }
 
         // 4. Local IPC (Named Pipe on Windows / Unix Domain Socket on Unix)
@@ -1742,10 +1746,17 @@ public static class Program
         Assert(SerialLogReader.ParseSpec("COM7@921600") == ("COM7", 921600), "Serial spec parser failed.");
 
         var sw = Stopwatch.StartNew();
-        while (forge.Store.Count < 4 && sw.ElapsedMilliseconds < 3000)
+        IReadOnlyList<LogEvent> snap = [];
+        while (sw.ElapsedMilliseconds < 5000)
+        {
+            snap = forge.Store.GetSnapshot();
+            if (snap.Any(e => e.Message == "hello-over-tls-tcp") &&
+                snap.Any(e => e.Message == "hello-over-ipc") &&
+                snap.Any(e => e.Message == "uart-json") &&
+                snap.Any(e => e.Message.Contains("stall detected")))
+                break;
             await Task.Delay(25);
-
-        var snap = forge.Store.GetSnapshot();
+        }
         Assert(snap.Any(e => e.Message == "hello-over-tls-tcp" && e.Level == LogSeverity.Warn), "TLS-TCP event missing.");
         Assert(snap.Any(e => e.Message == "hello-over-ipc" && e.Level == LogSeverity.Error), "IPC event missing.");
         Assert(snap.Any(e => e.Message == "uart-json" && e.Properties.ContainsKey("SerialPort")), "Serial NDJSON event missing.");
@@ -1894,5 +1905,275 @@ public static class Program
         {
             try { Directory.Delete(tempDir, true); } catch { }
         }
+    }
+
+    private static async Task TestSliceBRollingHashChainArchiveAndSpoolAsync()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), $"lf-sliceb-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            // 1. ColumnarLogCodec auto-detect raw UTF-8 JSON after LFCOL1\0\0
+            var rawBlock = JsonSerializer.Serialize(new
+            {
+                version = 1,
+                dictTemplates = new[] { "hello \x01" },
+                dictLoggers = new[] { "RawLogger" },
+                dictMachines = new[] { "RAW-HOST" },
+                dictRuns = new[] { "run-raw" },
+                dictStages = Array.Empty<string>(),
+                baseTimestampMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                deltaTimestampMs = new[] { 0L },
+                sequenceIds = new[] { 42L },
+                levels = new[] { (int)LogSeverity.Warn },
+                templateIds = new[] { 0 },
+                templateVars = new[] { new[] { "123" } },
+                loggerIds = new[] { 0 },
+                machineIds = new[] { 0 },
+                runIds = new[] { 0 },
+                stageIds = new[] { -1 },
+                elapsedMs = new double?[] { 12.5 },
+                exceptions = new string?[] { null },
+                propertiesJson = new string?[] { null }
+            });
+            var rawBytes = Encoding.UTF8.GetBytes("LFCOL1\0\0").Concat(Encoding.UTF8.GetBytes(rawBlock)).ToArray();
+            var rawDecoded = ColumnarLogCodec.Decode(rawBytes);
+            Assert(rawDecoded.Count == 1 && rawDecoded[0].Message == "hello 123" && rawDecoded[0].Logger == "RawLogger",
+                "ColumnarLogCodec must auto-detect raw JSON .lfcol payload.");
+
+            // 2. DiskWalStore SHA-256 hash chain + tamper detection + retention
+            var walDir = Path.Combine(tempDir, "wal");
+            using (var wal = new DiskWalStore(new DiskWalOptions
+            {
+                DataDir = walDir,
+                MaxSegmentBytes = 1024,
+                MaxSegments = 5,
+                RollInterval = WalRollInterval.Hourly,
+                EnableHashChain = true,
+                CompressRotatedSegments = true
+            }))
+            {
+                var baseTs = DateTimeOffset.UtcNow;
+                var evts = Enumerable.Range(0, 6).Select(i => new LogEvent
+                {
+                    SequenceId = i + 1,
+                    TimestampUtc = baseTs.AddSeconds(i),
+                    Level = LogSeverity.Info,
+                    Logger = "WalChain",
+                    Message = $"chain-msg-{i}-" + new string('z', 200)
+                }).ToList();
+                wal.AppendBatch(evts);
+                var verify = wal.VerifyHashChain();
+                Assert(verify.Valid && verify.CheckedCount == 6 && !string.IsNullOrEmpty(verify.TipHash),
+                    $"WAL hash chain expected valid 6 entries, got valid={verify.Valid} count={verify.CheckedCount} reason={verify.BrokenReason}");
+            }
+
+            // Tamper with a WAL segment (uncompressed or .gz) containing chain-msg-5 and verify detection
+            bool tamperedOne = false;
+            foreach (var f in Directory.GetFiles(walDir, "*.ndjson"))
+            {
+                var txt = File.ReadAllText(f);
+                if (txt.Contains("chain-msg-5"))
+                {
+                    File.WriteAllText(f, txt.Replace("chain-msg-5", "TAMPER-msg-5"));
+                    tamperedOne = true;
+                    break;
+                }
+            }
+            if (!tamperedOne)
+            {
+                foreach (var gzPath in Directory.GetFiles(walDir, "*.ndjson.gz"))
+                {
+                    string txt;
+                    using (var fs = File.OpenRead(gzPath))
+                    using (var gz = new GZipStream(fs, CompressionMode.Decompress))
+                    using (var sr = new StreamReader(gz, Encoding.UTF8))
+                        txt = sr.ReadToEnd();
+                    if (txt.Contains("chain-msg-5"))
+                    {
+                        var replaced = txt.Replace("chain-msg-5", "TAMPER-msg-5");
+                        using var fsOut = File.Create(gzPath);
+                        using var gzOut = new GZipStream(fsOut, CompressionLevel.Fastest);
+                        using var sw = new StreamWriter(gzOut, new UTF8Encoding(false));
+                        sw.Write(replaced);
+                        tamperedOne = true;
+                        break;
+                    }
+                }
+            }
+            Assert(tamperedOne, "Expected to find chain-msg-5 in a WAL segment to tamper.");
+            using (var wal2 = new DiskWalStore(new DiskWalOptions { DataDir = walDir, EnableHashChain = true }))
+            {
+                var tampered = wal2.VerifyHashChain();
+                Assert(!tampered.Valid, "Tampered WAL hash chain must fail verification.");
+            }
+
+            // 3. Glob tailer across multiple files
+            var tailDir = Path.Combine(tempDir, "tail");
+            Directory.CreateDirectory(tailDir);
+            var tailStore = new LogEventStore(100);
+            await File.WriteAllTextAsync(Path.Combine(tailDir, "a.ndjson"), "{\"message\":\"glob-a\",\"level\":\"Info\"}\n");
+            await File.WriteAllTextAsync(Path.Combine(tailDir, "b.ndjson"), "{\"message\":\"glob-b\",\"level\":\"Warn\"}\n");
+            await using (var tailer = new NdjsonFileTailer(tailStore, Path.Combine(tailDir, "*.ndjson"), TimeSpan.FromMilliseconds(40)))
+            {
+                tailer.Start();
+                await Task.Delay(250);
+            }
+            var tailSnap = tailStore.GetSnapshot();
+            Assert(tailSnap.Any(e => e.Message == "glob-a") && tailSnap.Any(e => e.Message == "glob-b"),
+                "Glob tailer must ingest both a.ndjson and b.ndjson.");
+
+            // 4. POST /api/import/archive (.lfcol + .gz)
+            await using var forge = await LogForgeEmbedded.StartAsync(o =>
+            {
+                o.WebPort = 0;
+                o.TcpPort = null;
+                o.UdpPort = null;
+                o.AttachStaticLogger = false;
+            });
+            using var http = new HttpClient { BaseAddress = new Uri(forge.WebUrl!) };
+            var colContent = new ByteArrayContent(rawBytes);
+            var colImp = await http.PostAsync("/api/import/archive?filename=test.lfcol", colContent);
+            Assert(colImp.IsSuccessStatusCode && (await colImp.Content.ReadAsStringAsync()).Contains("\"imported\":1"),
+                "POST /api/import/archive .lfcol failed.");
+
+            using var gzMs = new MemoryStream();
+            using (var gz = new GZipStream(gzMs, CompressionLevel.Fastest, leaveOpen: true))
+            {
+                var lineBytes = Encoding.UTF8.GetBytes("{\"message\":\"gz-imported\",\"level\":\"Error\"}\n");
+                gz.Write(lineBytes, 0, lineBytes.Length);
+            }
+            var gzImp = await http.PostAsync("/api/import/archive?filename=test.ndjson.gz", new ByteArrayContent(gzMs.ToArray()));
+            Assert(gzImp.IsSuccessStatusCode && forge.Store.GetSnapshot().Any(e => e.Message == "gz-imported"),
+                "POST /api/import/archive .gz failed.");
+
+            // 5. StaticLogger zip compression + offline TCP spool + auto-drain
+            var zipDir = Path.Combine(tempDir, "zip-logs");
+            var spoolDir = Path.Combine(tempDir, "spool");
+            Directory.CreateDirectory(zipDir);
+            Directory.CreateDirectory(spoolDir);
+            var zipLogPath = Path.Combine(zipDir, "app.ndjson");
+            Log.ClearSinks();
+            Log.Configure(c =>
+            {
+                c.FilePath = zipLogPath;
+                c.MaxFileBytes = 150;
+                c.FileRetentionCount = 4;
+                c.CompressRotatedFiles = true;
+                c.FileCompression = "zip";
+                c.SpoolDirectory = spoolDir;
+                c.TcpEndpoint = "127.0.0.1:1"; // unreachable to trigger offline spool
+                c.FlushOnProcessExit = true;
+            });
+            for (int i = 0; i < 6; i++)
+            {
+                Log.Info($"zip-line-{i}-" + new string('Q', 100));
+                Thread.Sleep(5);
+            }
+            Log.Flush(TimeSpan.FromSeconds(5));
+            Log.Shutdown();
+            var zipFiles = Directory.GetFiles(zipDir, "*.zip");
+            Assert(zipFiles.Length >= 1, "Expected at least one rotated .zip archive.");
+            var spoolFile = Path.Combine(spoolDir, "logforge-spool-tcp.ndjson");
+            Assert(File.Exists(spoolFile) && File.ReadAllLines(spoolFile).Length >= 1,
+                "Expected offline TCP spool file to buffer undelivered lines.");
+        }
+        finally
+        {
+            Log.ClearSinks();
+            Log.Shutdown();
+            try { Directory.Delete(tempDir, true); } catch { }
+        }
+    }
+
+    private static Task TestCircularAndLowPriorityWriterAsync()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), $"lf-circ-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            // 1. StaticLogger: dedicated low-priority background thread + circular byte budget
+            var logDir = Path.Combine(tempDir, "sdk");
+            Directory.CreateDirectory(logDir);
+            var logPath = Path.Combine(logDir, "circ.ndjson");
+            int callerThread = Environment.CurrentManagedThreadId;
+
+            Log.ClearSinks();
+            Log.Configure(c =>
+            {
+                c.FilePath = logPath;
+                c.CircularMaxBytes = 4096;
+                c.CircularSegments = 4;
+                c.QueueCapacity = 1024;
+                c.FileBufferBytes = 64 * 1024;
+                c.FlushIntervalMs = 200;
+                c.WriterThreadPriority = LogWriterPriority.Lowest;
+            });
+
+            var (writerTid, writerPrio) = Log.GetWriterThreadInfo();
+            Assert(writerTid.HasValue && writerTid.Value != callerThread,
+                "Writer must run on a dedicated background thread distinct from caller.");
+            Assert(writerPrio == ThreadPriority.Lowest,
+                $"Expected Lowest writer thread priority, got {writerPrio}.");
+
+            for (int i = 0; i < 60; i++)
+            {
+                Log.Info($"circ-cs-{i:D3}-" + new string('C', 220));
+            }
+            Log.Flush(TimeSpan.FromSeconds(5));
+            Log.Shutdown();
+
+            var allFiles = Directory.GetFiles(logDir, "circ.ndjson*");
+            long totalBytes = allFiles.Sum(f => new FileInfo(f).Length);
+            Assert(allFiles.Length >= 2 && allFiles.Length <= 4,
+                $"Expected 2..4 circular files, got {allFiles.Length}.");
+            Assert(totalBytes <= 4096 + 1024,
+                $"Circular log exceeded budget: {totalBytes} bytes across {allFiles.Length} files.");
+            var activeText = File.ReadAllText(logPath);
+            Assert(activeText.Contains("circ-cs-059"), "Newest circular event must be retained.");
+
+            // 2. DiskWalStore: async low-priority writer + circular cap
+            var walDir = Path.Combine(tempDir, "wal");
+            using (var wal = new DiskWalStore(new DiskWalOptions
+            {
+                DataDir = walDir,
+                CircularMaxBytes = 6144,
+                CircularSegments = 3,
+                AsyncWrite = true,
+                WriteQueueCapacity = 4096,
+                FileBufferBytes = 64 * 1024,
+                WriterPriority = ThreadPriority.BelowNormal
+            }))
+            {
+                Assert(wal.WriterThreadPriority == ThreadPriority.BelowNormal,
+                    $"Expected WAL BelowNormal priority, got {wal.WriterThreadPriority}.");
+                Assert(wal.WriterThreadId.HasValue && wal.WriterThreadId.Value != callerThread,
+                    "WAL writer must run on a separate background thread.");
+                for (int i = 0; i < 40; i++)
+                {
+                    wal.AppendBatch([new LogEvent
+                    {
+                        SequenceId = i + 1,
+                        TimestampUtc = DateTimeOffset.UtcNow,
+                        Level = LogSeverity.Info,
+                        Logger = "CircWal",
+                        Message = $"wal-circ-{i:D3}-" + new string('W', 260)
+                    }]);
+                }
+                Assert(wal.Flush(TimeSpan.FromSeconds(5)), "WAL flush timed out.");
+                var replayed = wal.ReplayAll();
+                Assert(replayed.Count > 0 && replayed.Any(e => e.Message.Contains("wal-circ-039")),
+                    "Newest WAL circular event must be retained.");
+            }
+            var walSegs = Directory.GetFiles(walDir, "logforge-wal-*.ndjson*");
+            Assert(walSegs.Length <= 3, $"Expected <= 3 circular WAL segments, got {walSegs.Length}.");
+        }
+        finally
+        {
+            Log.ClearSinks();
+            Log.Shutdown();
+            try { Directory.Delete(tempDir, true); } catch { }
+        }
+        return Task.CompletedTask;
     }
 }

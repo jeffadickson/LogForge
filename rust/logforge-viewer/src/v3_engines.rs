@@ -185,7 +185,7 @@ impl FlightRecorderCoordinator {
 // 2. CLP-INSPIRED TEMPLATE-ENCODED COLUMNAR CODEC (.lfcol)
 // ============================================================================
 
-const LFCOL_MAGIC: &[u8; 8] = b"LFCOLR1\0";
+const LFCOL_MAGIC: &[u8; 8] = b"LFCOL1\0\0";
 
 #[derive(Debug, Clone)]
 pub struct ColumnarEncodeResult {
@@ -307,7 +307,7 @@ pub fn encode_columnar(events: &[LogEvent]) -> ColumnarEncodeResult {
 
         let (tpl, vars) = split_template_and_vars(&e.message);
         seqs.push(JsonValue::Int(e.sequence_id as i64));
-        levels.push(JsonValue::Str(e.level.as_str().into()));
+        levels.push(JsonValue::Int(e.level as i64));
         tpl_ids.push(JsonValue::Int(intern(&mut tpl_map, &mut dict_templates, Some(&tpl))));
         tpl_vars.push(JsonValue::Array(vars.into_iter().map(JsonValue::Str).collect()));
         log_ids.push(JsonValue::Int(intern(&mut log_map, &mut dict_loggers, Some(&e.logger))));
@@ -325,35 +325,36 @@ pub fn encode_columnar(events: &[LogEvent]) -> ColumnarEncodeResult {
         props.push(if e.properties.is_empty() {
             JsonValue::Null
         } else {
-            JsonValue::Object(e.properties.clone())
+            JsonValue::Str(JsonValue::Object(e.properties.clone()).to_json_string())
         });
     }
 
     let mut root = BTreeMap::new();
-    root.insert("v".into(), JsonValue::Int(1));
+    root.insert("version".into(), JsonValue::Int(1));
     root.insert("dictTemplates".into(), JsonValue::Array(dict_templates.iter().cloned().map(JsonValue::Str).collect()));
     root.insert("dictLoggers".into(), JsonValue::Array(dict_loggers.into_iter().map(JsonValue::Str).collect()));
     root.insert("dictMachines".into(), JsonValue::Array(dict_machines.into_iter().map(JsonValue::Str).collect()));
     root.insert("dictRuns".into(), JsonValue::Array(dict_runs.into_iter().map(JsonValue::Str).collect()));
     root.insert("dictStages".into(), JsonValue::Array(dict_stages.into_iter().map(JsonValue::Str).collect()));
-    root.insert("baseTs".into(), JsonValue::Int(base_ts));
-    root.insert("deltaTs".into(), JsonValue::Array(delta_ts));
-    root.insert("seqs".into(), JsonValue::Array(seqs));
+    root.insert("baseTimestampMs".into(), JsonValue::Int(base_ts));
+    root.insert("deltaTimestampMs".into(), JsonValue::Array(delta_ts));
+    root.insert("sequenceIds".into(), JsonValue::Array(seqs));
     root.insert("levels".into(), JsonValue::Array(levels));
-    root.insert("tplIds".into(), JsonValue::Array(tpl_ids));
-    root.insert("tplVars".into(), JsonValue::Array(tpl_vars));
-    root.insert("logIds".into(), JsonValue::Array(log_ids));
-    root.insert("macIds".into(), JsonValue::Array(mac_ids));
+    root.insert("templateIds".into(), JsonValue::Array(tpl_ids));
+    root.insert("templateVars".into(), JsonValue::Array(tpl_vars));
+    root.insert("loggerIds".into(), JsonValue::Array(log_ids));
+    root.insert("machineIds".into(), JsonValue::Array(mac_ids));
     root.insert("runIds".into(), JsonValue::Array(run_ids));
-    root.insert("stgIds".into(), JsonValue::Array(stg_ids));
-    root.insert("elapseds".into(), JsonValue::Array(elapseds));
+    root.insert("stageIds".into(), JsonValue::Array(stg_ids));
+    root.insert("elapsedMs".into(), JsonValue::Array(elapseds));
     root.insert("exceptions".into(), JsonValue::Array(exceptions));
-    root.insert("props".into(), JsonValue::Array(props));
+    root.insert("propertiesJson".into(), JsonValue::Array(props));
 
     let json_bytes = JsonValue::Object(root).to_json_string().into_bytes();
-    let mut bytes = Vec::with_capacity(LFCOL_MAGIC.len() + json_bytes.len());
+    let gz_bytes = crate::gzip::gzip_compress(&json_bytes);
+    let mut bytes = Vec::with_capacity(LFCOL_MAGIC.len() + gz_bytes.len());
     bytes.extend_from_slice(LFCOL_MAGIC);
-    bytes.extend_from_slice(&json_bytes);
+    bytes.extend_from_slice(&gz_bytes);
     let ratio = if !bytes.is_empty() && raw_bytes > 0 {
         raw_bytes as f64 / bytes.len() as f64
     } else {
@@ -372,7 +373,15 @@ pub fn decode_columnar(payload: &[u8]) -> Result<Vec<LogEvent>, String> {
     if payload.len() < LFCOL_MAGIC.len() || &payload[..LFCOL_MAGIC.len()] != LFCOL_MAGIC {
         return Err("Invalid .lfcol columnar header.".into());
     }
-    let body = std::str::from_utf8(&payload[LFCOL_MAGIC.len()..]).map_err(|e| e.to_string())?;
+    let inner = &payload[LFCOL_MAGIC.len()..];
+    let decompressed;
+    let body_bytes = if inner.len() >= 2 && inner[0] == 0x1F && inner[1] == 0x8B {
+        decompressed = crate::gzip::gzip_decompress(inner, crate::gzip::DEFAULT_MAX_DECOMPRESSED_BYTES)?;
+        decompressed.as_slice()
+    } else {
+        inner
+    };
+    let body = std::str::from_utf8(body_bytes).map_err(|e| e.to_string())?;
     let root = parse_json(body)?;
 
     let str_dict = |key: &str| -> Vec<String> {
@@ -388,19 +397,62 @@ pub fn decode_columnar(payload: &[u8]) -> Result<Vec<LogEvent>, String> {
     let d_run = str_dict("dictRuns");
     let d_stg = str_dict("dictStages");
 
-    let base_ts = root.get_ci("baseTs").and_then(|v| v.as_i64()).unwrap_or(0);
-    let seqs = root.get_ci("seqs").and_then(|v| v.as_array()).ok_or("Missing seqs")?;
-    let delta_ts = root.get_ci("deltaTs").and_then(|v| v.as_array()).ok_or("Missing deltaTs")?;
+    let base_ts = root
+        .get_ci("baseTimestampMs")
+        .or_else(|| root.get_ci("baseTs"))
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    let seqs = root
+        .get_ci("sequenceIds")
+        .or_else(|| root.get_ci("seqs"))
+        .and_then(|v| v.as_array())
+        .ok_or("Missing seqs")?;
+    let delta_ts = root
+        .get_ci("deltaTimestampMs")
+        .or_else(|| root.get_ci("deltaTs"))
+        .and_then(|v| v.as_array())
+        .ok_or("Missing deltaTs")?;
     let levels = root.get_ci("levels").and_then(|v| v.as_array()).ok_or("Missing levels")?;
-    let tpl_ids = root.get_ci("tplIds").and_then(|v| v.as_array()).ok_or("Missing tplIds")?;
-    let tpl_vars = root.get_ci("tplVars").and_then(|v| v.as_array()).ok_or("Missing tplVars")?;
-    let log_ids = root.get_ci("logIds").and_then(|v| v.as_array()).ok_or("Missing logIds")?;
-    let mac_ids = root.get_ci("macIds").and_then(|v| v.as_array()).ok_or("Missing macIds")?;
-    let run_ids = root.get_ci("runIds").and_then(|v| v.as_array()).ok_or("Missing runIds")?;
-    let stg_ids = root.get_ci("stgIds").and_then(|v| v.as_array()).ok_or("Missing stgIds")?;
-    let elapseds = root.get_ci("elapseds").and_then(|v| v.as_array()).ok_or("Missing elapseds")?;
+    let tpl_ids = root
+        .get_ci("templateIds")
+        .or_else(|| root.get_ci("tplIds"))
+        .and_then(|v| v.as_array())
+        .ok_or("Missing tplIds")?;
+    let tpl_vars = root
+        .get_ci("templateVars")
+        .or_else(|| root.get_ci("tplVars"))
+        .and_then(|v| v.as_array())
+        .ok_or("Missing tplVars")?;
+    let log_ids = root
+        .get_ci("loggerIds")
+        .or_else(|| root.get_ci("logIds"))
+        .and_then(|v| v.as_array())
+        .ok_or("Missing logIds")?;
+    let mac_ids = root
+        .get_ci("machineIds")
+        .or_else(|| root.get_ci("macIds"))
+        .and_then(|v| v.as_array())
+        .ok_or("Missing macIds")?;
+    let run_ids = root
+        .get_ci("runIds")
+        .and_then(|v| v.as_array())
+        .ok_or("Missing runIds")?;
+    let stg_ids = root
+        .get_ci("stageIds")
+        .or_else(|| root.get_ci("stgIds"))
+        .and_then(|v| v.as_array())
+        .ok_or("Missing stgIds")?;
+    let elapseds = root
+        .get_ci("elapsedMs")
+        .or_else(|| root.get_ci("elapseds"))
+        .and_then(|v| v.as_array())
+        .ok_or("Missing elapseds")?;
     let exceptions = root.get_ci("exceptions").and_then(|v| v.as_array()).ok_or("Missing exceptions")?;
-    let props = root.get_ci("props").and_then(|v| v.as_array()).ok_or("Missing props")?;
+    let props = root
+        .get_ci("propertiesJson")
+        .or_else(|| root.get_ci("props"))
+        .and_then(|v| v.as_array())
+        .ok_or("Missing props")?;
 
     let count = seqs.len();
     if delta_ts.len() < count
@@ -448,11 +500,34 @@ pub fn decode_columnar(payload: &[u8]) -> Result<Vec<LogEvent>, String> {
             }
         };
 
+        let lvl = match &levels[i] {
+            JsonValue::Int(n) => match n {
+                0 => LogSeverity::Trace,
+                1 => LogSeverity::Debug,
+                2 => LogSeverity::Info,
+                3 => LogSeverity::Warn,
+                4 => LogSeverity::Error,
+                5 => LogSeverity::Fatal,
+                _ => LogSeverity::Info,
+            },
+            JsonValue::Str(s) => LogSeverity::parse(s).unwrap_or(LogSeverity::Info),
+            _ => LogSeverity::Info,
+        };
+
+        let evt_props = match &props[i] {
+            JsonValue::Object(map) => map.clone(),
+            JsonValue::Str(s) if !s.trim().is_empty() => parse_json(s)
+                .ok()
+                .and_then(|v| v.as_object().cloned())
+                .unwrap_or_default(),
+            _ => BTreeMap::new(),
+        };
+
         out.push(LogEvent {
             sequence_id: seqs[i].as_i64().unwrap_or(0).max(0) as u64,
             timestamp_utc: epoch_ms_to_iso(ts),
             timestamp_epoch_ms: ts,
-            level: levels[i].as_str().and_then(LogSeverity::parse).unwrap_or(LogSeverity::Info),
+            level: lvl,
             message: reconstruct_message(tpl, &vars),
             logger: lookup_checked(log_ids, &d_log)?.unwrap_or_else(|| "Default".into()),
             machine: lookup_checked(mac_ids, &d_mac)?.unwrap_or_else(|| "LOCAL".into()),
@@ -460,7 +535,7 @@ pub fn decode_columnar(payload: &[u8]) -> Result<Vec<LogEvent>, String> {
             stage: lookup_checked(stg_ids, &d_stg)?,
             elapsed_ms: elapseds[i].as_f64(),
             exception: exceptions[i].as_str().map(|s| s.to_string()),
-            properties: props[i].as_object().cloned().unwrap_or_default(),
+            properties: evt_props,
             ..LogEvent::default()
         });
     }
@@ -836,36 +911,106 @@ pub fn load_replay_events(path: &Path) -> Result<Vec<LogEvent>, String> {
         return decode_columnar(&raw);
     }
     if lower.ends_with(".lfpack") || lower.ends_with(".zip") {
-        // Parse ZIP stored entries (LogForge .lfpack uses STORE method=0 with zero dependencies)
-        if let Some(ndjson) = extract_zip_stored_entry(&raw, "events.ndjson") {
-            let text = String::from_utf8_lossy(&ndjson);
-            return Ok(text.lines().flat_map(parse_payload).collect());
-        }
-        return Err("No uncompressed events.ndjson entry found in .lfpack archive.".into());
+        return load_events_from_zip_bytes(&raw);
+    }
+    if lower.ends_with(".gz") {
+        let decomp = crate::gzip::gzip_decompress(&raw, crate::gzip::DEFAULT_MAX_DECOMPRESSED_BYTES)?;
+        let text = String::from_utf8_lossy(&decomp);
+        return Ok(text.lines().flat_map(parse_payload).collect());
     }
     let text = String::from_utf8_lossy(&raw);
     Ok(text.lines().flat_map(parse_payload).collect())
 }
 
-fn extract_zip_stored_entry(zip_bytes: &[u8], target_name: &str) -> Option<Vec<u8>> {
+pub fn load_events_from_zip_bytes(raw: &[u8]) -> Result<Vec<LogEvent>, String> {
+    if let Some(ndjson) = extract_zip_entry(raw, "events.ndjson")? {
+        let text = String::from_utf8_lossy(&ndjson);
+        return Ok(text.lines().flat_map(parse_payload).collect());
+    }
+    Err("No events.ndjson entry found in .lfpack archive.".into())
+}
+
+pub fn extract_zip_entry(zip_bytes: &[u8], target_name: &str) -> Result<Option<Vec<u8>>, String> {
+    // 1. Try Central Directory first (handles bit 3 data descriptors written by .NET ZipArchive)
+    if let Some(eocd_pos) = find_eocd(zip_bytes) {
+        let cd_offset = u32::from_le_bytes(zip_bytes[eocd_pos + 16..eocd_pos + 20].try_into().unwrap()) as usize;
+        let cd_entries = u16::from_le_bytes([zip_bytes[eocd_pos + 10], zip_bytes[eocd_pos + 11]]) as usize;
+        let mut p = cd_offset;
+        for _ in 0..cd_entries {
+            if p + 46 > zip_bytes.len() || &zip_bytes[p..p + 4] != b"PK\x01\x02" {
+                break;
+            }
+            let method = u16::from_le_bytes([zip_bytes[p + 10], zip_bytes[p + 11]]);
+            let comp_sz = u32::from_le_bytes(zip_bytes[p + 20..p + 24].try_into().unwrap()) as usize;
+            let name_len = u16::from_le_bytes([zip_bytes[p + 28], zip_bytes[p + 29]]) as usize;
+            let extra_len = u16::from_le_bytes([zip_bytes[p + 30], zip_bytes[p + 31]]) as usize;
+            let comment_len = u16::from_le_bytes([zip_bytes[p + 32], zip_bytes[p + 33]]) as usize;
+            let local_off = u32::from_le_bytes(zip_bytes[p + 42..p + 46].try_into().unwrap()) as usize;
+            if p + 46 + name_len > zip_bytes.len() {
+                break;
+            }
+            let name = String::from_utf8_lossy(&zip_bytes[p + 46..p + 46 + name_len]);
+            if name.eq_ignore_ascii_case(target_name) {
+                if local_off + 30 > zip_bytes.len() || &zip_bytes[local_off..local_off + 4] != b"PK\x03\x04" {
+                    return Err("Corrupt ZIP local file header.".into());
+                }
+                let l_name_len = u16::from_le_bytes([zip_bytes[local_off + 26], zip_bytes[local_off + 27]]) as usize;
+                let l_extra_len = u16::from_le_bytes([zip_bytes[local_off + 28], zip_bytes[local_off + 29]]) as usize;
+                let data_start = local_off + 30 + l_name_len + l_extra_len;
+                let data_end = data_start.checked_add(comp_sz).ok_or("ZIP entry size overflow.")?;
+                if data_end > zip_bytes.len() {
+                    return Err("Truncated ZIP entry payload.".into());
+                }
+                let slice = &zip_bytes[data_start..data_end];
+                return match method {
+                    0 => Ok(Some(slice.to_vec())),
+                    8 => crate::gzip::deflate_decompress(slice, crate::gzip::DEFAULT_MAX_DECOMPRESSED_BYTES).map(Some),
+                    other => Err(format!("Unsupported ZIP compression method: {other}")),
+                };
+            }
+            p += 46 + name_len + extra_len + comment_len;
+        }
+        return Ok(None);
+    }
+
+    // 2. Fallback linear local header scan
     let mut pos = 0usize;
     while pos + 30 <= zip_bytes.len() {
         if &zip_bytes[pos..pos + 4] != b"PK\x03\x04" {
             break;
         }
         let method = u16::from_le_bytes([zip_bytes[pos + 8], zip_bytes[pos + 9]]);
-        let comp_sz = u32::from_le_bytes(zip_bytes[pos + 18..pos + 22].try_into().ok()?) as usize;
+        let comp_sz = u32::from_le_bytes(zip_bytes[pos + 18..pos + 22].try_into().unwrap()) as usize;
         let name_len = u16::from_le_bytes([zip_bytes[pos + 26], zip_bytes[pos + 27]]) as usize;
         let extra_len = u16::from_le_bytes([zip_bytes[pos + 28], zip_bytes[pos + 29]]) as usize;
         let data_start = pos + 30 + name_len + extra_len;
-        if data_start + comp_sz > zip_bytes.len() {
+        let Some(data_end) = data_start.checked_add(comp_sz) else { break };
+        if data_end > zip_bytes.len() {
             break;
         }
         let name = String::from_utf8_lossy(&zip_bytes[pos + 30..pos + 30 + name_len]);
-        if name.eq_ignore_ascii_case(target_name) && method == 0 {
-            return Some(zip_bytes[data_start..data_start + comp_sz].to_vec());
+        if name.eq_ignore_ascii_case(target_name) {
+            let slice = &zip_bytes[data_start..data_end];
+            return match method {
+                0 => Ok(Some(slice.to_vec())),
+                8 => crate::gzip::deflate_decompress(slice, crate::gzip::DEFAULT_MAX_DECOMPRESSED_BYTES).map(Some),
+                other => Err(format!("Unsupported ZIP compression method: {other}")),
+            };
         }
-        pos = data_start + comp_sz;
+        pos = data_end;
+    }
+    Ok(None)
+}
+
+fn find_eocd(data: &[u8]) -> Option<usize> {
+    if data.len() < 22 {
+        return None;
+    }
+    let min_pos = data.len().saturating_sub(65557);
+    for i in (min_pos..=data.len() - 22).rev() {
+        if &data[i..i + 4] == b"PK\x05\x06" {
+            return Some(i);
+        }
     }
     None
 }

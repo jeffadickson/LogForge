@@ -3,7 +3,7 @@
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -356,30 +356,58 @@ impl NdjsonFileTailer {
         let handle = thread::Builder::new()
             .name("logforge-rs-tail".to_string())
             .spawn(move || {
-                let mut offset: u64 = 0;
-                let mut remainder = String::new();
+                let mut offsets: std::collections::HashMap<PathBuf, u64> = std::collections::HashMap::new();
+                let mut remainders: std::collections::HashMap<PathBuf, String> = std::collections::HashMap::new();
+                let mut gz_lengths: std::collections::HashMap<PathBuf, u64> = std::collections::HashMap::new();
+
                 while !stop_c.load(Ordering::Relaxed) {
-                    if let Ok(meta) = fs::metadata(&path) {
-                        if meta.len() < offset {
-                            offset = 0;
-                            remainder.clear();
-                        }
-                        if meta.len() > offset {
-                            if let Ok(mut f) = File::open(&path) {
-                                if f.seek(SeekFrom::Start(offset)).is_ok() {
-                                    let mut chunk = String::new();
-                                    if f.read_to_string(&mut chunk).is_ok() {
-                                        offset += chunk.len() as u64;
-                                        let combined = format!("{remainder}{chunk}");
-                                        if let Some(last_nl) = combined.rfind('\n') {
-                                            let complete = &combined[..=last_nl];
-                                            remainder = combined[last_nl + 1..].to_string();
-                                            let events = parse_payload(complete);
+                    let targets = resolve_tail_targets(&path);
+                    for target in targets {
+                        let lower = target.to_string_lossy().to_ascii_lowercase();
+                        if lower.ends_with(".gz") {
+                            if let Ok(meta) = fs::metadata(&target) {
+                                let len = meta.len();
+                                let prev = gz_lengths.get(&target).copied().unwrap_or(u64::MAX);
+                                if len > 0 && len != prev {
+                                    gz_lengths.insert(target.clone(), len);
+                                    if let Ok(raw) = fs::read(&target) {
+                                        if let Ok(decomp) = crate::gzip::gzip_decompress(&raw, crate::gzip::DEFAULT_MAX_DECOMPRESSED_BYTES) {
+                                            let text = String::from_utf8_lossy(&decomp);
+                                            let events = parse_payload(&text);
                                             if !events.is_empty() {
                                                 store.append_batch(events);
                                             }
-                                        } else {
-                                            remainder = combined;
+                                        }
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+
+                        if let Ok(meta) = fs::metadata(&target) {
+                            let offset = offsets.entry(target.clone()).or_insert(0);
+                            let remainder = remainders.entry(target.clone()).or_default();
+                            if meta.len() < *offset {
+                                *offset = 0;
+                                remainder.clear();
+                            }
+                            if meta.len() > *offset {
+                                if let Ok(mut f) = File::open(&target) {
+                                    if f.seek(SeekFrom::Start(*offset)).is_ok() {
+                                        let mut chunk = String::new();
+                                        if f.read_to_string(&mut chunk).is_ok() {
+                                            *offset += chunk.len() as u64;
+                                            let combined = format!("{remainder}{chunk}");
+                                            if let Some(last_nl) = combined.rfind('\n') {
+                                                let complete = &combined[..=last_nl];
+                                                *remainder = combined[last_nl + 1..].to_string();
+                                                let events = parse_payload(complete);
+                                                if !events.is_empty() {
+                                                    store.append_batch(events);
+                                                }
+                                            } else {
+                                                *remainder = combined;
+                                            }
                                         }
                                     }
                                 }
@@ -395,6 +423,73 @@ impl NdjsonFileTailer {
             handle: Some(handle),
         })
     }
+}
+
+fn resolve_tail_targets(spec: &Path) -> Vec<PathBuf> {
+    let s = spec.to_string_lossy();
+    if s.contains('*') || s.contains('?') {
+        let dir = spec.parent().unwrap_or_else(|| Path::new("."));
+        let pat = spec.file_name().and_then(|x| x.to_str()).unwrap_or("*").to_ascii_lowercase();
+        let Ok(rd) = fs::read_dir(dir) else { return Vec::new() };
+        let mut out: Vec<PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file()
+                    && p.file_name()
+                        .and_then(|x| x.to_str())
+                        .map(|n| simple_glob_match(&n.to_ascii_lowercase(), &pat))
+                        .unwrap_or(false)
+            })
+            .collect();
+        out.sort();
+        return out;
+    }
+    if spec.is_dir() {
+        let Ok(rd) = fs::read_dir(spec) else { return Vec::new() };
+        let mut out: Vec<PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                if !p.is_file() {
+                    return false;
+                }
+                let n = p.file_name().and_then(|x| x.to_str()).unwrap_or("").to_ascii_lowercase();
+                n.ends_with(".ndjson") || n.ends_with(".log") || n.ends_with(".gz")
+            })
+            .collect();
+        out.sort();
+        return out;
+    }
+    vec![spec.to_path_buf()]
+}
+
+fn simple_glob_match(text: &str, pat: &str) -> bool {
+    let tb = text.as_bytes();
+    let pb = pat.as_bytes();
+    let (mut ti, mut pi) = (0usize, 0usize);
+    let mut star_idx: Option<usize> = None;
+    let mut match_idx = 0usize;
+    while ti < tb.len() {
+        if pi < pb.len() && (pb[pi] == b'?' || pb[pi] == tb[ti]) {
+            ti += 1;
+            pi += 1;
+        } else if pi < pb.len() && pb[pi] == b'*' {
+            star_idx = Some(pi);
+            match_idx = ti;
+            pi += 1;
+        } else if let Some(si) = star_idx {
+            pi = si + 1;
+            match_idx += 1;
+            ti = match_idx;
+        } else {
+            return false;
+        }
+    }
+    while pi < pb.len() && pb[pi] == b'*' {
+        pi += 1;
+    }
+    pi == pb.len()
 }
 
 impl Drop for NdjsonFileTailer {

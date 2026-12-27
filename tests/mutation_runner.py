@@ -132,8 +132,8 @@ MUTANTS: list[Mutant] = [
     Mutant(
         "CPP-06", "cpp", "sdks/cpp/include/logforge.hpp",
         "Bypass file_retention pruning threshold",
-        "if (rotated.size() > retention) {",
-        "if (rotated.size() > retention + 100) {",
+        "if (retention > 0 && rotated.size() > retention) {",
+        "if (retention > 0 && rotated.size() > retention + 100) {",
         "cpp",
     ),
     Mutant(
@@ -322,6 +322,36 @@ MUTANTS: list[Mutant] = [
         "if (exp.has_value() && Log::is_enabled(LogLevel::Error)) {",
         "cpp26",
     ),
+
+    # --- Slice A/B/C: GZip CRC32, WAL Hash Chain, C++ GZip Header ---
+    Mutant(
+        "RS-GZ-01", "rust", "rust/logforge-viewer/src/gzip.rs",
+        "Bypass CRC32 verification check in gzip_decompress",
+        "if actual_crc != expected_crc {",
+        "if false && actual_crc != expected_crc {",
+        "rust_viewer",
+    ),
+    Mutant(
+        "RS-WAL-01", "rust", "rust/logforge-viewer/src/wal.rs",
+        "Bypass SHA-256 hash-chain mismatch check in verify_hash_chain",
+        "if !hash.eq_ignore_ascii_case(&recomputed) {",
+        "if false && !hash.eq_ignore_ascii_case(&recomputed) {",
+        "rust_viewer",
+    ),
+    Mutant(
+        "CS-WAL-01", "dotnet", "src/LogForge.Core/Storage/DiskWalStore.cs",
+        "Bypass SHA-256 hash-chain mismatch check in VerifyHashChain",
+        "if (!string.Equals(storedHash, expected, StringComparison.Ordinal))",
+        "if (false && !string.Equals(storedHash, expected, StringComparison.Ordinal))",
+        "dotnet",
+    ),
+    Mutant(
+        "CPP-GZ-01", "cpp", "sdks/cpp/include/logforge.hpp",
+        "Corrupt RFC 1952 GZip magic byte (0x1F -> 0x00) in gzip_compress_bytes",
+        "const uint8_t hdr[10] = { 0x1F, 0x8B, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF };",
+        "const uint8_t hdr[10] = { 0x00, 0x8B, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF };",
+        "cpp",
+    ),
 ]
 
 
@@ -373,13 +403,13 @@ def _run_suite(suite: str, timeout: int = 120) -> tuple[bool, str]:
         shell = False
     elif suite == "rust_sdk":
         cmd = (
-            f'cmd /c "call "{VCVARS64}" >nul && '
+            f'cmd /c "call "{VCVARS64}" >nul && set PATH=%USERPROFILE%\\.cargo\\bin;%PATH% && '
             f'cargo test --offline --manifest-path sdks\\rust\\logforge\\Cargo.toml --quiet"'
         )
         shell = False
     elif suite == "rust_viewer":
         cmd = (
-            f'cmd /c "call "{VCVARS64}" >nul && '
+            f'cmd /c "call "{VCVARS64}" >nul && set PATH=%USERPROFILE%\\.cargo\\bin;%PATH% && '
             f'cargo test --offline --manifest-path rust\\logforge-viewer\\Cargo.toml --quiet"'
         )
         shell = False
@@ -396,19 +426,31 @@ def _run_suite(suite: str, timeout: int = 120) -> tuple[bool, str]:
         raise ValueError(f"Unknown suite: {suite}")
 
     try:
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             cmd,
             cwd=ROOT,
             env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
-            timeout=timeout,
             shell=shell,
         )
-        return proc.returncode == 0, proc.stdout
-    except subprocess.TimeoutExpired as ex:
-        return False, f"TIMEOUT after {timeout}s: {ex}"
+        out, _ = proc.communicate(timeout=timeout)
+        return proc.returncode == 0, out
+    except subprocess.TimeoutExpired:
+        if os.name == "nt":
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        else:
+            proc.kill()
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            pass
+        return False, f"TIMEOUT after {timeout}s (process tree terminated)"
 
 
 def main() -> int:

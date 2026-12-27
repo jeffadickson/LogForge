@@ -109,6 +109,20 @@ public sealed record StaticLogRecord
     public IReadOnlyList<StaticLogArtifact> Artifacts { get; init; } = Array.Empty<StaticLogArtifact>();
 }
 
+public enum LogRollInterval
+{
+    None = 0,
+    Hourly = 1,
+    Daily = 2
+}
+
+public enum LogWriterPriority
+{
+    Lowest = 0,
+    BelowNormal = 1,
+    Normal = 2
+}
+
 public sealed class LogConfig
 {
     public bool Enabled { get; set; } = true;
@@ -123,10 +137,22 @@ public sealed class LogConfig
     public long MaxFileBytes { get; set; } = 10 * 1024 * 1024;
     public int FileRetentionCount { get; set; } = 5;
     public bool CompressRotatedFiles { get; set; } = false;
+    public LogRollInterval RollInterval { get; set; } = LogRollInterval.None;
+    public int MaxAgeDays { get; set; } = 0;
+    public long MaxTotalBytes { get; set; } = 0;
+    public long CircularMaxBytes { get; set; } = 0;
+    public int CircularSegments { get; set; } = 4;
+    public string FileCompression { get; set; } = "gz";
+    public string? SpoolDirectory { get; set; }
+    public long MaxSpoolBytes { get; set; } = 16 * 1024 * 1024;
+    public bool FlushOnProcessExit { get; set; } = true;
     public string? TcpEndpoint { get; set; }
     public string? UdpEndpoint { get; set; }
     public string? HttpEndpoint { get; set; }
-    public int QueueCapacity { get; set; } = 16384;
+    public int QueueCapacity { get; set; } = 65536;
+    public int FileBufferBytes { get; set; } = 64 * 1024;
+    public int FlushIntervalMs { get; set; } = 250;
+    public LogWriterPriority WriterThreadPriority { get; set; } = LogWriterPriority.BelowNormal;
     public string? FilterSpec { get; set; }
     public bool IncludeCaller { get; set; } = false;
     public bool RedactEnabled { get; set; } = true;

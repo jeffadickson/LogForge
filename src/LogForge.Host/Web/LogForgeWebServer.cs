@@ -913,6 +913,92 @@ public sealed class LogForgeWebServer : IAsyncDisposable
             var res = await IncidentReplayer.ReplayAsync(path, _store, speed).ConfigureAwait(false);
             return Results.Json(res, LogEventSerializer.JsonOptions);
         });
+
+        app.MapPost("/api/import/archive", async (HttpRequest req) =>
+        {
+            const long maxArchiveBytes = 64 * 1024 * 1024;
+            var (tooLarge, bytes) = await ReadBoundedBytesAsync(req, maxArchiveBytes).ConfigureAwait(false);
+            if (tooLarge)
+                return Results.StatusCode(StatusCodes.Status413PayloadTooLarge);
+            if (bytes.Length == 0)
+                return Results.BadRequest(new { error = "empty archive payload" });
+
+            var filename = (req.Query["filename"].ToString() ?? string.Empty).Trim().ToLowerInvariant();
+            int imported = 0;
+            string format = "unknown";
+            try
+            {
+                if (filename.EndsWith(".lfcol") ||
+                    (bytes.Length >= 8 && bytes.AsSpan(0, 8).SequenceEqual("LFCOL1\0\0"u8)))
+                {
+                    var events = ColumnarLogCodec.Decode(bytes);
+                    _store.AppendRange(events);
+                    imported = events.Count;
+                    format = "lfcol";
+                }
+                else if (filename.EndsWith(".lfpack") || filename.EndsWith(".zip") ||
+                         (bytes.Length >= 4 && bytes[0] == 0x50 && bytes[1] == 0x4B && bytes[2] == 0x03 && bytes[3] == 0x04))
+                {
+                    using var ms = new MemoryStream(bytes);
+                    using var zip = new System.IO.Compression.ZipArchive(ms, System.IO.Compression.ZipArchiveMode.Read);
+                    var entry = zip.Entries.FirstOrDefault(e =>
+                        e.FullName.EndsWith(".ndjson", StringComparison.OrdinalIgnoreCase) ||
+                        e.FullName.EndsWith(".log", StringComparison.OrdinalIgnoreCase) ||
+                        e.FullName.EndsWith(".clef", StringComparison.OrdinalIgnoreCase));
+                    if (entry is null)
+                        return Results.BadRequest(new { error = "no log entry found in zip/.lfpack archive" });
+                    using var es = entry.Open();
+                    using var sr = new StreamReader(es, Encoding.UTF8);
+                    var text = await sr.ReadToEndAsync(req.HttpContext.RequestAborted).ConfigureAwait(false);
+                    if (LogEventSerializer.TryParsePayload(text, out var events))
+                    {
+                        _store.AppendRange(events);
+                        imported = events.Count;
+                    }
+                    format = "lfpack";
+                }
+                else if (filename.EndsWith(".gz") ||
+                         (bytes.Length >= 2 && bytes[0] == 0x1F && bytes[1] == 0x8B))
+                {
+                    using var ms = new MemoryStream(bytes);
+                    using var gz = new System.IO.Compression.GZipStream(ms, System.IO.Compression.CompressionMode.Decompress);
+                    using var bounded = new MemoryStream();
+                    var buf = new byte[8192];
+                    long total = 0;
+                    int read;
+                    while ((read = await gz.ReadAsync(buf, req.HttpContext.RequestAborted).ConfigureAwait(false)) > 0)
+                    {
+                        total += read;
+                        if (total > maxArchiveBytes)
+                            return Results.StatusCode(StatusCodes.Status413PayloadTooLarge);
+                        bounded.Write(buf, 0, read);
+                    }
+                    var text = Encoding.UTF8.GetString(bounded.ToArray());
+                    if (LogEventSerializer.TryParsePayload(text, out var events))
+                    {
+                        _store.AppendRange(events);
+                        imported = events.Count;
+                    }
+                    format = "gzip";
+                }
+                else
+                {
+                    var text = Encoding.UTF8.GetString(bytes);
+                    if (LogEventSerializer.TryParsePayload(text, out var events))
+                    {
+                        _store.AppendRange(events);
+                        imported = events.Count;
+                    }
+                    format = "text";
+                }
+
+                return Results.Json(new { imported, format }, LogEventSerializer.JsonOptions);
+            }
+            catch (Exception ex)
+            {
+                return Results.BadRequest(new { error = ex.Message });
+            }
+        });
     }
 
     private static async Task<(bool TooLarge, byte[] Bytes)> ReadBoundedBytesAsync(HttpRequest req, long maxBytes)

@@ -412,16 +412,132 @@ static void run_unit_tests() {
 
     logforge::Log::clear_sinks();
 
+    // Slice C: GZip rotation, max_total_bytes pruning, offline TCP spool, and exit flush hook
+    {
+        auto gz_dir = std::filesystem::temp_directory_path() / "logforge_cpp_gz_test";
+        auto spool_dir = gz_dir / "spool";
+        std::filesystem::remove_all(gz_dir, ec);
+        std::filesystem::create_directories(gz_dir, ec);
+        auto gz_log = (gz_dir / "app.ndjson").string();
+
+        logforge::LogConfig gcfg;
+        gcfg.application = "CppGzTest";
+        gcfg.file_path = gz_log;
+        gcfg.max_file_bytes = 160;
+        gcfg.file_retention = 20;
+        gcfg.compress_rotated_files = true;
+        gcfg.roll_interval = logforge::RollInterval::Hourly;
+        gcfg.max_total_bytes = 600;
+        gcfg.spool_dir = spool_dir.string();
+        gcfg.tcp_endpoint = "127.0.0.1:1";
+        gcfg.flush_on_exit = true;
+        logforge::Log::clear_sinks();
+        logforge::Log::configure(gcfg);
+        for (int i = 0; i < 10; ++i) {
+            logforge::Log::info("cpp-gz-" + std::to_string(i) + "-" + std::string(120, 'X'));
+        }
+        logforge::Log::flush();
+        logforge::Log::shutdown();
+
+        size_t gz_count = 0;
+        uint64_t total_gz = 0;
+        for (const auto& entry : std::filesystem::directory_iterator(gz_dir, ec)) {
+            auto ename = entry.path().filename().string();
+            if (ename.size() > 7 && ename.substr(ename.size() - 7) == ".bak.gz") {
+                std::ifstream ifs(entry.path(), std::ios::binary);
+                std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+                assert(bytes.size() >= 18 && bytes[0] == 0x1F && bytes[1] == 0x8B && bytes[2] == 0x08);
+                total_gz += bytes.size();
+                ++gz_count;
+            }
+        }
+        assert(gz_count >= 1);
+        assert(total_gz <= 600);
+        auto spool_file = spool_dir / "logforge-spool-tcp.ndjson";
+        assert(std::filesystem::exists(spool_file, ec));
+
+        // Verify crc32 + gzip_compress_bytes helper directly
+        std::string sample = "LogForge RFC1951/1952 test payload! LogForge RFC1951/1952 test payload!";
+        std::vector<uint8_t> sbytes(sample.begin(), sample.end());
+        auto compressed = logforge::detail::gzip_compress_bytes(sbytes);
+        assert(compressed.size() >= 18 && compressed[0] == 0x1F && compressed[1] == 0x8B && compressed[2] == 0x08);
+        assert(compressed.size() < sbytes.size() + 18);
+
+        std::filesystem::remove_all(gz_dir, ec);
+    }
+
+    // Circular size-limited logs + low-priority buffered async writer
+    {
+        auto circ_dir = std::filesystem::temp_directory_path() / "logforge_cpp_circ_test";
+        std::filesystem::remove_all(circ_dir, ec);
+        std::filesystem::create_directories(circ_dir, ec);
+        auto circ_log = (circ_dir / "circ.ndjson").string();
+
+        logforge::LogConfig ccfg;
+        ccfg.application = "CppCirc";
+        ccfg.file_path = circ_log;
+        ccfg.circular_max_bytes = 4096;
+        ccfg.circular_segments = 4;
+        ccfg.queue_capacity = 1024;
+        ccfg.file_buffer_bytes = 64 * 1024;
+        ccfg.flush_interval_ms = 200;
+        ccfg.writer_priority = logforge::WriterPriority::Lowest;
+        logforge::Log::clear_sinks();
+        logforge::Log::configure(ccfg);
+        for (int i = 0; i < 60; ++i) {
+            logforge::Log::info("cpp-circ-" + std::to_string(i) + "-" + std::string(220, 'C'));
+        }
+        assert(logforge::Log::flush(std::chrono::milliseconds(5000)));
+        logforge::Log::shutdown();
+
+        size_t file_count = 0;
+        uint64_t total_bytes = 0;
+        for (const auto& entry : std::filesystem::directory_iterator(circ_dir, ec)) {
+            auto ename = entry.path().filename().string();
+            if (ename.rfind("circ.ndjson", 0) == 0) {
+                ++file_count;
+                total_bytes += std::filesystem::file_size(entry.path(), ec);
+            }
+        }
+        assert(file_count >= 2 && file_count <= 4);
+        assert(total_bytes <= 4096 + 1024);
+        std::ifstream active_ifs(circ_log);
+        std::string active_txt((std::istreambuf_iterator<char>(active_ifs)), std::istreambuf_iterator<char>());
+        assert(active_txt.find("cpp-circ-59-") != std::string::npos);
+        std::filesystem::remove_all(circ_dir, ec);
+    }
+
     std::cout << "PASS: All C++20 LogForge static logger tests passed.\n";
 }
 
 int main(int argc, char** argv) {
-    // Also supports --tcp host:port [--screenshot path] for cross-language E2E runs.
+    // Also supports --tcp host:port [--screenshot path] and --emit-gz-dir <dir> for cross-language E2E runs.
     std::string tcp_ep;
     std::string shot = "cpp-demo.png";
+    std::string emit_gz_dir;
     for (int i = 1; i + 1 < argc; ++i) {
         if (std::string(argv[i]) == "--tcp") tcp_ep = argv[i + 1];
         else if (std::string(argv[i]) == "--screenshot") shot = argv[i + 1];
+        else if (std::string(argv[i]) == "--emit-gz-dir") emit_gz_dir = argv[i + 1];
+    }
+
+    if (!emit_gz_dir.empty()) {
+        std::error_code ec;
+        std::filesystem::create_directories(emit_gz_dir, ec);
+        auto log_path = (std::filesystem::path(emit_gz_dir) / "cpp_interop.ndjson").string();
+        logforge::LogConfig cfg;
+        cfg.application = "CppInterop";
+        cfg.file_path = log_path;
+        cfg.max_file_bytes = 120;
+        cfg.file_retention = 5;
+        cfg.compress_rotated_files = true;
+        logforge::Log::configure(cfg);
+        for (int i = 0; i < 6; ++i) {
+            logforge::Log::info("cpp-interop-gz-" + std::to_string(i) + "-" + std::string(90, 'Z'));
+        }
+        logforge::Log::flush();
+        logforge::Log::shutdown();
+        return 0;
     }
 
     if (!tcp_ep.empty()) {

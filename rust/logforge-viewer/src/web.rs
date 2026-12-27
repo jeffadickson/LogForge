@@ -1045,6 +1045,44 @@ fn handle_http_conn(
                 };
                 write_json_ext(&mut writer, 200, "OK", &trig.to_json_value(), &cors_hdr, want_close);
             }
+            ("POST", "/api/import/archive") => {
+                let filename = query
+                    .get("filename")
+                    .map(|s| s.to_ascii_lowercase())
+                    .unwrap_or_default();
+                let res: Result<(Vec<crate::model::LogEvent>, &'static str), String> =
+                    if body_bytes.len() >= 8 && &body_bytes[..8] == b"LFCOL1\0\0" {
+                        crate::v3_engines::decode_columnar(&body_bytes).map(|ev| (ev, "lfcol"))
+                    } else if body_bytes.len() >= 4 && &body_bytes[..4] == b"PK\x03\x04" {
+                        crate::v3_engines::load_events_from_zip_bytes(&body_bytes).map(|ev| (ev, "lfpack/zip"))
+                    } else if body_bytes.len() >= 2 && body_bytes[0] == 0x1F && body_bytes[1] == 0x8B {
+                        crate::gzip::gzip_decompress(&body_bytes, crate::gzip::DEFAULT_MAX_DECOMPRESSED_BYTES)
+                            .map(|raw| {
+                                let txt = String::from_utf8_lossy(&raw);
+                                (txt.lines().flat_map(parse_payload).collect(), "gzip")
+                            })
+                    } else if filename.ends_with(".lfcol") {
+                        crate::v3_engines::decode_columnar(&body_bytes).map(|ev| (ev, "lfcol"))
+                    } else if filename.ends_with(".lfpack") || filename.ends_with(".zip") {
+                        crate::v3_engines::load_events_from_zip_bytes(&body_bytes).map(|ev| (ev, "lfpack/zip"))
+                    } else {
+                        let txt = String::from_utf8_lossy(&body_bytes);
+                        Ok((txt.lines().flat_map(parse_payload).collect(), "text"))
+                    };
+                match res {
+                    Ok((events, fmt)) => {
+                        let count = events.len();
+                        if count > 0 {
+                            store.append_batch(events);
+                        }
+                        let mut o = BTreeMap::new();
+                        o.insert("imported".into(), JsonValue::Int(count as i64));
+                        o.insert("format".into(), JsonValue::Str(fmt.into()));
+                        write_json_ext(&mut writer, 200, "OK", &JsonValue::Object(o), &cors_hdr, want_close);
+                    }
+                    Err(e) => write_error_ext(&mut writer, 400, "Bad Request", &e, &cors_hdr, want_close),
+                }
+            }
             ("POST", "/api/replay") => {
                 let parsed = parse_json(&body_str).ok();
                 let path_str = parsed
