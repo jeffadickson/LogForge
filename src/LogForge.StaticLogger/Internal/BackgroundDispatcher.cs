@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using System.IO.Compression;
 using System.Net;
 using System.Net.Http;
@@ -7,10 +8,39 @@ using System.Threading.Channels;
 
 namespace LogForge.StaticLogger.Internal;
 
-internal readonly record struct DispatcherItem(string Ndjson, string? Pretty, ConsoleColor? Color, ManualResetEventSlim? FlushSignal = null);
+/// <summary>
+/// What a logging call leaves for the writer thread, which completes it and turns it into text. Nothing in it changes
+/// after the call. <see cref="Done"/> is set for a record that was already completed in the caller.
+/// </summary>
+internal sealed record PendingRecord(
+    LogConfig Config,
+    DateTimeOffset TimestampUtc,
+    StaticLogLevel Level,
+    string Logger,
+    string Message,
+    string? Exception,
+    string? RunId,
+    string? Stage,
+    double? ElapsedMs,
+    int ThreadId,
+    KeyValuePair<string, object?>[] Globals,
+    ImmutableStack<IReadOnlyDictionary<string, object?>>? Scopes,
+    LogField[] Fields,
+    IReadOnlyList<StaticLogArtifact>? Artifacts)
+{
+    public StaticLogRecord? Done { get; }
+
+    public PendingRecord(StaticLogRecord done)
+        : this(null!, done.TimestampUtc, done.Level, done.Logger, done.Message, null, null, null, null, done.ThreadId, [], null, [], null) =>
+        Done = done;
+}
+
+internal readonly record struct DispatcherItem(PendingRecord? Record, ManualResetEventSlim? FlushSignal = null);
 
 internal sealed class BackgroundDispatcher : IDisposable
 {
+    private const int CollectMs = 10;
+
     private readonly LogConfig _config;
     private readonly Channel<DispatcherItem> _channel;
     private readonly CancellationTokenSource _cts = new();
@@ -27,6 +57,9 @@ internal sealed class BackgroundDispatcher : IDisposable
     private bool _fileDirty;
     private long _lastFlushTicks;
     private int _disposed;
+    private readonly Lock _priorityGate = new();
+    private int _waitingFlushes;
+    private readonly ManualResetEventSlim _hurry = new(false);
 
     private TcpClient? _tcpClient;
     private StreamWriter? _tcpWriter;
@@ -84,27 +117,52 @@ internal sealed class BackgroundDispatcher : IDisposable
         _ => ThreadPriority.BelowNormal
     };
 
-    public bool Enqueue(string ndjsonLine, string? prettyLine = null, ConsoleColor? color = null) =>
-        _channel.Writer.TryWrite(new DispatcherItem(ndjsonLine, prettyLine, color));
+    /// <summary>Hands a record to the writer thread. Nothing in it may change afterwards.</summary>
+    public bool Enqueue(PendingRecord record)
+    {
+        bool taken = _channel.Writer.TryWrite(new DispatcherItem(record));
+        if (record.Level >= StaticLogLevel.Error && !_hurry.IsSet) _hurry.Set();
+        return taken;
+    }
 
     public bool Flush(TimeSpan? timeout = null)
     {
         using var signal = new ManualResetEventSlim(false);
         var waitTime = timeout ?? TimeSpan.FromSeconds(5);
-        var sentinel = new DispatcherItem(string.Empty, null, null, signal);
-        if (!_channel.Writer.TryWrite(sentinel))
+        ChangeWaitingFlushes(+1);
+        try
         {
-            // Channel completed (shutting down); wait for worker to exit and flush.
-            return _worker.Join(waitTime);
+            if (!_channel.Writer.TryWrite(new DispatcherItem(null, signal)))
+            {
+                // Channel completed (shutting down); wait for worker to exit and flush.
+                return _worker.Join(waitTime);
+            }
+            _hurry.Set();
+            return signal.Wait(waitTime);
         }
-        return signal.Wait(waitTime);
+        finally
+        {
+            ChangeWaitingFlushes(-1);
+        }
+    }
+
+    // While a call waits for the writer, a busy system must not starve it.
+    private void ChangeWaitingFlushes(int delta)
+    {
+        lock (_priorityGate)
+        {
+            _waitingFlushes += delta;
+            if (Volatile.Read(ref _disposed) != 0) return;
+            try { _worker.Priority = _waitingFlushes > 0 ? ThreadPriority.Normal : WorkerThreadPriority; }
+            catch (ThreadStateException) { }
+        }
     }
 
     private void WorkerEntry()
     {
         try
         {
-            ProcessAsync(_cts.Token).GetAwaiter().GetResult();
+            Process(_cts.Token);
         }
         catch (OperationCanceledException)
         {
@@ -116,48 +174,33 @@ internal sealed class BackgroundDispatcher : IDisposable
         }
     }
 
-    private async Task ProcessAsync(CancellationToken ct)
+    // Blocks instead of awaiting: a continuation would leave this thread, and its priority, for the thread pool.
+    private void Process(CancellationToken ct)
     {
         int flushIntervalMs = Math.Max(10, _config.FlushIntervalMs);
         while (!ct.IsCancellationRequested)
         {
-            bool hasItem = false;
-            try
+            if (!_channel.Reader.TryRead(out var item))
             {
-                if (_channel.Reader.TryRead(out var first))
-                {
-                    await HandleItemAsync(first, ct).ConfigureAwait(false);
-                    hasItem = true;
-                }
-                else
-                {
-                    // Flush buffered writes when idle before blocking.
-                    FlushFileWriterIfNeeded(force: true);
-                    if (!await _channel.Reader.WaitToReadAsync(ct).ConfigureAwait(false))
-                        break;
-                    continue;
-                }
-            }
-            catch (OperationCanceledException)
-            {
-                break;
+                // Flush buffered writes when idle before blocking.
+                FlushFileWriterIfNeeded(force: true);
+                if (!_channel.Reader.WaitToReadAsync(ct).AsTask().GetAwaiter().GetResult())
+                    break;
+                // Collect what follows, so that a burst doesn't wake this thread for every record.
+                _hurry.Wait(CollectMs, ct);
+                _hurry.Reset();
+                continue;
             }
 
             // Batch-drain queued items to amortize disk/network syscalls.
-            if (hasItem)
+            int batch = 0;
+            do
             {
-                int batch = 0;
-                while (batch < 1024 && _channel.Reader.TryRead(out var next))
-                {
-                    await HandleItemAsync(next, ct).ConfigureAwait(false);
-                    batch++;
-                    if (Environment.TickCount64 - _lastFlushTicks >= flushIntervalMs)
-                    {
-                        FlushFileWriterIfNeeded(force: true);
-                    }
-                }
-                FlushFileWriterIfNeeded(force: Environment.TickCount64 - _lastFlushTicks >= flushIntervalMs || _channel.Reader.Count == 0);
+                HandleItemAsync(item, ct).GetAwaiter().GetResult();
+                if (Environment.TickCount64 - _lastFlushTicks >= flushIntervalMs)
+                    FlushFileWriterIfNeeded(force: true);
             }
+            while (++batch <= 1024 && _channel.Reader.TryRead(out item));
         }
     }
 
@@ -170,50 +213,65 @@ internal sealed class BackgroundDispatcher : IDisposable
             return;
         }
 
+        StaticLogRecord record;
+        string ndjson;
+        try
+        {
+            record = item.Record!.Done ?? Log.Complete(item.Record, []);
+            ndjson = Utf8FastJsonWriter.SerializeToNdjsonLine(record);
+        }
+        catch
+        {
+            // A value that can't be written costs its own record, not the writer thread.
+            Interlocked.Increment(ref _droppedCount);
+            return;
+        }
+
         if (_config.ConsoleEnabled)
         {
-            if (_config.ConsolePretty && item.Pretty is not null)
+            if (_config.ConsolePretty)
             {
-                if (_config.ConsoleColorize && item.Color.HasValue)
+                string pretty = FormatPretty(record);
+                if (_config.ConsoleColorize)
                 {
                     try
                     {
                         var prev = Console.ForegroundColor;
-                        Console.ForegroundColor = item.Color.Value;
-                        Console.Out.WriteLine(item.Pretty);
+                        Console.ForegroundColor = LevelToConsoleColor(record);
+                        Console.Out.WriteLine(pretty);
                         Console.ForegroundColor = prev;
                     }
                     catch
                     {
-                        Console.Out.WriteLine(item.Pretty);
+                        Console.Out.WriteLine(pretty);
                     }
                 }
                 else
                 {
-                    Console.Out.WriteLine(item.Pretty);
+                    Console.Out.WriteLine(pretty);
                 }
             }
             else
             {
-                Console.Out.WriteLine(item.Ndjson);
+                Console.Out.WriteLine(ndjson);
             }
         }
 
         if (!string.IsNullOrWhiteSpace(_config.FilePath))
         {
-            WriteToFile(item.Ndjson);
+            WriteToFile(ndjson);
         }
 
         if (!string.IsNullOrWhiteSpace(_config.TcpEndpoint))
         {
-            await WriteToTcpAsync(item.Ndjson, ct).ConfigureAwait(false);
+            await WriteToTcpAsync(ndjson, ct).ConfigureAwait(false);
         }
 
         if (_udpClient is not null && _udpEndPoint is not null)
         {
             try
             {
-                var bytes = Encoding.UTF8.GetBytes(item.Ndjson + "\n");
+                var bytes = Encoding.UTF8.GetBytes(ndjson + "\n");
                 await _udpClient.SendAsync(bytes, bytes.Length, _udpEndPoint).ConfigureAwait(false);
             }
             catch
@@ -226,7 +284,7 @@ internal sealed class BackgroundDispatcher : IDisposable
             bool sent = false;
             try
             {
-                using var content = new StringContent(item.Ndjson + "\n", Encoding.UTF8, "application/x-ndjson");
+                using var content = new StringContent(ndjson + "\n", Encoding.UTF8, "application/x-ndjson");
                 using var resp = await _httpClient.PostAsync(_config.HttpEndpoint, content, ct).ConfigureAwait(false);
                 sent = resp.IsSuccessStatusCode;
             }
@@ -237,8 +295,32 @@ internal sealed class BackgroundDispatcher : IDisposable
             if (sent)
                 await DrainSpoolToHttpAsync(ct).ConfigureAwait(false);
             else
-                EnqueueSpool("http", item.Ndjson);
+                EnqueueSpool("http", ndjson);
         }
+    }
+
+    private static string FormatPretty(StaticLogRecord r)
+    {
+        string lbl = r.Properties.TryGetValue("LogSubLevel", out var sub) && string.Equals(Convert.ToString(sub), "Success", StringComparison.OrdinalIgnoreCase)
+            ? "SUCCESS"
+            : r.Level.ToString().ToUpperInvariant();
+        return $"{r.TimestampUtc:HH:mm:ss.fff} | {lbl,-7} | {r.Logger} - {r.Message}";
+    }
+
+    private static ConsoleColor LevelToConsoleColor(StaticLogRecord r)
+    {
+        if (r.Properties.TryGetValue("LogSubLevel", out var sub) && string.Equals(Convert.ToString(sub), "Success", StringComparison.OrdinalIgnoreCase))
+            return ConsoleColor.Green;
+        return r.Level switch
+        {
+            StaticLogLevel.Trace => ConsoleColor.DarkGray,
+            StaticLogLevel.Debug => ConsoleColor.Cyan,
+            StaticLogLevel.Info => ConsoleColor.Green,
+            StaticLogLevel.Warn => ConsoleColor.Yellow,
+            StaticLogLevel.Error => ConsoleColor.Red,
+            StaticLogLevel.Fatal => ConsoleColor.Magenta,
+            _ => ConsoleColor.Gray
+        };
     }
 
     private (long MaxFileBytes, int RetentionCount, long MaxTotalBytes) EffectiveFileLimits()
@@ -581,12 +663,22 @@ internal sealed class BackgroundDispatcher : IDisposable
         // Boost priority temporarily so a busy system cannot starve final log draining on exit.
         try { _worker.Priority = ThreadPriority.Normal; } catch { }
         _channel.Writer.TryComplete();
+        _hurry.Set();
         try
         {
-            if (!_worker.Join(TimeSpan.FromSeconds(3)))
+            // The buffer can hold more than three seconds of work: go on while it shrinks, up to 30 seconds.
+            long giveUpAt = Environment.TickCount64 + 30_000;
+            int left = int.MaxValue;
+            while (!_worker.Join(TimeSpan.FromSeconds(3)))
             {
-                _cts.Cancel();
-                _worker.Join(TimeSpan.FromSeconds(1));
+                int now = _channel.Reader.Count;
+                if (now >= left || Environment.TickCount64 >= giveUpAt)
+                {
+                    _cts.Cancel();
+                    _worker.Join(TimeSpan.FromSeconds(1));
+                    break;
+                }
+                left = now;
             }
         }
         catch { }

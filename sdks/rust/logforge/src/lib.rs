@@ -9,7 +9,7 @@ use std::io::{BufWriter, Write};
 use std::net::{TcpStream, UdpSocket};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
@@ -169,18 +169,38 @@ impl WriterPriority {
 }
 
 #[cfg(windows)]
-fn set_current_thread_priority(priority: WriterPriority) {
-    extern "system" {
-        fn GetCurrentThread() -> *mut std::ffi::c_void;
-        fn SetThreadPriority(h_thread: *mut std::ffi::c_void, n_priority: i32) -> i32;
+extern "system" {
+    fn GetCurrentThread() -> *mut std::ffi::c_void;
+    fn SetThreadPriority(h_thread: *mut std::ffi::c_void, n_priority: i32) -> i32;
+}
+
+#[cfg(windows)]
+fn windows_priority(priority: WriterPriority) -> i32 {
+    match priority {
+        WriterPriority::Lowest => -2,      // THREAD_PRIORITY_LOWEST
+        WriterPriority::BelowNormal => -1, // THREAD_PRIORITY_BELOW_NORMAL
+        WriterPriority::Normal => 0,       // THREAD_PRIORITY_NORMAL
     }
-    let level = match priority {
-        WriterPriority::Lowest => -2,       // THREAD_PRIORITY_LOWEST
-        WriterPriority::BelowNormal => -1,  // THREAD_PRIORITY_BELOW_NORMAL
-        WriterPriority::Normal => 0,        // THREAD_PRIORITY_NORMAL
-    };
+}
+
+/// Changes the priority of another thread. Only Windows lets an ordinary user raise it again.
+#[cfg(windows)]
+fn set_thread_priority(handle: Option<&JoinHandle<()>>, priority: WriterPriority) {
+    use std::os::windows::io::AsRawHandle;
+    if let Some(h) = handle {
+        unsafe {
+            let _ = SetThreadPriority(h.as_raw_handle() as *mut std::ffi::c_void, windows_priority(priority));
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn set_thread_priority(_handle: Option<&JoinHandle<()>>, _priority: WriterPriority) {}
+
+#[cfg(windows)]
+fn set_current_thread_priority(priority: WriterPriority) {
     unsafe {
-        let _ = SetThreadPriority(GetCurrentThread(), level);
+        let _ = SetThreadPriority(GetCurrentThread(), windows_priority(priority));
     }
 }
 
@@ -275,7 +295,7 @@ impl Default for LogConfig {
             tcp_endpoint: None,
             udp_endpoint: None,
             http_endpoint: None,
-            queue_capacity: 65536,
+            queue_capacity: 1_048_576,
             file_buffer_bytes: 64 * 1024,
             flush_interval_ms: 250,
             writer_priority: WriterPriority::Lowest,
@@ -308,22 +328,95 @@ struct SinkEntry {
     callback: SinkFn,
 }
 
+/// How long the worker collects records after the first one.
+const COLLECT: Duration = Duration::from_millis(10);
+
+struct PendingRecord {
+    logged_at: SystemTime,
+    level: LogLevel,
+    logger: Option<String>,
+    message: String,
+    exception: Option<String>,
+    run_id: Option<String>,
+    stage: Option<String>,
+    elapsed_ms: Option<f64>,
+    artifacts: Vec<LogArtifact>,
+    globals: Arc<BTreeMap<String, LogValue>>,
+    fields: Vec<(String, LogValue)>,
+}
+
+impl PendingRecord {
+    /// Joins the properties and resolves run and stage. Runs in the worker or in the caller.
+    fn complete(self, cfg: &LogConfig) -> LogRecord {
+        let mut props = (*self.globals).clone();
+        props.extend(self.fields);
+        let run_id = match props.get("RunId").or_else(|| props.get("runId")) {
+            Some(LogValue::Text(s)) => Some(s.clone()),
+            _ => self.run_id,
+        };
+        let stage = self.stage.or_else(|| match props.get("Stage").or_else(|| props.get("stage")) {
+            Some(LogValue::Text(s)) => Some(s.clone()),
+            _ => None,
+        });
+        LogRecord {
+            timestamp_utc: iso_utc(self.logged_at),
+            level: self.level,
+            logger: self.logger.unwrap_or_else(|| cfg.application.clone()),
+            message: self.message,
+            exception: self.exception,
+            run_id,
+            machine: cfg.machine.clone(),
+            application: cfg.application.clone(),
+            process_id: std::process::id(),
+            thread_id: String::new(),
+            stage,
+            elapsed_ms: self.elapsed_ms,
+            properties: props,
+            artifacts: self.artifacts,
+        }
+    }
+}
+
 enum WorkerMsg {
-    Line { json: String, pretty: Option<String> },
+    /// What a call leaves for the worker, which completes it and turns it into text.
+    Pending(Box<PendingRecord>),
+    /// A record that a sink, a patcher or the backtrace buffer needed complete in the caller.
+    Record(Box<LogRecord>),
     Flush(SyncSender<()>),
     Shutdown,
 }
 
+impl WorkerMsg {
+    fn level(&self) -> Option<LogLevel> {
+        match self {
+            WorkerMsg::Pending(p) => Some(p.level),
+            WorkerMsg::Record(r) => Some(r.level),
+            _ => None,
+        }
+    }
+}
+
 struct Dispatcher {
-    tx: SyncSender<WorkerMsg>,
+    tx: mpsc::Sender<WorkerMsg>,
     handle: Option<JoinHandle<()>>,
+    capacity: usize,
+    queued: Arc<AtomicUsize>,
+    waiting: Arc<AtomicUsize>,
+    priority: WriterPriority,
     dropped_count: Arc<AtomicU64>,
     shutdown_flag: Arc<AtomicBool>,
 }
 
 impl Dispatcher {
     fn start(cfg: LogConfig) -> Self {
-        let (tx, rx) = mpsc::sync_channel::<WorkerMsg>(cfg.queue_capacity.max(64));
+        // Counts its records itself, because a bounded channel takes the memory for all of them at once.
+        let (tx, rx) = mpsc::channel::<WorkerMsg>();
+        let capacity = cfg.queue_capacity.max(64);
+        let priority = cfg.writer_priority;
+        let queued = Arc::new(AtomicUsize::new(0));
+        let queued_bg = Arc::clone(&queued);
+        let waiting = Arc::new(AtomicUsize::new(0));
+        let waiting_bg = Arc::clone(&waiting);
         let dropped_count = Arc::new(AtomicU64::new(0));
         let shutdown_flag = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&shutdown_flag);
@@ -332,6 +425,9 @@ impl Dispatcher {
             .name("logforge-rust-dispatcher".to_string())
             .spawn(move || {
                 set_current_thread_priority(cfg.writer_priority);
+                if waiting_bg.load(Ordering::SeqCst) > 0 {
+                    set_current_thread_priority(WriterPriority::Normal);
+                }
                 let mut tcp_stream: Option<TcpStream> = None;
                 let mut file_writer: Option<BufWriter<File>> = None;
                 let mut file_dirty = false;
@@ -358,7 +454,19 @@ impl Dispatcher {
                                   rotate_seq: &mut u64|
                  -> bool {
                     match msg {
-                        WorkerMsg::Line { json, pretty } => {
+                        msg @ (WorkerMsg::Pending(_) | WorkerMsg::Record(_)) => {
+                            queued_bg.fetch_sub(1, Ordering::Relaxed);
+                            let record = match msg {
+                                WorkerMsg::Pending(p) => {
+                                    let mut record = p.complete(&cfg);
+                                    redact_record(&mut record, &cfg);
+                                    record
+                                }
+                                WorkerMsg::Record(record) => *record,
+                                _ => unreachable!(),
+                            };
+                            let json = serialize_record(&record);
+                            let pretty = cfg.console_pretty.then(|| format_pretty_record(&record, cfg.console_colorize));
                             dispatch_line(
                                 &cfg,
                                 &json,
@@ -390,7 +498,16 @@ impl Dispatcher {
                 };
 
                 'outer: loop {
-                    match rx.recv_timeout(flush_interval) {
+                    // Collect what follows a first record, so that a burst doesn't wake this thread for each one.
+                    let next = match rx.try_recv() {
+                        Ok(msg) => Ok(msg),
+                        Err(_) => rx.recv_timeout(flush_interval).inspect(|msg| {
+                            if msg.level().is_some_and(|level| level < LogLevel::Error) {
+                                thread::park_timeout(COLLECT);
+                            }
+                        }),
+                    };
+                    match next {
                         Ok(msg) => {
                             if !handle_one(
                                 msg,
@@ -480,12 +597,27 @@ impl Dispatcher {
             })
             .ok();
 
-        Self { tx, handle, dropped_count, shutdown_flag }
+        Self { tx, handle, capacity, queued, waiting, priority, dropped_count, shutdown_flag }
     }
 
-    fn enqueue(&self, json: String, pretty: Option<String>) {
-        if let Err(mpsc::TrySendError::Full(_)) = self.tx.try_send(WorkerMsg::Line { json, pretty }) {
+    fn enqueue(&self, msg: WorkerMsg) {
+        if self.queued.load(Ordering::Relaxed) >= self.capacity {
             self.dropped_count.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let urgent = msg.level() >= Some(LogLevel::Error);
+        self.queued.fetch_add(1, Ordering::Relaxed);
+        if self.tx.send(msg).is_err() {
+            self.queued.fetch_sub(1, Ordering::Relaxed);
+        }
+        if urgent {
+            self.wake();
+        }
+    }
+
+    fn wake(&self) {
+        if let Some(ref h) = self.handle {
+            h.thread().unpark();
         }
     }
 
@@ -495,15 +627,24 @@ impl Dispatcher {
 
     fn flush(&self, timeout: Duration) -> bool {
         let (ack_tx, ack_rx) = mpsc::sync_channel(1);
-        if self.tx.send(WorkerMsg::Flush(ack_tx)).is_err() {
-            return false;
+        // While a call waits for the writer, a busy system must not starve it.
+        self.waiting.fetch_add(1, Ordering::SeqCst);
+        set_thread_priority(self.handle.as_ref(), WriterPriority::Normal);
+        let done = self.tx.send(WorkerMsg::Flush(ack_tx)).is_ok() && {
+            self.wake();
+            ack_rx.recv_timeout(timeout).is_ok()
+        };
+        if self.waiting.fetch_sub(1, Ordering::SeqCst) == 1 {
+            set_thread_priority(self.handle.as_ref(), self.priority);
         }
-        ack_rx.recv_timeout(timeout).is_ok()
+        done
     }
 
     fn shutdown(mut self) {
         self.shutdown_flag.store(true, Ordering::Release);
-        let _ = self.tx.try_send(WorkerMsg::Shutdown);
+        set_thread_priority(self.handle.as_ref(), WriterPriority::Normal);
+        let _ = self.tx.send(WorkerMsg::Shutdown);
+        self.wake();
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
@@ -744,11 +885,6 @@ fn dispatch_line(
     }
 
     if let Some(ref path) = cfg.file_path {
-        if let Some(parent) = Path::new(path).parent() {
-            if !parent.as_os_str().is_empty() {
-                let _ = fs::create_dir_all(parent);
-            }
-        }
         let (eff_max_file, eff_retention, eff_max_total) = if cfg.circular_max_bytes > 0 {
             let segs = cfg.circular_segments.max(2);
             ((cfg.circular_max_bytes / segs as u64).max(256), segs - 1, cfg.circular_max_bytes)
@@ -780,6 +916,11 @@ fn dispatch_line(
             prune_rotated_files(path, eff_retention, cfg.max_age_days, eff_max_total, 0);
         }
         if file_writer.is_none() {
+            if let Some(parent) = Path::new(path).parent() {
+                if !parent.as_os_str().is_empty() {
+                    let _ = fs::create_dir_all(parent);
+                }
+            }
             if let Ok(f) = OpenOptions::new().create(true).append(true).open(path) {
                 *current_file_bytes = f.metadata().map(|m| m.len()).unwrap_or(0);
                 let buf_bytes = cfg.file_buffer_bytes.clamp(4096, 4 * 1024 * 1024);
@@ -904,7 +1045,7 @@ fn prune_rotated_files(base_path: &str, retention: usize, max_age_days: u32, max
 
 struct GlobalState {
     config: LogConfig,
-    global_props: BTreeMap<String, LogValue>,
+    global_props: Arc<BTreeMap<String, LogValue>>,
     sinks: Vec<SinkEntry>,
     next_sink_id: u64,
     patchers: Vec<PatcherFn>,
@@ -923,7 +1064,7 @@ impl GlobalState {
     fn new() -> Self {
         Self {
             config: LogConfig::default(),
-            global_props: BTreeMap::new(),
+            global_props: Arc::new(BTreeMap::new()),
             sinks: Vec::new(),
             next_sink_id: 1,
             patchers: Vec::new(),
@@ -1422,15 +1563,15 @@ impl Log {
     }
 
     pub fn dump_backtrace() -> usize {
-        let (items, sinks, has_disp, cfg) = {
+        let (items, sinks, has_disp) = {
             let mut guard = state().lock().unwrap();
             let v: Vec<LogRecord> = guard.bt_buffer.drain(..).collect();
-            (v, guard.sinks.clone(), guard.dispatcher.is_some(), guard.config.clone())
+            (v, guard.sinks.clone(), guard.dispatcher.is_some())
         };
         let n = items.len();
         for mut rec in items {
             rec.properties.insert("Backtrace".to_string(), LogValue::Bool(true));
-            Self::deliver_record(&rec, &sinks, has_disp, &cfg);
+            Self::deliver_record(rec, &sinks, has_disp);
         }
         n
     }
@@ -1562,7 +1703,7 @@ impl Log {
 
     pub fn set_global_property(key: impl Into<String>, value: impl Into<LogValue>) {
         let mut guard = state().lock().unwrap();
-        guard.global_props.insert(key.into(), value.into());
+        Arc::make_mut(&mut guard.global_props).insert(key.into(), value.into());
     }
 
     pub fn set_run_id(run_id: Option<&str>) {
@@ -1841,7 +1982,8 @@ impl Log {
         );
     }
 
-    fn deliver_record(r: &LogRecord, sinks: &[SinkEntry], has_dispatcher: bool, cfg: &LogConfig) {
+    fn deliver_record(record: LogRecord, sinks: &[SinkEntry], has_dispatcher: bool) {
+        let r = &record;
         for entry in sinks {
             if r.level < entry.min_level {
                 continue;
@@ -1855,15 +1997,9 @@ impl Log {
         }
 
         if has_dispatcher {
-            let json = serialize_record(r);
-            let pretty = if cfg.console_pretty {
-                Some(format_pretty_record(r, cfg.console_colorize))
-            } else {
-                None
-            };
             let guard = state().lock().unwrap();
             if let Some(ref d) = guard.dispatcher {
-                d.enqueue(json, pretty);
+                d.enqueue(WorkerMsg::Record(Box::new(record)));
             }
         }
     }
@@ -1881,7 +2017,8 @@ impl Log {
         if !Self::is_enabled(level) {
             return;
         }
-        let (cfg, mut props, sinks, patchers, has_dispatcher, should_buffer, resolved_logger) = {
+        let now = SystemTime::now();
+        let (caller_cfg, run_id, globals, sinks, patchers, has_dispatcher, should_buffer) = {
             let mut guard = state().lock().unwrap();
             if !guard.config.enabled {
                 return;
@@ -1889,8 +2026,7 @@ impl Log {
             if guard.sinks.is_empty() && guard.dispatcher.is_none() && guard.bt_capacity == 0 {
                 return;
             }
-            let r_logger = logger.unwrap_or_else(|| guard.config.application.clone());
-            let min_lvl = resolve_logger_min_level(&guard, &r_logger);
+            let min_lvl = resolve_logger_min_level(&guard, logger.as_deref().unwrap_or(&guard.config.application));
             let should_emit = level >= min_lvl && (!guard.sinks.is_empty() || guard.dispatcher.is_some());
             let should_buf = !should_emit && guard.bt_capacity > 0 && level <= guard.bt_max_level;
             if !should_emit && !should_buf {
@@ -1917,76 +2053,56 @@ impl Log {
                 }
             }
 
+            // Usually the worker does everything it can. What has to see the finished record in this thread
+            // (sinks, patchers, the backtrace buffer) completes it here.
+            let in_caller = !guard.sinks.is_empty() || !guard.patchers.is_empty() || guard.bt_capacity > 0;
             (
-                guard.config.clone(),
+                in_caller.then(|| guard.config.clone()),
+                guard.config.run_id.clone(),
                 guard.global_props.clone(),
                 guard.sinks.clone(),
                 guard.patchers.clone(),
                 guard.dispatcher.is_some(),
                 should_buf,
-                r_logger,
             )
         };
 
-        SCOPE_STACK.with(|s| {
-            for frame in s.borrow().iter() {
-                for (k, v) in frame {
-                    props.insert(k.clone(), v.clone());
-                }
+        // Outer scopes first, then inner ones, then the fields of the call: the last value of a key counts.
+        let fields = SCOPE_STACK.with(|s| {
+            let stack = s.borrow();
+            if stack.is_empty() {
+                return fields;
             }
+            stack.iter().flatten().cloned().chain(fields).collect()
         });
-
-        for (k, v) in fields {
-            props.insert(k, v);
-        }
-
-        let run_id = match props.get("RunId").or_else(|| props.get("runId")) {
-            Some(LogValue::Text(s)) => Some(s.clone()),
-            _ => cfg.run_id.clone(),
-        };
-
-        let resolved_stage = stage.or_else(|| match props.get("Stage").or_else(|| props.get("stage")) {
-            Some(LogValue::Text(s)) => Some(s.clone()),
-            _ => None,
-        });
-
-        let mut record = LogRecord {
-            timestamp_utc: iso_utc_now(),
+        let pending = PendingRecord {
+            logged_at: now,
             level,
-            logger: resolved_logger,
+            logger,
             message: message.to_string(),
             exception,
             run_id,
-            machine: cfg.machine.clone(),
-            application: cfg.application.clone(),
-            process_id: std::process::id(),
-            thread_id: format!("{:?}", thread::current().id()),
-            stage: resolved_stage,
+            stage,
             elapsed_ms,
-            properties: props,
             artifacts,
+            globals,
+            fields,
         };
+
+        let Some(cfg) = caller_cfg else {
+            let guard = state().lock().unwrap();
+            if let Some(ref d) = guard.dispatcher {
+                d.enqueue(WorkerMsg::Pending(Box::new(pending)));
+            }
+            return;
+        };
+        let mut record = pending.complete(&cfg);
+        record.thread_id = format!("{:?}", thread::current().id());
 
         for p in patchers {
             p(&mut record);
         }
-
-        if cfg.redact_enabled && !cfg.redact_keys.is_empty() {
-            let redact_set: Vec<String> = cfg.redact_keys.iter().map(|s| s.to_ascii_lowercase()).collect();
-            for (k, v) in record.properties.iter_mut() {
-                if redact_set.iter().any(|rk| rk == &k.to_ascii_lowercase()) {
-                    let raw = match v {
-                        LogValue::Text(s) => s.clone(),
-                        LogValue::Int(i) => i.to_string(),
-                        LogValue::Float(f) => f.to_string(),
-                        LogValue::Bool(b) => b.to_string(),
-                        LogValue::Null => String::new(),
-                        LogValue::Quantity { si_value, .. } => si_value.to_string(),
-                    };
-                    *v = LogValue::Text(format_redacted_value(&raw, cfg.redact_mode, &cfg.redact_hmac_key));
-                }
-            }
-        }
+        redact_record(&mut record, &cfg);
 
         if should_buffer {
             let mut guard = state().lock().unwrap();
@@ -2010,12 +2126,31 @@ impl Log {
             None
         };
 
-        Self::deliver_record(&record, &sinks, has_dispatcher, &cfg);
+        Self::deliver_record(record, &sinks, has_dispatcher);
         if let Some(dumped) = bt_dump {
             for mut bt in dumped {
                 bt.properties.insert("Backtrace".to_string(), LogValue::Bool(true));
-                Self::deliver_record(&bt, &sinks, has_dispatcher, &cfg);
+                Self::deliver_record(bt, &sinks, has_dispatcher);
             }
+        }
+    }
+}
+
+fn redact_record(record: &mut LogRecord, cfg: &LogConfig) {
+    if !cfg.redact_enabled || cfg.redact_keys.is_empty() {
+        return;
+    }
+    for (k, v) in record.properties.iter_mut() {
+        if cfg.redact_keys.iter().any(|rk| rk.eq_ignore_ascii_case(k)) {
+            let raw = match v {
+                LogValue::Text(s) => s.clone(),
+                LogValue::Int(i) => i.to_string(),
+                LogValue::Float(f) => f.to_string(),
+                LogValue::Bool(b) => b.to_string(),
+                LogValue::Null => String::new(),
+                LogValue::Quantity { si_value, .. } => si_value.to_string(),
+            };
+            *v = LogValue::Text(format_redacted_value(&raw, cfg.redact_mode, &cfg.redact_hmac_key));
         }
     }
 }
@@ -2469,8 +2604,8 @@ macro_rules! lf_catch {
     }};
 }
 
-fn iso_utc_now() -> String {
-    let dur = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+fn iso_utc(at: SystemTime) -> String {
+    let dur = at.duration_since(UNIX_EPOCH).unwrap_or_default();
     let total_secs = dur.as_secs() as i64;
     let millis = dur.subsec_millis();
     let days = total_secs.div_euclid(86400);
@@ -2702,6 +2837,44 @@ mod tests {
         }
         assert_eq!(count.load(Ordering::Relaxed), 1200);
         Log::clear_sinks();
+    }
+
+    #[test]
+    fn worker_makes_the_text_from_the_settings_of_the_call() {
+        let _g = test_lock();
+        let path = std::env::temp_dir().join(format!("lf-rs-worker-{}.ndjson", std::process::id()));
+        let _ = fs::remove_file(&path);
+        Log::clear_sinks();
+        Log::configure(LogConfig {
+            file_path: Some(path.to_string_lossy().into_owned()),
+            max_file_bytes: 1 << 30,
+            run_id: Some("first".into()),
+            ..Default::default()
+        });
+        Log::info("before", vec![("token", "abc".into())]);
+        Log::set_run_id(Some("second"));
+        Log::info("after", vec![]);
+        assert!(Log::flush(Duration::from_secs(5)));
+        let text = fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].starts_with("{\"timestampUtc\":\"20"), "{}", lines[0]);
+        assert!(lines[0].contains("[REDACTED]") && !lines[0].contains("abc"), "{}", lines[0]);
+        assert!(lines[0].contains("\"runId\":\"first\"") && lines[1].contains("\"runId\":\"second\""));
+
+        // Shutdown writes everything that waits, in order.
+        for i in 0..100_000i64 {
+            Log::info("many", vec![("I", i.into())]);
+        }
+        Log::shutdown();
+        let text = fs::read_to_string(&path).unwrap();
+        let mut next = 0i64;
+        for line in text.lines().skip(2) {
+            assert!(line.contains(&format!("\"I\":{next}}}")), "{line}");
+            next += 1;
+        }
+        assert_eq!(next, 100_000);
+        let _ = fs::remove_file(&path);
     }
 
     #[test]

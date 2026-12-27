@@ -36,4 +36,29 @@ no flush took over 3 s, the step that had failed took 0.43 s at most, and the Wi
 it closed its listening socket before its server thread had accepted the connection, which a faster `shutdown()` makes more likely. The test now joins that thread first, with a limit of
 30 s for the connection. Repeating only that step on Windows, joining first failed in none of 2,000 runs (87 before). Only the test changed after a191e93b.
 
-Next, not started: the C# SDK still makes the JSON text in the call (`Log.cs`, `SerializeToNdjsonLine` before `dispatcher.Enqueue`).
+## C#, Rust and Python: no JSON in the call (December 27, 2026)
+
+The same idea as in C++, kept smaller. The call checks level and sampling, copies its values and returns; the low-priority writer thread that was there joins the properties,
+redacts, makes the JSON (and the console text) and writes it. The text is the same as before, byte for byte. Files and network connections still carry JSON lines, by decision.
+
+- **C#**: `PendingRecord` (`Internal/BackgroundDispatcher.cs`) goes through the queue, `Log.Complete` finishes it. `Log.FreezeValue` copies what the caller could change after the
+  call: arrays of simple values are cloned, other objects are turned into a `JsonElement` in the call, which is the one place where JSON is still made there. The writer's loop now blocks
+  instead of awaiting. Before, the first wait moved the work to the thread pool, so it never ran at the low priority. `Dispose` waits up to 30 s while the queue shrinks (3 s before).
+- **Rust**: `PendingRecord::complete`, called in the worker or in the caller. The bounded channel became an unbounded one with a counter, because a bounded one takes the memory for all
+  its slots at once. When full, the newest record is dropped, as before.
+- **Python**: `_freeze` copies dicts, lists and tuples, and turns other objects into their `str()`; `_to_text` runs on the writer. `shutdown` waits up to 30 s while the queue shrinks (2 s
+  before), and so may a program's exit.
+- **All three**: queues hold 1,048,576 records (65,536 before), without a limit in bytes, unlike C++. `flush` raises the writer to normal priority on Windows while it waits. C# and Rust
+  collect records for 10 ms after a first one, unless an error, a flush or the shutdown comes.
+- **Sinks, patchers and the backtrace buffer still run in the caller**, unlike C++. The record is then completed there, still without JSON. Moving them would make sinks
+  asynchronous for existing programs; not decided.
+
+Cost of a call and of the complete file per record, in microseconds, before and after, on a cloud machine with 300,000 records: C# 2.4 / 2.4 and 1.0 / 2.9; Rust 15 / 15 and 4 / 5
+(0.9 in bursts of 1,000); Python 27 / 33 and 16 / 45. In Python both threads share one interpreter lock, so the file is complete later than before. A million waiting C# records took up to
+750 MB.
+
+Checked on Linux: LogForge.Tests, the Rust and Python tests, each with a new test for values and settings that change after the call and for order at shutdown; 20 s of the .NET fuzz run.
+The Rust SDK compiles for Windows and Mac. `tests/cross_language_e2e.py` passes: all four languages, the .NET and the
+Rust viewer. Not run on Windows: the priority calls of Rust and Python there are untested.
+
+Next: run these three on Windows on a busy PC (LogForge.Tests, `cargo test`, the Python tests), then merge.

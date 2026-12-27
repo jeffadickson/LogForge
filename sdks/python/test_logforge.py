@@ -548,6 +548,37 @@ class PythonLogForgeTests(unittest.TestCase):
                 content = fh.read()
             self.assertIn("py-circ-059", content)
 
+    def test_writer_thread_makes_the_text_from_the_values_of_the_call(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "writer.ndjson")
+            Log.clear_sinks()
+            Log.configure(file_path=path, max_file_bytes=1 << 30, run_id="first")
+            nested = {"list": [1, 2], "password": "abc"}
+            cyclic: list = [1]
+            cyclic.append(cyclic)
+            Log.info("before", Nested=nested, token="abc", Nan=float("nan"), Where=self)
+            Log.info("cyclic", Cyclic=cyclic)
+            nested["list"].append(3)
+            Log.set_run_id("second")
+            Log.info("after")
+            self.assertTrue(Log.flush(5.0))
+            with open(path, "r", encoding="utf-8") as fh:
+                rows = [json.loads(line) for line in fh]
+            self.assertEqual(["before", "cyclic", "after"], [r["message"] for r in rows])
+            self.assertEqual({"list": [1, 2], "password": "[REDACTED]"}, rows[0]["properties"]["Nested"])
+            self.assertEqual("[REDACTED]", rows[0]["properties"]["token"])
+            self.assertIsNone(rows[0]["properties"]["Nan"])
+            self.assertEqual(str(self), rows[0]["properties"]["Where"])
+            self.assertEqual(["first", "first", "second"], [r["runId"] for r in rows])
+
+            # Shutdown writes everything that waits, in order, also when it takes longer than two seconds.
+            for i in range(100_000):
+                Log.info("many", I=i)
+            Log.shutdown()
+            with open(path, "r", encoding="utf-8") as fh:
+                numbers = [json.loads(line)["properties"]["I"] for line in list(fh)[3:]]
+            self.assertEqual(list(range(100_000)), numbers)
+
 
 if __name__ == "__main__":
     unittest.main()

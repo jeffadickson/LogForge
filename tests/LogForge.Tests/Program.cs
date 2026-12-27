@@ -89,7 +89,8 @@ public static class Program
             ("V2_ExtendedTransports_LanDiscovery_Ipc_TlsTcp_Serial", TestV2ExtendedTransportsAsync),
             ("V3_FlightRecorder_Columnar_AnomalySimilarity_Shm_Replay_Mcp", TestV3EnginesAsync),
             ("SliceB_RawLfcol_WalHashChain_GlobTailer_ArchiveImport_SpoolZip", TestSliceBRollingHashChainArchiveAndSpoolAsync),
-            ("CircularLogs_LowPriorityBufferedWriter_And_AsyncWal", TestCircularAndLowPriorityWriterAsync)
+            ("CircularLogs_LowPriorityBufferedWriter_And_AsyncWal", TestCircularAndLowPriorityWriterAsync),
+            ("StaticLogger_WriterThreadMakesTheText_FromTheValuesOfTheCall", TestWriterThreadMakesTheTextAsync)
         };
 
         int failed = 0;
@@ -2083,6 +2084,87 @@ public static class Program
             Log.ClearSinks();
             Log.Shutdown();
             try { Directory.Delete(tempDir, true); } catch { }
+        }
+    }
+
+    private static Task TestWriterThreadMakesTheTextAsync()
+    {
+        var path = Path.Combine(Path.GetTempPath(), $"lf-writer-{Guid.NewGuid():N}.ndjson");
+        try
+        {
+            Log.ClearSinks();
+            Log.Configure(c => { c.FilePath = path; c.MaxFileBytes = 1L << 30; c.RunId = "first"; });
+
+            var list = new List<int> { 1, 2 };
+            var array = new[] { 1.5, 2.5 };
+            var scoped = new List<string> { "a" };
+            var probe = new ThreadProbe();
+            Log.SetGlobalProperty("Build", 7);
+            Log.Info("before", ("List", (object)list), ("Array", (object)array), ("token", "abc"), ("Nan", double.NaN), ("Probe", (object)probe));
+            using (Log.Scope(("Scoped", (object)scoped)))
+                Log.Info("scoped", ("Scoped2", 1));
+
+            // None of this may reach the records above.
+            list.Add(3);
+            array[0] = 9;
+            scoped[0] = "b";
+            Log.SetGlobalProperty("Build", 8);
+            Log.SetRunId("second");
+            Log.Info("after");
+            Log.SetGlobalProperty("Build", null);
+            Log.Flush(TimeSpan.FromSeconds(5));
+
+            var lines = ReadShared(path).Select(x => JsonDocument.Parse(x).RootElement).ToArray();
+            Assert(lines.Length == 3, $"Expected 3 records, got {lines.Length}.");
+            var p = lines[0].GetProperty("properties");
+            Assert(p.GetProperty("List").GetRawText() == "[1,2]", "A list changed after the call reached the log.");
+            Assert(p.GetProperty("Array").GetRawText() == "[1.5,2.5]", "An array changed after the call reached the log.");
+            Assert(p.GetProperty("token").GetString() == "[REDACTED]", "The writer thread must redact.");
+            Assert(p.GetProperty("Nan").ValueKind == JsonValueKind.Null, "NaN must become null.");
+            Assert(p.GetProperty("Build").GetInt32() == 7 && lines[0].GetProperty("runId").GetString() == "first",
+                "A record must keep the settings of the moment it was logged.");
+            Assert(lines[1].GetProperty("properties").GetProperty("Scoped").GetRawText() == "[\"a\"]", "A scope value changed after the call.");
+            Assert(lines[2].GetProperty("properties").GetProperty("Build").GetInt32() == 8 && lines[2].GetProperty("runId").GetString() == "second",
+                "New settings must apply to the next record.");
+            Assert(lines.All(x => x.GetProperty("threadId").GetInt32() == Environment.CurrentManagedThreadId), "Records must name the caller's thread.");
+            Assert(probe.FormattedOn == Log.GetWriterThreadInfo().ThreadId, "Text must be made on the writer thread itself.");
+
+            // Shutdown writes everything that waits, in order.
+            const int Many = 200_000;
+            for (int i = 0; i < Many; i++) Log.Info("many", ("I", i));
+            Log.Shutdown();
+            int next = 0;
+            foreach (var line in File.ReadLines(path).Skip(3))
+                Assert(line.Contains($"\"I\":{next++}}}"), $"Record {next - 1} is missing or out of order.");
+            Assert(next == Many, $"Expected {Many} records, got {next}.");
+        }
+        finally
+        {
+            Log.SetGlobalProperty("Build", null);
+            Log.Shutdown();
+            foreach (var f in Directory.GetFiles(Path.GetTempPath(), Path.GetFileName(path) + "*"))
+                File.Delete(f);
+        }
+        return Task.CompletedTask;
+    }
+
+    private static string[] ReadShared(string path)
+    {
+        using var reader = new StreamReader(new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete));
+        return reader.ReadToEnd().Split('\n', StringSplitOptions.RemoveEmptyEntries);
+    }
+
+    /// <summary>A value that remembers which thread turned it into text.</summary>
+    private sealed class ThreadProbe : IUtf8SpanFormattable
+    {
+        public int FormattedOn;
+
+        public bool TryFormat(Span<byte> destination, out int written, ReadOnlySpan<char> format, IFormatProvider? provider)
+        {
+            FormattedOn = Environment.CurrentManagedThreadId;
+            written = 1;
+            destination[0] = (byte)'x';
+            return true;
         }
     }
 

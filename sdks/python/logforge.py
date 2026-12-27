@@ -101,7 +101,7 @@ class LogConfig:
     tcp_endpoint: Optional[str] = None
     udp_endpoint: Optional[str] = None
     http_endpoint: Optional[str] = None
-    queue_capacity: int = 65536
+    queue_capacity: int = 1_048_576
     file_buffer_bytes: int = 64 * 1024
     flush_interval_ms: int = 250
     writer_priority: str = "low"  # "low" | "lowest" | "below_normal" | "normal"
@@ -226,6 +226,17 @@ def _redact_obj(val: Any, redact_set: set[str], mode: str = "erase", hmac_key: O
     return val
 
 
+def _redact_record(record: dict[str, Any], cfg: LogConfig) -> None:
+    if cfg.redact_enabled and cfg.redact_keys:
+        rset = {k.lower() for k in cfg.redact_keys}
+        record["properties"] = _redact_obj(
+            record.get("properties") or {},
+            rset,
+            mode=cfg.redact_mode,
+            hmac_key=cfg.redact_hmac_key,
+        )
+
+
 def _format_pretty_line(record: dict[str, Any], colorize: bool) -> str:
     ts = str(record.get("timestampUtc", ""))[11:23]
     props = record.get("properties") or {}
@@ -264,6 +275,20 @@ def _dumps_strict_ndjson(record: dict[str, Any]) -> str:
         return json.dumps(_sanitize_json_value(record), default=str, separators=(",", ":"), allow_nan=False)
 
 
+def _freeze(val: Any, parents: tuple[int, ...] = ()) -> Any:
+    """Copies what the caller could still change after the call. Other objects become the text they have now."""
+    if val is None or isinstance(val, (str, int, float)):
+        return val
+    if isinstance(val, (dict, list, tuple)):
+        if id(val) in parents:
+            raise ValueError("circular reference")
+        parents += (id(val),)
+        if isinstance(val, dict):
+            return {k: _freeze(v, parents) for k, v in val.items()}
+        return [_freeze(x, parents) for x in val]
+    return str(val)
+
+
 def _roll_bucket(interval: str) -> int:
     iv = (interval or "none").strip().lower()
     now = int(time.time())
@@ -274,17 +299,23 @@ def _roll_bucket(interval: str) -> int:
     return 0
 
 
-def _set_current_thread_priority(priority: str) -> None:
-    """Best-effort OS-level background thread priority (Windows only; zero deps)."""
+def _set_thread_priority(priority: str, native_id: Optional[int] = None) -> None:
+    """Best-effort OS-level priority of this or another thread (Windows only; zero deps)."""
     if sys.platform != "win32":
         return
     try:
         import ctypes
         p = (priority or "low").strip().lower()
         win_prio = -2 if p in ("low", "lowest") else (0 if p == "normal" else -1)
-        kernel32 = ctypes.windll.kernel32
-        handle = kernel32.GetCurrentThread()
-        kernel32.SetThreadPriority(handle, win_prio)
+        kernel32 = ctypes.WinDLL("kernel32")
+        kernel32.OpenThread.restype = ctypes.c_void_p
+        thread_set_information = 0x0020
+        handle = ctypes.c_void_p(
+            kernel32.OpenThread(thread_set_information, False, native_id or threading.get_native_id())
+        )
+        if handle:
+            kernel32.SetThreadPriority(handle, win_prio)
+            kernel32.CloseHandle(handle)
     except Exception:
         pass
 
@@ -304,6 +335,8 @@ class _BackgroundDispatcher:
         self._spool_lock = threading.Lock()
         self._dropped_count = 0
         self._dropped_lock = threading.Lock()
+        self._waiting = 0
+        self._priority_lock = threading.Lock()
         self._file_fh: Any = None
         self._file_bytes = 0
         self._file_dirty = False
@@ -320,8 +353,16 @@ class _BackgroundDispatcher:
         with self._dropped_lock:
             self._dropped_count += 1
 
-    def enqueue(self, ndjson_line: str, pretty_line: str = "") -> None:
-        item = (ndjson_line, pretty_line or ndjson_line)
+    def _change_waiting(self, delta: int) -> None:
+        # While a call waits for the writer, a busy system must not starve it.
+        with self._priority_lock:
+            self._waiting += delta
+            if self._thread.native_id is not None:
+                _set_thread_priority("normal" if self._waiting else self._config.writer_priority, self._thread.native_id)
+
+    def enqueue(self, record: dict[str, Any], redact: bool) -> None:
+        """Hands a record to the writer thread. Nothing in it may change afterwards."""
+        item = (record, redact)
         try:
             self._queue.put_nowait(item)
         except queue.Full:
@@ -334,6 +375,13 @@ class _BackgroundDispatcher:
                 self._inc_dropped()
 
     def flush(self, timeout: float = 5.0) -> bool:
+        self._change_waiting(1)
+        try:
+            return self._flush(timeout)
+        finally:
+            self._change_waiting(-1)
+
+    def _flush(self, timeout: float) -> bool:
         done = threading.Event()
         sentinel = ("__FLUSH__", done)
         deadline = time.monotonic() + timeout
@@ -349,12 +397,19 @@ class _BackgroundDispatcher:
         return done.wait(timeout=remaining)
 
     def shutdown(self) -> None:
+        self._change_waiting(1)
         self._stop_event.set()
         try:
             self._queue.put_nowait(None)
         except queue.Full:
             pass
+        # The buffer can hold more than two seconds of work: go on while it shrinks, up to 30 seconds.
+        give_up_at = time.monotonic() + 30.0
+        left = self._queue.qsize() + 1
         self._thread.join(timeout=2.0)
+        while self._thread.is_alive() and self._queue.qsize() < left and time.monotonic() < give_up_at:
+            left = self._queue.qsize()
+            self._thread.join(timeout=2.0)
         self._close_file()
         self._close_tcp()
         if self._udp_sock is not None:
@@ -392,11 +447,25 @@ class _BackgroundDispatcher:
             self._flush_file()
             item[1].set()
             return True
-        self._dispatch_item(item[0], item[1])
+        try:
+            line, pretty = self._to_text(item[0], item[1])
+        except Exception:
+            # A value that can't be written costs its own record, not the writer thread.
+            self._inc_dropped()
+            return True
+        self._dispatch_item(line, pretty)
         return True
 
+    def _to_text(self, record: dict[str, Any], redact: bool) -> tuple[str, str]:
+        if redact:
+            _redact_record(record, self._config)
+        pretty = _format_pretty_line(record, self._config.console_colorize) if self._config.console_pretty else ""
+        return _dumps_strict_ndjson(record), pretty
+
     def _run(self) -> None:
-        _set_current_thread_priority(self._config.writer_priority)
+        with self._priority_lock:
+            if not self._waiting:
+                _set_thread_priority(self._config.writer_priority)
         while True:
             try:
                 item = self._queue.get(timeout=self._flush_interval)
@@ -433,7 +502,7 @@ class _BackgroundDispatcher:
                 self._flush_file()
         self._flush_file()
         # Boost priority temporarily on exit so final drain & close are never starved.
-        _set_current_thread_priority("normal")
+        _set_thread_priority("normal")
         while True:
             try:
                 rem = self._queue.get_nowait()
@@ -448,7 +517,7 @@ class _BackgroundDispatcher:
 
     def _dispatch_item(self, line: str, pretty: str) -> None:
         if self._config.console_enabled:
-            print(pretty if self._config.console_pretty else line, flush=True)
+            print(pretty or line, flush=True)
 
         if self._config.file_path:
             self._write_file(line)
@@ -1144,7 +1213,7 @@ class Log:
         spool_dir: Optional[str] = None,
         max_spool_bytes: int = 16 * 1024 * 1024,
         flush_on_exit: bool = True,
-        queue_capacity: int = 65536,
+        queue_capacity: int = 1_048_576,
         file_buffer_bytes: int = 64 * 1024,
         flush_interval_ms: int = 250,
         writer_priority: str = "low",
@@ -1289,12 +1358,11 @@ class Log:
             cls._bt_buffer.clear()
             sinks = list(cls._sinks)
             disp = cls._dispatcher
-            cfg = cls._config
         if not buffered:
             return 0
         for rec in buffered:
             rec.setdefault("properties", {})["Backtrace"] = True
-            cls._deliver(rec, sinks, disp, cfg)
+            cls._deliver(rec, sinks, disp)
         return len(buffered)
 
     @classmethod
@@ -1629,7 +1697,7 @@ class Log:
         record: dict[str, Any],
         sinks: list[_SinkEntry],
         disp: Optional[_BackgroundDispatcher],
-        cfg: LogConfig,
+        redact: bool = False,
     ) -> None:
         lvl_ord = LEVEL_ORDER.get(str(record.get("level", "Info")), 2)
         for entry in sinks:
@@ -1647,8 +1715,12 @@ class Log:
                 pass
 
         if disp is not None:
-            pretty = _format_pretty_line(record, cfg.console_colorize) if cfg.console_pretty else ""
-            disp.enqueue(_dumps_strict_ndjson(record), pretty)
+            # The writer thread makes the text, so nothing the caller can still change may reach it.
+            try:
+                frozen = _freeze(record)
+            except (ValueError, RecursionError):
+                frozen = _sanitize_json_value(record)
+            disp.enqueue(frozen, redact)
 
     @classmethod
     def _emit(
@@ -1738,14 +1810,10 @@ class Log:
             except Exception:
                 pass
 
-        if cfg.redact_enabled and cfg.redact_keys:
-            rset = {k.lower() for k in cfg.redact_keys}
-            record["properties"] = _redact_obj(
-                record.get("properties") or {},
-                rset,
-                mode=cfg.redact_mode,
-                hmac_key=cfg.redact_hmac_key,
-            )
+        # Sinks and the backtrace buffer get the finished record in this thread; else the writer redacts too.
+        in_caller = bool(sinks) or cls._bt_capacity > 0
+        if in_caller:
+            _redact_record(record, cfg)
 
         if should_buffer:
             with cls._lock:
@@ -1758,10 +1826,10 @@ class Log:
                 bt_dump_records = list(cls._bt_buffer)
                 cls._bt_buffer.clear()
 
-        cls._deliver(record, sinks, disp, cfg)
+        cls._deliver(record, sinks, disp, redact=not in_caller)
         for bt in bt_dump_records:
             bt.setdefault("properties", {})["Backtrace"] = True
-            cls._deliver(bt, sinks, disp, cfg)
+            cls._deliver(bt, sinks, disp)
 
 
 class LogForgeHandler(logging.Handler):
