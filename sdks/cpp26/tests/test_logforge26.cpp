@@ -96,6 +96,7 @@ int main() {
 
     // 1. Format string + reflected FunctionName / QualifiedFunction + auto_stage
     livebarn::Capture::decode_clip(42, 12.5);
+    logforge::Log::flush();
     assert(recs.size() == 2);
     assert(recs[0].message == "Decoded clip 42 in 12.5ms");
     assert(std::get<std::string>(recs[0].properties.at("FunctionName")) == "decode_clip");
@@ -108,6 +109,7 @@ int main() {
     recs.clear();
     livebarn::Telemetry tel;
     logforge::v26::Log26::info_struct("Telemetry snapshot", tel);
+    logforge::Log::flush();
     assert(recs.size() == 1);
     const auto& p = recs[0].properties;
     assert(std::get<std::string>(p.at("StructType")).find("Telemetry") != std::string::npos);
@@ -121,10 +123,12 @@ int main() {
     // 3. Success helper + stacktrace capture
     recs.clear();
     logforge::v26::Log26::success("Ready build {}", 2026);
+    logforge::Log::flush();
     assert(recs.size() == 1);
     assert(std::get<std::string>(recs[0].properties.at("LogSubLevel")) == "Success");
 
     logforge::v26::Log26::error_with_trace("Stack capture check");
+    logforge::Log::flush();
     assert(recs.size() == 2);
 #if LOGFORGE_HAS_STACKTRACE
     assert(recs[1].exception.has_value() && !recs[1].exception->empty());
@@ -136,11 +140,13 @@ int main() {
     std::expected<int, std::string> ok_exp(77);
     auto passed = logforge::v26::Log26::inspect_expected(ok_exp, "should not log");
     assert(passed.has_value() && *passed == 77);
+    logforge::Log::flush();
     assert(recs.empty());
 
     std::expected<int, std::string> bad_exp = std::unexpected(std::string("disk full"));
     auto failed = logforge::v26::Log26::inspect_expected(bad_exp, "Write clip failed");
     assert(!failed.has_value() && failed.error() == "disk full");
+    logforge::Log::flush();
     assert(recs.size() == 1);
     assert(recs[0].level == logforge::LogLevel::Error);
     assert(recs[0].exception == "disk full");
@@ -150,6 +156,7 @@ int main() {
         throw std::runtime_error("caught-exp-boom");
     }, "Caught lambda");
     assert(!caught.has_value() && caught.error() == "caught-exp-boom");
+    logforge::Log::flush();
     assert(recs.size() == 2);
     assert(recs[1].exception == "caught-exp-boom");
 #endif

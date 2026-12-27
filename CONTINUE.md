@@ -2,24 +2,30 @@
 
 Every commit updates this file: what was done, how it was checked and what comes next.
 
-## C++ SDK: faster records (December 27, 2026)
+## C++ SDK: everything but the copying on the writer thread (December 27, 2026)
 
-`sdks/cpp/include/logforge.hpp` takes 1.95 microseconds for a record that goes to a file, instead of 6.4 (Clang 19 with -O2, 300,000 records with one property, on a cloud
-machine). What changed:
-- **Settings are shared, not copied.** `Log::emit` works with `GlobalState::current_config()`, one copy for all records until a setting changes. Every function that changes
-  `GlobalState::config` must call `config_changed()` right after, or records keep the old settings. The batch test finds that for `set_run_id`.
-- **The writer takes everything that waits at once** (`batch_`), and is woken for 256 records, or half of the queue if that is less. Fewer than that wait 10 ms at most.
-  `Error` and `Fatal` wake it at once, and so do `flush()` and `shutdown()`. After each batch with nothing behind it the file is flushed, as before.
-- **The log's folder is made when the file is opened**, not for every record.
+Jeff's design: the logging call puts what it needs into a very large buffer, and the low-priority writer thread does all the rest. It builds on the writer thread that was
+there; there is no second one. All of it is in `sdks/cpp/include/logforge.hpp`.
 
-What waits when a program is killed can now be up to 10 ms older than before. Up to `queue_capacity` records can wait while as many again are being written.
+- **The call** (`Log::emit`) checks level, module filters and sampling, takes the time, copies or moves its arguments and the fields of open scopes into a `PendingRecord`, and
+  returns. A record below the level never gets to the writer.
+- **The writer** (`Dispatcher::run`, `format`) adds the global properties, redacts, calls the sinks, formats and writes. It takes a chunk of up to 256 records at a time.
+- **Settings**: `RecordContext` is a shared copy of config, global properties and sinks. Everything that changes one of these must call `context_changed()`. A record gets
+  the settings of the moment it was logged.
+- **When the buffer is full**: at 1,048,576 records (`queue_capacity`, 65,536 before) or 256 MiB (`queue_max_bytes`), `WhenFull::DropOldest` (default, as before, counted in
+  `dropped_count()`) or `WhenFull::Wait` (nothing is lost). It takes memory only for what waits.
+- **Waking**: at 256 records (or half the queue), at once for Error and Fatal, `flush()` and `shutdown()`, else within 10 ms.
+- **Sinks** run on the writer: level, filter and function. `Log::flush()` waits for them. `SinkThread::Caller` as the fourth argument of `add_sink` keeps the old behavior for a
+  sink that needs the caller's thread; such a sink, a patcher or an enabled backtrace makes the call complete the record itself. After `Log::shutdown()` sinks run in the caller.
+  `remove_sink` and `clear_sinks` wait up to 5 s for what was logged before, and the sink isn't called after they return. A sink that throws gets a line on stderr.
+- `deferred_async` and its ring of 4,096 records are gone (the setting stays, without effect), and with them issue 1, the empty records.
 
-Checked: `sdks/cpp/tests/test_logforge.cpp` with asserts on, with Clang 19 and GCC 13, and with the thread, address and undefined behavior sanitizers; `fuzz_logforge.cpp` for
-20 seconds with the last two; it compiles for Windows. A Release build of the test defines NDEBUG, which turns its asserts off, so build it without. `sdks/cpp26`'s test
-doesn't compile with Clang 19, with or without this change.
+Costs on a cloud machine, Clang 19 with -O2, 300,000 records with one property to a file, before and after: the call 6.1 and 0.7 microseconds, the complete file 6.1 and 1.2
+per record.
 
-## Known fault, not fixed here
+Checked: `sdks/cpp/tests/test_logforge.cpp` with asserts on (Clang 19, GCC 13; thread, address and undefined behavior sanitizers), `fuzz_logforge.cpp` for 20 s with each
+sanitizer; both compile for Windows and Mac. JSON strings compared with the old code on 200,000 random ones. A Release build of the test defines NDEBUG, which turns its asserts
+off, so build it without. `sdks/cpp26`'s test doesn't compile with Clang 19, with or without this change; its new `flush()` calls are untested. The Windows and
+cross-language tests of `.github/workflows/ci.yml` haven't run, because that workflow is switched off.
 
-With `deferred_async`, a record that finds the ring of 4,096 full is written without its text, time and properties: `try_push(T item)` has already taken the record when it
-answers "full", and `enqueue_deferred` then serializes what is left. A fix: take `T&&` and move only on success. The records that go to the queue instead can also
-be overtaken by later ones in the ring, because the writer empties the ring first.
+Next, not started: the C# SDK still makes the JSON text in the call (`Log.cs`, `SerializeToNdjsonLine` before `dispatcher.Enqueue`).

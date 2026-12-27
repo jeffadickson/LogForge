@@ -35,7 +35,7 @@ LogForge v2 delivers **12 flagship capabilities** across both the **.NET 11** an
     - **C# (`LogForge.StaticLogger`)**: Zero-allocation `Utf8FastJsonWriter`, `InfoTemplate`/`WarnTemplate`/`ErrorTemplate` (`MessageTemplate` + rendered message), `StaticRedactionMode.Mask` / `HmacHash`, and `EnableRemoteLevelControl` / `DisableRemoteLevelControl`.
     - **Rust (`logforge`)**: `RedactionMode::{Erase, Mask, HmacHash}` with zero-dep SHA-256 HMAC, `Log::log_template`, and `Log::apply_remote_level_spec`.
     - **Python (`logforge.py`)**: `redact_mode` (`"erase"`, `"mask"`, `"hmac"`), `redact_hmac_key`, `Log.log_template`, and `Log.enable_remote_level_control` / `disable_remote_level_control`.
-    - **C++20 (`logforge.hpp`)**: Lock-free `SpscRingBuffer<LogRecord, 4096>` + `LogConfig::deferred_async`, `RedactionMode::{Erase, Mask}`, `Log::log_template`, and `Log::apply_remote_filter_json`.
+    - **C++20 (`logforge.hpp`)**: The writer thread completes, formats and serializes every record and runs the sinks; the call only copies its arguments (`queue_capacity`, `queue_max_bytes`, `WhenFull::{DropOldest, Wait}`, `SinkThread::{Writer, Caller}`), `RedactionMode::{Erase, Mask}`, `Log::log_template`, and `Log::apply_remote_filter_json`.
 12. **Indexed & Tail-Sampled Disk WAL**
     - Writes per-segment `.idx.json` metadata + 64-bit token Bloom filter sidecars (`QueryIndexed` / `query_indexed`) for rapid segment pruning, `.ndjson.gz` rotated segment compression in .NET (`--compress-wal`), and `CompactWithTailSampling` / `compact_with_tail_sampling` (`--tail-sample`) to keep all Error/slow runs while sampling healthy verbose runs.
 
