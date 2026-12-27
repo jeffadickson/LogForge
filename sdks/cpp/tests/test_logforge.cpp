@@ -412,6 +412,67 @@ static void run_unit_tests() {
 
     logforge::Log::clear_sinks();
 
+    // The writer takes records in batches: all of them, in order, with the settings of the moment they were made
+    {
+        auto dir = std::filesystem::temp_directory_path() / "logforge_cpp_batch_test";
+        std::filesystem::remove_all(dir, ec);
+        auto file = (dir / "made" / "batch.ndjson").string();
+        auto read_lines = [&] {
+            std::vector<std::string> lines;
+            std::ifstream in(file);
+            for (std::string line; std::getline(in, line);) lines.push_back(line);
+            return lines;
+        };
+        logforge::LogConfig cfg;
+        cfg.application = "CppBatch";
+        cfg.file_path = file;
+        cfg.queue_capacity = 1 << 20;
+        cfg.max_file_bytes = 1ULL << 30;
+        cfg.sampling_initial = 0;
+        logforge::Log::configure(cfg);
+        const int count = 20000;
+        for (int i = 0; i < count; ++i) {
+            if (i == count / 2) logforge::Log::set_run_id("second-half");
+            logforge::Log::info("batched", {{"Seq", int64_t(i)}, {"token", std::string("secret-" + std::to_string(i))}});
+        }
+        assert(logforge::Log::flush(std::chrono::milliseconds(20000)));
+        auto lines = read_lines();
+        assert(lines.size() == static_cast<size_t>(count));
+        for (int i = 0; i < count; ++i) {
+            const auto& line = lines[static_cast<size_t>(i)];
+            const auto seq = line.find("\"Seq\":" + std::to_string(i));
+            assert(seq != std::string::npos);
+            assert(line.find("secret-") == std::string::npos);
+            assert((line.find("second-half") != std::string::npos) == (i >= count / 2));
+        }
+
+        // A single record needs no company and no flush() to reach the file
+        logforge::Log::info("alone");
+        bool found = false;
+        for (int i = 0; i < 500 && !found; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            found = read_lines().size() == static_cast<size_t>(count) + 1;
+        }
+        assert(found);
+        logforge::Log::set_run_id(std::nullopt);
+        logforge::Log::shutdown();
+
+        // The smallest queue wakes the writer before it is full
+        logforge::detail::Dispatcher small([&] {
+            logforge::LogConfig c;
+            c.file_path = (dir / "small.ndjson").string();
+            c.queue_capacity = 1;
+            return c;
+        }());
+        for (int i = 0; i < 40; ++i) {
+            for (int k = 0; k < 40; ++k) small.enqueue({"{}", {}}, false);
+            assert(small.flush(std::chrono::milliseconds(5000)));
+        }
+        assert(small.dropped_count() == 0);
+        small.shutdown();
+        std::filesystem::remove_all(dir, ec);
+    }
+
     // Slice C: GZip rotation, max_total_bytes pruning, offline TCP spool, and exit flush hook
     {
         auto gz_dir = std::filesystem::temp_directory_path() / "logforge_cpp_gz_test";

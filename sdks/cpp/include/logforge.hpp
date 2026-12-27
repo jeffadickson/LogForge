@@ -913,7 +913,9 @@ public:
 
     ~Dispatcher() { shutdown(); }
 
-    void enqueue(DispatchItem item) {
+    // Waking the writer costs the caller a system call, so a record waits up to 10 ms for others to join it.
+    // An urgent record (Error or Fatal) wakes the writer at once.
+    void enqueue(DispatchItem item, bool urgent = true) {
         std::lock_guard<std::mutex> lk(mu_);
         if (stopping_) return;
         size_t cap = std::max<size_t>(64, cfg_.queue_capacity);
@@ -922,7 +924,8 @@ public:
             dropped_count_.fetch_add(1, std::memory_order_relaxed);
         }
         queue_.push_back(std::move(item));
-        cv_.notify_one();
+        if (urgent) urgent_ = true;
+        if (urgent || queue_.size() == wake_count()) cv_.notify_one();
     }
 
     uint64_t dropped_count() const noexcept {
@@ -971,6 +974,11 @@ public:
     }
 
 private:
+    // Half of the smallest queue at most, so that waiting for company never makes a queue drop records.
+    size_t wake_count() const noexcept {
+        return std::min<size_t>(256, std::max<size_t>(64, cfg_.queue_capacity) / 2);
+    }
+
     void flush_file_if_dirty() {
         if (file_dirty_ && file_stream_.is_open()) {
             file_stream_.flush();
@@ -1011,12 +1019,11 @@ private:
                 continue;
             }
 
-            DispatchItem item;
             bool do_flush = false;
             {
                 std::unique_lock<std::mutex> lk(mu_);
                 cv_.wait_for(lk, std::chrono::milliseconds(10), [&] {
-                    return stopping_ || !queue_.empty() || !spsc_.empty() || force_flush_;
+                    return stopping_ || urgent_ || queue_.size() >= wake_count() || !spsc_.empty() || force_flush_;
                 });
                 if (!spsc_.empty()) continue;
                 if (queue_.empty()) {
@@ -1028,13 +1035,20 @@ private:
                     if (stopping_) break;
                     continue;
                 }
-                item = std::move(queue_.front());
-                queue_.pop_front();
+                batch_.swap(queue_);
+                urgent_ = false;
                 in_flight_ = true;
-                do_flush = queue_.empty() || force_flush_;
             }
 
-            dispatch(item);
+            for (const auto& item : batch_) {
+                dispatch(item);
+                if (std::chrono::steady_clock::now() - last_flush_ >= flush_iv) flush_file_if_dirty();
+            }
+            batch_.clear();
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                do_flush = queue_.empty() || force_flush_;
+            }
             if (do_flush || std::chrono::steady_clock::now() - last_flush_ >= flush_iv) {
                 flush_file_if_dirty();
             }
@@ -1063,7 +1077,7 @@ private:
         if (cfg_.file_path) {
             std::error_code ec;
             auto p = std::filesystem::path(*cfg_.file_path);
-            if (p.has_parent_path()) std::filesystem::create_directories(p.parent_path(), ec);
+            if (!file_stream_.is_open() && p.has_parent_path()) std::filesystem::create_directories(p.parent_path(), ec);
             uint64_t eff_max_file = std::max<uint64_t>(256, cfg_.max_file_bytes);
             size_t eff_retention = cfg_.file_retention;
             uint64_t eff_max_total = cfg_.max_total_bytes;
@@ -1201,8 +1215,10 @@ private:
     std::condition_variable cv_;
     std::condition_variable cv_flushed_;
     std::deque<DispatchItem> queue_;
+    std::deque<DispatchItem> batch_; // Only the writer uses it
     SpscRingBuffer<LogRecord, 4096> spsc_;
     bool stopping_ = false;
+    bool urgent_ = false;
     bool in_flight_ = false;
     uint64_t enqueued_seq_ = 0;
     std::thread worker_;
@@ -1254,9 +1270,17 @@ struct GlobalState {
     std::deque<LogRecord> backtrace_ring;
     std::unordered_map<std::string, SampleBucket> sample_buckets;
     std::unique_ptr<Dispatcher> dispatcher;
+    std::shared_ptr<const LogConfig> shared_config; // A copy of config for calls that go on without the lock
 
     GlobalState() {
         config.machine = default_hostname();
+    }
+
+    // Both need mu. Everything that changes config calls config_changed().
+    void config_changed() noexcept { shared_config.reset(); }
+    std::shared_ptr<const LogConfig> current_config() {
+        if (!shared_config) shared_config = std::make_shared<const LogConfig>(config);
+        return shared_config;
     }
 };
 
@@ -1435,6 +1459,7 @@ public:
             std::lock_guard<std::mutex> lk(st.mu);
             old = std::move(st.dispatcher);
             st.config = std::move(cfg);
+            st.config_changed();
             st.filter_rules = std::move(rules);
             st.sample_buckets.clear();
             bool needs_bg = st.config.enabled &&
@@ -1456,6 +1481,7 @@ public:
         {
             std::lock_guard<std::mutex> lk(st.mu);
             st.config.enabled = enabled;
+            st.config_changed();
             if (!enabled) {
                 old = std::move(st.dispatcher);
             } else if (!st.dispatcher) {
@@ -1472,6 +1498,7 @@ public:
         auto& st = detail::global_state();
         std::lock_guard<std::mutex> lk(st.mu);
         st.config.minimum_level = lvl;
+        st.config_changed();
         detail::recompute_effective_min_level(st);
     }
 
@@ -1480,6 +1507,7 @@ public:
         auto& st = detail::global_state();
         std::lock_guard<std::mutex> lk(st.mu);
         st.config.filter_spec = spec.empty() ? std::nullopt : std::optional<std::string>(spec);
+        st.config_changed();
         st.filter_rules = std::move(rules);
         detail::recompute_effective_min_level(st);
     }
@@ -1604,6 +1632,7 @@ public:
         auto& st = detail::global_state();
         std::lock_guard<std::mutex> lk(st.mu);
         st.config.run_id = std::move(run_id);
+        st.config_changed();
     }
 
     static BoundLogger bind(std::vector<Field> fields, std::optional<std::string> logger_name = std::nullopt);
@@ -1890,7 +1919,7 @@ public:
                      std::vector<Field> fields) {
         if (!is_enabled(level)) return;
         auto& st = detail::global_state();
-        LogConfig cfg;
+        std::shared_ptr<const LogConfig> cfg;
         std::map<std::string, Value> props;
         std::vector<detail::SinkEntry> sinks;
         std::vector<detail::PatcherEntry> patchers;
@@ -1909,8 +1938,8 @@ public:
             if (!st.config.enabled) return;
             if (st.sinks.empty() && !st.dispatcher && !st.backtrace_enabled) return;
 
-            cfg = st.config;
-            resolved_logger = logger.value_or(cfg.application);
+            cfg = st.current_config();
+            resolved_logger = logger.value_or(cfg->application);
             if (detail::is_module_disabled(st, resolved_logger)) return;
 
             level_pass = detail::module_level_allows(st, level, resolved_logger);
@@ -1937,7 +1966,7 @@ public:
             has_dispatcher = (st.dispatcher != nullptr);
             should_deliver_direct = !sinks.empty() || has_dispatcher;
 
-            std::optional<std::string> run_id = cfg.run_id;
+            std::optional<std::string> run_id = cfg->run_id;
             if (auto it = props.find("RunId"); it != props.end() && std::holds_alternative<std::string>(it->second)) {
                 run_id = std::get<std::string>(it->second);
             }
@@ -1949,8 +1978,8 @@ public:
                 message,
                 std::move(exception),
                 std::move(run_id),
-                cfg.machine,
-                cfg.application,
+                cfg->machine,
+                cfg->application,
                 detail::current_pid(),
                 std::move(stage),
                 elapsed_ms,
@@ -1963,7 +1992,7 @@ public:
         for (const auto& p : patchers) {
             p.fn(rec);
         }
-        detail::redact_record_if_enabled(rec, cfg);
+        detail::redact_record_if_enabled(rec, *cfg);
 
         if (bt_enabled) {
             std::lock_guard<std::mutex> lk(st.mu);
@@ -1993,9 +2022,9 @@ public:
 
         for (auto& b_rec : backtrace_dump) {
             b_rec.properties["Backtrace"] = Value(true);
-            deliver_record(b_rec, cfg, sinks, has_dispatcher);
+            deliver_record(b_rec, *cfg, sinks, has_dispatcher);
         }
-        deliver_record(rec, cfg, sinks, has_dispatcher);
+        deliver_record(rec, *cfg, sinks, has_dispatcher);
     }
 
 private:
@@ -2041,7 +2070,7 @@ private:
                     if (cfg.console_enabled && cfg.console_pretty) {
                         item.pretty = detail::format_pretty_console(rec, cfg.console_colorize);
                     }
-                    st.dispatcher->enqueue(std::move(item));
+                    st.dispatcher->enqueue(std::move(item), rec.level >= LogLevel::Error);
                 }
             }
         }
