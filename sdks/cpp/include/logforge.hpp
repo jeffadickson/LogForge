@@ -863,12 +863,18 @@ inline WriterPriority parse_writer_priority(std::string_view raw, WriterPriority
     return fallback;
 }
 
-inline void set_current_thread_priority(WriterPriority prio) noexcept {
 #ifdef _WIN32
+inline void set_thread_priority(HANDLE thread, WriterPriority prio) noexcept {
     int win_prio = THREAD_PRIORITY_LOWEST;
     if (prio == WriterPriority::BelowNormal) win_prio = THREAD_PRIORITY_BELOW_NORMAL;
     else if (prio == WriterPriority::Normal) win_prio = THREAD_PRIORITY_NORMAL;
-    SetThreadPriority(GetCurrentThread(), win_prio);
+    SetThreadPriority(thread, win_prio);
+}
+#endif
+
+inline void set_current_thread_priority(WriterPriority prio) noexcept {
+#ifdef _WIN32
+    set_thread_priority(GetCurrentThread(), prio);
 #else
     (void)prio;
 #endif
@@ -980,6 +986,7 @@ public:
                 if (!on_writer()) {
                     urgent_ = true;
                     cv_.notify_one();
+                    const Hurry hurry(*this);
                     cv_room_.wait(lk, [&] { return stopping_ || !is_full(bytes); });
                     if (stopping_) return;
                 }
@@ -1017,8 +1024,10 @@ public:
     // False if it takes longer, and for a sink, which can't wait for its own record.
     bool flush(std::chrono::milliseconds timeout) {
         if (on_writer()) return false;
+        set_worker_priority(WriterPriority::Normal); // Before the lock, which the writer may be holding
         std::unique_lock<std::mutex> lk(mu_);
         force_flush_ = true;
+        const Hurry hurry(*this);
         cv_.notify_one();
         return cv_flushed_.wait_for(lk, timeout, [&] {
             return waiting_ == 0 && !in_flight_ && !force_flush_;
@@ -1027,10 +1036,9 @@ public:
 
     void shutdown() {
         if (!worker_.joinable()) return;
+        set_worker_priority(WriterPriority::Normal); // Before the lock, which the writer may be holding
         stop();
-#ifdef _WIN32
-        SetThreadPriority(worker_.native_handle(), THREAD_PRIORITY_NORMAL);
-#endif
+        set_worker_priority(WriterPriority::Normal);
         worker_.join();
         if (file_stream_.is_open()) {
             file_stream_.flush();
@@ -1042,6 +1050,31 @@ public:
 
 private:
     static constexpr size_t kChunkRecords = 256;
+
+    void set_worker_priority(WriterPriority prio) noexcept {
+#ifdef _WIN32
+        set_thread_priority(worker_.native_handle(), prio);
+#else
+        (void)prio;
+#endif
+    }
+
+    // While a thread waits for the writer, the writer has normal priority. On a busy machine it could otherwise get
+    // no time for seconds, and the waiting thread with it. Made and destroyed with mu_ held.
+    class Hurry {
+    public:
+        explicit Hurry(Dispatcher& owner) noexcept : owner_(owner) {
+            if (owner_.hurries_++ == 0) owner_.set_worker_priority(WriterPriority::Normal);
+        }
+        ~Hurry() {
+            if (--owner_.hurries_ == 0 && !owner_.stopping_) owner_.set_worker_priority(owner_.cfg_.writer_priority);
+        }
+        Hurry(const Hurry&) = delete;
+        Hurry& operator=(const Hurry&) = delete;
+
+    private:
+        Dispatcher& owner_;
+    };
 
     // Records with the same settings. A whole chunk goes to the writer at once.
     struct Chunk {
@@ -1112,7 +1145,11 @@ private:
     }
 
     void run() {
-        set_current_thread_priority(cfg_.writer_priority);
+        {
+            // Not if somebody waits already: the new thread may start later than that.
+            const std::lock_guard<std::mutex> lk(mu_);
+            if (hurries_ == 0 && !stopping_) set_current_thread_priority(cfg_.writer_priority);
+        }
         auto flush_iv = std::chrono::milliseconds(std::max<uint32_t>(10, cfg_.flush_interval_ms));
         last_flush_ = std::chrono::steady_clock::now();
         Chunk chunk;
@@ -1320,6 +1357,7 @@ private:
     Chunk spare_; // An empty one with its memory, so that a steady stream of records allocates none
     size_t waiting_ = 0;
     size_t waiting_bytes_ = 0;
+    int hurries_ = 0; // Threads that wait for the writer
     bool stopping_ = false;
     bool urgent_ = false;
     bool in_flight_ = false;

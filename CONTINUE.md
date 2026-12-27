@@ -15,6 +15,9 @@ there; there is no second one. All of it is in `sdks/cpp/include/logforge.hpp`.
 - **When the buffer is full**: at 1,048,576 records (`queue_capacity`, 65,536 before) or 256 MiB (`queue_max_bytes`), `WhenFull::DropOldest` (default, as before, counted in
   `dropped_count()`) or `WhenFull::Wait` (nothing is lost). It takes memory only for what waits.
 - **Waking**: at 256 records (or half the queue), at once for Error and Fatal, `flush()` and `shutdown()`, else within 10 ms.
+- **Priority** (only Windows has it): the writer runs at `writer_priority`, but at normal priority while a call waits for it, in `flush()`, `remove_sink`, `shutdown()` or on a full
+  buffer (`Hurry`). On a busy PC one of 16 test runs had failed because `flush()` got nothing done in 3 s. No missed wake-up was found in the code. A new writer could also lower its
+  priority after `flush()` had raised it; it now looks first.
 - **Sinks** run on the writer: level, filter and function. `Log::flush()` waits for them. `SinkThread::Caller` as the fourth argument of `add_sink` keeps the old behavior for a
   sink that needs the caller's thread; such a sink, a patcher or an enabled backtrace makes the call complete the record itself. After `Log::shutdown()` sinks run in the caller.
   `remove_sink` and `clear_sinks` wait up to 5 s for what was logged before, and the sink isn't called after they return. A sink that throws gets a line on stderr.
@@ -25,7 +28,10 @@ per record.
 
 Checked: `sdks/cpp/tests/test_logforge.cpp` with asserts on (Clang 19, GCC 13; thread, address and undefined behavior sanitizers), `fuzz_logforge.cpp` for 20 s with each
 sanitizer; both compile for Windows and Mac. JSON strings compared with the old code on 200,000 random ones. A Release build of the test defines NDEBUG, which turns its asserts
-off, so build it without. `sdks/cpp26`'s test doesn't compile with Clang 19, with or without this change; its new `flush()` calls are untested. The Windows and
-cross-language tests of `.github/workflows/ci.yml` haven't run, because that workflow is switched off.
+off, so build it without. `sdks/cpp26`'s test doesn't compile with Clang 19, with or without this change; its new `flush()` calls are untested. The tests of
+`.github/workflows/ci.yml`, cross-language ones included, haven't run, because that workflow is switched off.
+
+Native Windows, Clang 23.1.6, on a busy PC: commit ca04e907 passed 15 of 16 runs, see Priority. The correction has only been compiled for Windows so far, with a test for the
+priority that runs only there. Repeat it before the merge.
 
 Next, not started: the C# SDK still makes the JSON text in the call (`Log.cs`, `SerializeToNdjsonLine` before `dispatcher.Enqueue`).

@@ -564,6 +564,31 @@ static void run_unit_tests() {
             other.join();
         }
 
+#ifdef _WIN32
+        // The writer has normal priority exactly while somebody waits for it
+        {
+            std::atomic<int> before{-99}, during{-99};
+            logforge::Log::add_sink([&](const auto& r) {
+                before = GetThreadPriority(GetCurrentThread());
+                if (r.message != "wait") return;
+                for (int i = 0; i < 5000 && during != THREAD_PRIORITY_NORMAL; ++i) {
+                    std::this_thread::sleep_for(1ms);
+                    during = GetThreadPriority(GetCurrentThread());
+                }
+            });
+            logforge::Log::info("wait");
+            while (before == -99) std::this_thread::sleep_for(1ms);
+            assert(before == THREAD_PRIORITY_LOWEST);
+            assert(logforge::Log::flush(20000ms));
+            assert(during == THREAD_PRIORITY_NORMAL);
+            before = -99;
+            logforge::Log::error("after");
+            while (before == -99) std::this_thread::sleep_for(1ms);
+            assert(before == THREAD_PRIORITY_LOWEST);
+            logforge::Log::clear_sinks();
+        }
+#endif
+
         // The oldest records go first when that is asked for, and are counted; a sink may end the logging
         cfg.when_full = logforge::WhenFull::DropOldest;
         logforge::Log::configure(cfg);
