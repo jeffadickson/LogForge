@@ -36,7 +36,7 @@ public sealed class DiskWalOptions
     public bool AsyncWrite { get; init; } = true;
     public int WriteQueueCapacity { get; init; } = 65536;
     public int FileBufferBytes { get; init; } = 64 * 1024;
-    public ThreadPriority WriterPriority { get; init; } = ThreadPriority.BelowNormal;
+    public ThreadPriority WriterPriority { get; init; } = ThreadPriority.Lowest;
     public bool EnableHashChain { get; init; } = false;
 }
 
@@ -84,6 +84,7 @@ public sealed class DiskWalStore : IDisposable
     private long _bytesWritten;
     private long _corruptLinesSkipped;
     private bool _disposed;
+    private int _disposedFlag;
 
     private readonly record struct WalWorkItem(IReadOnlyList<LogEvent>? Events, ManualResetEventSlim? FlushSignal);
 
@@ -903,8 +904,17 @@ public sealed class DiskWalStore : IDisposable
 
     public void Dispose()
     {
+        if (Interlocked.Exchange(ref _disposedFlag, 1) != 0)
+            return;
+
         if (_writeChannel is not null)
         {
+            try
+            {
+                if (_writerThread is not null)
+                    _writerThread.Priority = ThreadPriority.Normal;
+            }
+            catch { }
             _writeChannel.Writer.TryComplete();
             try { _writerThread?.Join(TimeSpan.FromSeconds(5)); } catch { }
         }
@@ -913,6 +923,8 @@ public sealed class DiskWalStore : IDisposable
             if (_disposed) return;
             _disposed = true;
             try { _writer?.Flush(); } catch { }
+            if (_options.EnableSegmentIndex)
+                SaveIndexLocked(SegmentPath(_currentSegmentIndex), _currentIndex);
             _writer?.Dispose();
             _writer = null;
         }

@@ -158,7 +158,7 @@ struct LogConfig {
     size_t queue_capacity = 65536;
     size_t file_buffer_bytes = 64 * 1024;
     uint32_t flush_interval_ms = 250;
-    WriterPriority writer_priority = WriterPriority::BelowNormal;
+    WriterPriority writer_priority = WriterPriority::Lowest;
     std::optional<std::string> filter_spec;
     bool include_caller = false;
     bool redact_enabled = true;
@@ -755,10 +755,20 @@ inline std::vector<uint8_t> gzip_compress_bytes(const std::vector<uint8_t>& data
     return gz;
 }
 
+inline WriterPriority parse_writer_priority(std::string_view raw, WriterPriority fallback = WriterPriority::Lowest) noexcept {
+    std::string s;
+    s.reserve(raw.size());
+    for (char c : raw) s.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    if (s == "low" || s == "lowest") return WriterPriority::Lowest;
+    if (s == "below-normal" || s == "belownormal" || s == "below_normal") return WriterPriority::BelowNormal;
+    if (s == "normal") return WriterPriority::Normal;
+    return fallback;
+}
+
 inline void set_current_thread_priority(WriterPriority prio) noexcept {
 #ifdef _WIN32
-    int win_prio = THREAD_PRIORITY_BELOW_NORMAL;
-    if (prio == WriterPriority::Lowest) win_prio = THREAD_PRIORITY_LOWEST;
+    int win_prio = THREAD_PRIORITY_LOWEST;
+    if (prio == WriterPriority::BelowNormal) win_prio = THREAD_PRIORITY_BELOW_NORMAL;
     else if (prio == WriterPriority::Normal) win_prio = THREAD_PRIORITY_NORMAL;
     SetThreadPriority(GetCurrentThread(), win_prio);
 #else
@@ -945,6 +955,11 @@ public:
             if (stopping_) return;
             stopping_ = true;
         }
+#ifdef _WIN32
+        if (worker_.joinable()) {
+            SetThreadPriority(worker_.native_handle(), THREAD_PRIORITY_NORMAL);
+        }
+#endif
         cv_.notify_all();
         if (worker_.joinable()) worker_.join();
         if (file_stream_.is_open()) {
@@ -1398,7 +1413,7 @@ public:
         if (installed.compare_exchange_strong(expected, true)) {
             std::atexit([] {
                 try {
-                    Log::flush(std::chrono::milliseconds(1500));
+                    Log::shutdown();
                 } catch (...) {}
             });
         }

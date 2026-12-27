@@ -63,7 +63,7 @@ public static class Log
             {
                 if (_btCapacity > 0 && _btAutoDump)
                     DumpBacktrace();
-                Flush(TimeSpan.FromSeconds(2));
+                Shutdown();
             }
             catch { }
         };

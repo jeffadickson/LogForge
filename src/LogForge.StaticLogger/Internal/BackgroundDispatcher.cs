@@ -26,6 +26,7 @@ internal sealed class BackgroundDispatcher : IDisposable
     private long _currentFileBytes;
     private bool _fileDirty;
     private long _lastFlushTicks;
+    private int _disposed;
 
     private TcpClient? _tcpClient;
     private StreamWriter? _tcpWriter;
@@ -574,10 +575,19 @@ internal sealed class BackgroundDispatcher : IDisposable
 
     public void Dispose()
     {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            return;
+
+        // Boost priority temporarily so a busy system cannot starve final log draining on exit.
+        try { _worker.Priority = ThreadPriority.Normal; } catch { }
         _channel.Writer.TryComplete();
         try
         {
-            _worker.Join(TimeSpan.FromSeconds(2));
+            if (!_worker.Join(TimeSpan.FromSeconds(3)))
+            {
+                _cts.Cancel();
+                _worker.Join(TimeSpan.FromSeconds(1));
+            }
         }
         catch { }
 

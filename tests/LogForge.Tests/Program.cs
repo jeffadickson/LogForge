@@ -2132,7 +2132,11 @@ public static class Program
             var activeText = File.ReadAllText(logPath);
             Assert(activeText.Contains("circ-cs-059"), "Newest circular event must be retained.");
 
-            // 2. DiskWalStore: async low-priority writer + circular cap
+            Assert(LogConfig.ParseWriterPriority("low") == LogWriterPriority.Lowest, "ParseWriterPriority(low) failed.");
+            Assert(LogConfig.ParseWriterPriority("below-normal") == LogWriterPriority.BelowNormal, "ParseWriterPriority(below-normal) failed.");
+            Assert(LogConfig.ParseWriterPriority("normal") == LogWriterPriority.Normal, "ParseWriterPriority(normal) failed.");
+
+            // 2. DiskWalStore: async low-priority writer (default Lowest) + circular cap
             var walDir = Path.Combine(tempDir, "wal");
             using (var wal = new DiskWalStore(new DiskWalOptions
             {
@@ -2141,12 +2145,11 @@ public static class Program
                 CircularSegments = 3,
                 AsyncWrite = true,
                 WriteQueueCapacity = 4096,
-                FileBufferBytes = 64 * 1024,
-                WriterPriority = ThreadPriority.BelowNormal
+                FileBufferBytes = 64 * 1024
             }))
             {
-                Assert(wal.WriterThreadPriority == ThreadPriority.BelowNormal,
-                    $"Expected WAL BelowNormal priority, got {wal.WriterThreadPriority}.");
+                Assert(wal.WriterThreadPriority == ThreadPriority.Lowest,
+                    $"Expected WAL default Lowest priority, got {wal.WriterThreadPriority}.");
                 Assert(wal.WriterThreadId.HasValue && wal.WriterThreadId.Value != callerThread,
                     "WAL writer must run on a separate background thread.");
                 for (int i = 0; i < 40; i++)

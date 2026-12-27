@@ -9,7 +9,7 @@ use std::io::{BufWriter, Write};
 use std::net::{TcpStream, UdpSocket};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
@@ -153,7 +153,18 @@ pub enum WriterPriority {
 
 impl Default for WriterPriority {
     fn default() -> Self {
-        WriterPriority::BelowNormal
+        WriterPriority::Lowest
+    }
+}
+
+impl WriterPriority {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "low" | "lowest" => WriterPriority::Lowest,
+            "below-normal" | "belownormal" | "below_normal" => WriterPriority::BelowNormal,
+            "normal" => WriterPriority::Normal,
+            _ => WriterPriority::Lowest,
+        }
     }
 }
 
@@ -267,7 +278,7 @@ impl Default for LogConfig {
             queue_capacity: 65536,
             file_buffer_bytes: 64 * 1024,
             flush_interval_ms: 250,
-            writer_priority: WriterPriority::BelowNormal,
+            writer_priority: WriterPriority::Lowest,
             filter_spec: None,
             redact_enabled: true,
             redact_mode: RedactionMode::Erase,
@@ -307,12 +318,15 @@ struct Dispatcher {
     tx: SyncSender<WorkerMsg>,
     handle: Option<JoinHandle<()>>,
     dropped_count: Arc<AtomicU64>,
+    shutdown_flag: Arc<AtomicBool>,
 }
 
 impl Dispatcher {
     fn start(cfg: LogConfig) -> Self {
         let (tx, rx) = mpsc::sync_channel::<WorkerMsg>(cfg.queue_capacity.max(64));
         let dropped_count = Arc::new(AtomicU64::new(0));
+        let shutdown_flag = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&shutdown_flag);
         let flush_interval = Duration::from_millis(cfg.flush_interval_ms.max(10));
         let handle = thread::Builder::new()
             .name("logforge-rust-dispatcher".to_string())
@@ -422,6 +436,9 @@ impl Dispatcher {
                             }
                         }
                         Err(mpsc::RecvTimeoutError::Timeout) => {
+                            if stop_bg.load(Ordering::Acquire) {
+                                break 'outer;
+                            }
                             if file_dirty {
                                 if let Some(ref mut w) = file_writer {
                                     let _ = w.flush();
@@ -432,14 +449,38 @@ impl Dispatcher {
                         }
                         Err(mpsc::RecvTimeoutError::Disconnected) => break 'outer,
                     }
+                    if stop_bg.load(Ordering::Acquire) {
+                        break 'outer;
+                    }
+                }
+                // Boost priority temporarily on shutdown so final drain & close are never starved.
+                set_current_thread_priority(WriterPriority::Normal);
+                while let Ok(rem) = rx.try_recv() {
+                    if !handle_one(
+                        rem,
+                        &mut tcp_stream,
+                        &mut file_writer,
+                        &mut file_dirty,
+                        &mut last_flush,
+                        &mut current_file_bytes,
+                        &mut last_bucket,
+                        &mut rotate_seq,
+                    ) {
+                        continue;
+                    }
                 }
                 if let Some(ref mut w) = file_writer {
                     let _ = w.flush();
                 }
+                drop(file_writer);
+                if let Some(ref mut s) = tcp_stream {
+                    let _ = s.flush();
+                }
+                drop(tcp_stream);
             })
             .ok();
 
-        Self { tx, handle, dropped_count }
+        Self { tx, handle, dropped_count, shutdown_flag }
     }
 
     fn enqueue(&self, json: String, pretty: Option<String>) {
@@ -461,7 +502,8 @@ impl Dispatcher {
     }
 
     fn shutdown(mut self) {
-        let _ = self.tx.send(WorkerMsg::Shutdown);
+        self.shutdown_flag.store(true, Ordering::Release);
+        let _ = self.tx.try_send(WorkerMsg::Shutdown);
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }

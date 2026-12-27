@@ -3,17 +3,69 @@
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use logforge::{lf_info, lf_warn, Log, LogConfig, LogValue};
+use logforge::{lf_info, lf_warn, Log, LogConfig, LogValue, WriterPriority};
 use logforge_viewer::artifacts::ArtifactPolicy;
 use logforge_viewer::demo::{create_valid_playwright_trace_zip, create_valid_png};
 use logforge_viewer::mcp::McpServer;
 use logforge_viewer::redact::{RedactionConfig, RedactionMode};
+use logforge_viewer::wal::WalWriterPriority;
 use logforge_viewer::web::WebServerOptions;
 use logforge_viewer::{EmbeddedOptions, GuiOptions, LogForgeEmbedded, TuiOptions};
+
+static STOP_SIGNALED: AtomicBool = AtomicBool::new(false);
+
+fn install_stop_handler() {
+    #[cfg(windows)]
+    {
+        extern "system" fn handler(_ctrl_type: u32) -> i32 {
+            STOP_SIGNALED.store(true, Ordering::SeqCst);
+            1
+        }
+        extern "system" {
+            fn SetConsoleCtrlHandler(handler: extern "system" fn(u32) -> i32, add: i32) -> i32;
+        }
+        unsafe {
+            let _ = SetConsoleCtrlHandler(handler, 1);
+        }
+    }
+    #[cfg(unix)]
+    {
+        extern "C" fn handler(_sig: i32) {
+            STOP_SIGNALED.store(true, Ordering::SeqCst);
+        }
+        extern "C" {
+            fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+        }
+        unsafe {
+            let _ = signal(2 /* SIGINT */, handler);
+            let _ = signal(15 /* SIGTERM */, handler);
+        }
+    }
+}
+
+fn parse_writer_priority_str(args: &[String]) -> String {
+    parse_str(args, "--writer-priority")
+        .or_else(|| std::env::var("LOGFORGE_WRITER_PRIORITY").ok())
+        .unwrap_or_else(|| "low".to_string())
+}
+
+fn parse_wal_priority(args: &[String]) -> WalWriterPriority {
+    WalWriterPriority::parse(&parse_writer_priority_str(args))
+}
+
+fn parse_sdk_priority(args: &[String]) -> WriterPriority {
+    WriterPriority::parse(&parse_writer_priority_str(args))
+}
+
+fn parse_u64(args: &[String], flag: &str, default: u64) -> u64 {
+    args.windows(2)
+        .find(|w| w[0].eq_ignore_ascii_case(flag))
+        .and_then(|w| w[1].parse::<u64>().ok())
+        .unwrap_or(default)
+}
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -53,23 +105,27 @@ fn print_usage() {
          web [--port 5178] [--tcp-port 4560] [--udp-port 4561] [--bind 127.0.0.1]\n      \
          [--ipc <pipeNameOrUnixSock>] [--serial <COM3@115200>] [--discover] [--discover-port 4562]\n      \
          [--api-token <secret>] [--cors-origin <origin>] [--allow-insecure-remote]\n      \
-         [--artifact-root <dir>] [--strict-artifacts] [--data-dir <walDir>] [--tail-sample]\n      \
+         [--artifact-root <dir>] [--strict-artifacts] [--data-dir <walDir>]\n      \
+         [--circular-max-bytes <bytes>] [--writer-priority low|below-normal|normal] [--tail-sample]\n      \
          [--redact-secrets] [--redact-mode erase|mask|hmac] [--redact-field <pat>] [--redact-key <secret>]\n      \
          [--max-line-bytes 1048576] [--max-connections 128] [--file <path>] [--demo] [--open]\n      \
          Start standalone Flagship Web viewer + hardened TCP/UDP/HTTP/OTLP/Prometheus/MCP endpoints.\n\n  \
-         tui [--tcp-port 4560] [--udp-port 4561] [--web-port 0] [--data-dir <walDir>] [--tail-sample]\n      \
+         tui [--tcp-port 4560] [--udp-port 4561] [--web-port 0] [--data-dir <walDir>]\n      \
+         [--circular-max-bytes <bytes>] [--writer-priority low|below-normal|normal] [--tail-sample]\n      \
          [--redact-secrets] [--redact-mode erase|mask|hmac] [--file <path>] [--demo]\n      \
          Start interactive Truecolor ANSI terminal viewer.\n\n  \
-         gui [--tcp-port 4560] [--udp-port 4561] [--web-port 5178] [--data-dir <walDir>] [--tail-sample]\n      \
+         gui [--tcp-port 4560] [--udp-port 4561] [--web-port 5178] [--data-dir <walDir>]\n      \
+         [--circular-max-bytes <bytes>] [--writer-priority low|below-normal|normal] [--tail-sample]\n      \
          [--redact-secrets] [--redact-mode erase|mask|hmac] [--file <path>] [--demo]\n      \
          Start zero-dependency native Rust Desktop GUI (Win32+GDI on Windows, Cocoa+WKWebView on macOS).\n\n  \
-         mcp [--data-dir <walDir>] [--file <path>] [--tcp-port 0] [--udp-port 0] [--demo]\n      \
+         mcp [--data-dir <walDir>] [--circular-max-bytes <bytes>] [--writer-priority low|below-normal|normal]\n      \
+         [--file <path>] [--tcp-port 0] [--udp-port 0] [--demo]\n      \
          Start built-in zero-dependency MCP JSON-RPC 2.0 server over stdio.\n\n  \
          discover [--port 4562] [--timeout-ms 1000]\n      \
          Broadcast a UDP discovery probe on the Ethernet LAN to find active LogForge collectors.\n\n  \
          replay <file.lfpack|.lfcol|.ndjson> [--speed 0] [--port 5178]\n      \
          Incident DVR / Time-Travel replay into a live Web viewer.\n\n  \
-         demo [--tcp 127.0.0.1:4560] [--count 6]\n      \
+         demo [--tcp 127.0.0.1:4560] [--count 6] [--writer-priority low|below-normal|normal]\n      \
          Stream Rust StaticLogger demo events + PNG & Playwright trace to a collector.\n\n  \
          embedded-sample [--port 5178] [--duration-sec 0]\n      \
          Run a sample Rust app embedding LogForgeEmbedded with lf_info!/Stage/Artifacts."
@@ -124,6 +180,8 @@ fn run_web(args: &[String]) -> i32 {
         discovery_port,
         serial_ports,
         data_dir,
+        wal_circular_max_bytes: parse_u64(args, "--circular-max-bytes", 0),
+        wal_writer_priority: parse_wal_priority(args),
         tail_sampling_enabled: has_flag(args, "--tail-sample"),
         redaction_config: configure_redaction(args),
         max_tcp_line_bytes,
@@ -165,10 +223,12 @@ fn run_web(args: &[String]) -> i32 {
         let _ = Command::new("xdg-open").arg(url).spawn();
     }
 
-    let running = Arc::new(AtomicBool::new(true));
-    while running.load(Ordering::Relaxed) {
-        thread::sleep(Duration::from_millis(250));
+    install_stop_handler();
+    while !STOP_SIGNALED.load(Ordering::Acquire) {
+        thread::sleep(Duration::from_millis(150));
     }
+    println!("Shutting down LogForge Rust collector gracefully...");
+    drop(forge);
     0
 }
 
@@ -185,6 +245,8 @@ fn run_tui_cmd(args: &[String]) -> i32 {
         tcp_port: if tcp_port > 0 { Some(tcp_port) } else { None },
         udp_port: if udp_port > 0 { Some(udp_port) } else { None },
         data_dir,
+        wal_circular_max_bytes: parse_u64(args, "--circular-max-bytes", 0),
+        wal_writer_priority: parse_wal_priority(args),
         tail_sampling_enabled: has_flag(args, "--tail-sample"),
         redaction_config: configure_redaction(args),
         tail_files: files,
@@ -218,6 +280,8 @@ fn run_gui_cmd(args: &[String]) -> i32 {
         tcp_port: if tcp_port > 0 { Some(tcp_port) } else { None },
         udp_port: if udp_port > 0 { Some(udp_port) } else { None },
         data_dir,
+        wal_circular_max_bytes: parse_u64(args, "--circular-max-bytes", 0),
+        wal_writer_priority: parse_wal_priority(args),
         tail_sampling_enabled: has_flag(args, "--tail-sample"),
         redaction_config: configure_redaction(args),
         tail_files: files,
@@ -252,6 +316,8 @@ fn run_mcp_cmd(args: &[String]) -> i32 {
         tcp_port: if tcp_port > 0 { Some(tcp_port) } else { None },
         udp_port: if udp_port > 0 { Some(udp_port) } else { None },
         data_dir,
+        wal_circular_max_bytes: parse_u64(args, "--circular-max-bytes", 0),
+        wal_writer_priority: parse_wal_priority(args),
         tail_sampling_enabled: has_flag(args, "--tail-sample"),
         redaction_config: configure_redaction(args),
         tail_files: files,
@@ -395,6 +461,7 @@ fn run_demo_client(args: &[String]) -> i32 {
         application: "logforge-rs.demo".into(),
         machine: "WIN-RUST-CLIENT".into(),
         run_id: Some("run-rust-cli".into()),
+        writer_priority: parse_sdk_priority(args),
         tcp_endpoint: Some(tcp),
         ..LogConfig::default()
     });

@@ -25,7 +25,7 @@ use crate::transports::{
 };
 use crate::tui::{run_tui, TuiOptions};
 use crate::v3_engines::FlightRecorderCoordinator;
-use crate::wal::WalOptions;
+use crate::wal::{WalOptions, WalWriterPriority};
 use crate::web::{WebServer, WebServerOptions};
 
 #[derive(Debug, Clone)]
@@ -42,6 +42,8 @@ pub struct EmbeddedOptions {
     pub data_dir: Option<PathBuf>,
     pub wal_max_segment_bytes: u64,
     pub wal_max_segments: usize,
+    pub wal_circular_max_bytes: u64,
+    pub wal_writer_priority: WalWriterPriority,
     pub tail_sampling_enabled: bool,
     pub redaction_config: RedactionConfig,
     pub max_tcp_line_bytes: usize,
@@ -67,6 +69,8 @@ impl Default for EmbeddedOptions {
             data_dir: None,
             wal_max_segment_bytes: 10 * 1024 * 1024,
             wal_max_segments: 10,
+            wal_circular_max_bytes: 0,
+            wal_writer_priority: WalWriterPriority::Lowest,
             tail_sampling_enabled: false,
             redaction_config: RedactionConfig::default(),
             max_tcp_line_bytes: DEFAULT_MAX_LINE_BYTES,
@@ -103,6 +107,8 @@ impl LogForgeEmbedded {
                     data_dir: dir.clone(),
                     max_segment_bytes: opts.wal_max_segment_bytes,
                     max_segments: opts.wal_max_segments,
+                    circular_max_bytes: opts.wal_circular_max_bytes,
+                    writer_priority: opts.wal_writer_priority,
                     enable_segment_index: true,
                     tail_sampling_enabled: opts.tail_sampling_enabled,
                     tail_slow_stage_ms: 1000.0,

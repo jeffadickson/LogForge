@@ -104,7 +104,8 @@ public static class Program
                   [--ipc <pipeNameOrUnixSock>] [--serial <COM3@115200>] [--discover] [--discover-port 4562]
                   [--bind 127.0.0.1] [--api-token <secret>] [--cors-origin <origin>] [--allow-insecure-remote]
                   [--tls-cert <pfx>] [--tls-password <pw>] [--artifact-root <dir>] [--strict-artifacts]
-                  [--data-dir <walDir>] [--compress-wal] [--tail-sample]
+                  [--data-dir <walDir>] [--circular-max-bytes <bytes>] [--writer-priority low|below-normal|normal]
+                  [--compress-wal] [--tail-sample]
                   [--redact-secrets] [--redact-mode erase|mask|hmac] [--redact-field <pattern>] [--redact-key <secret>]
                   [--max-line-bytes 1048576] [--max-connections 128]
                   [--file <path>] [--demo] [--open]
@@ -117,13 +118,16 @@ public static class Program
                   Incident DVR / Time-Travel replay into a live Web viewer (speed 0 = instant, 1 = real-time, 10 = 10x).
 
               tui [--tcp-port 4560] [--udp-port 4561] [--web-port 0] [--data-dir <walDir>]
+                  [--circular-max-bytes <bytes>] [--writer-priority low|below-normal|normal]
                   [--redact-secrets] [--redact-mode erase|mask|hmac] [--file <path>] [--demo]
                   Start interactive ANSI terminal viewer.
 
-              mcp [--data-dir <walDir>] [--file <path>] [--tcp-port 0] [--udp-port 0] [--demo]
+              mcp [--data-dir <walDir>] [--circular-max-bytes <bytes>] [--writer-priority low|below-normal|normal]
+                  [--file <path>] [--tcp-port 0] [--udp-port 0] [--demo]
                   Start built-in zero-dependency MCP JSON-RPC 2.0 server over stdio for AI coding agents.
 
               demo [--host 127.0.0.1] [--tcp-port 4560] [--http-url <url>] [--count 12]
+                  [--writer-priority low|below-normal|normal]
                   Send structured C# StaticLogger events + PNG/Playwright artifacts to a running LogForge collector.
 
               embedded-sample [--port 5177] [--duration-sec 0]
@@ -171,6 +175,8 @@ public static class Program
             o.DiscoveryPort = discoverPort > 0 ? discoverPort : null;
             o.SerialPorts.AddRange(serialPorts);
             o.DataDir = dataDir;
+            o.WalCircularMaxBytes = ParseLong(args, "--circular-max-bytes", 0);
+            o.WalWriterPriority = MapThreadPriority(ParseWriterPriority(args));
             o.CompressRotatedWalSegments = HasFlag(args, "--compress-wal");
             o.TailSamplingEnabled = HasFlag(args, "--tail-sample");
             ConfigureRedactionFromArgs(args, o.RedactionOptions);
@@ -228,6 +234,8 @@ public static class Program
             o.TcpPort = tcpPort > 0 ? tcpPort : null;
             o.UdpPort = udpPort > 0 ? udpPort : null;
             o.DataDir = dataDir;
+            o.WalCircularMaxBytes = ParseLong(args, "--circular-max-bytes", 0);
+            o.WalWriterPriority = MapThreadPriority(ParseWriterPriority(args));
             o.CompressRotatedWalSegments = HasFlag(args, "--compress-wal");
             o.TailSamplingEnabled = HasFlag(args, "--tail-sample");
             ConfigureRedactionFromArgs(args, o.RedactionOptions);
@@ -259,6 +267,8 @@ public static class Program
             o.TcpPort = tcpPort > 0 ? tcpPort : null;
             o.UdpPort = udpPort > 0 ? udpPort : null;
             o.DataDir = dataDir;
+            o.WalCircularMaxBytes = ParseLong(args, "--circular-max-bytes", 0);
+            o.WalWriterPriority = MapThreadPriority(ParseWriterPriority(args));
             o.AttachStaticLogger = false;
             o.EmitDemoData = demo;
             o.TailFiles.AddRange(files);
@@ -313,6 +323,7 @@ public static class Program
             c.Application = "LogForge.Cli.Demo";
             c.Machine = "WIN-CSHARP-CLIENT";
             c.RunId = "run-cli-csharp";
+            c.WriterThreadPriority = ParseWriterPriority(args);
             c.TcpEndpoint = string.IsNullOrWhiteSpace(httpUrl) ? $"{host}:{tcpPort}" : null;
             c.HttpEndpoint = httpUrl;
         });
@@ -401,6 +412,29 @@ public static class Program
                 return v;
         return def;
     }
+
+    private static long ParseLong(string[] args, string flag, long def)
+    {
+        for (int i = 0; i < args.Length - 1; i++)
+            if (args[i].Equals(flag, StringComparison.OrdinalIgnoreCase) && long.TryParse(args[i + 1], out long v))
+                return v;
+        return def;
+    }
+
+    private static LogWriterPriority ParseWriterPriority(string[] args)
+    {
+        var raw = ParseStringOrNull(args, "--writer-priority")
+            ?? Environment.GetEnvironmentVariable("LOGFORGE_WRITER_PRIORITY")
+            ?? "low";
+        return LogConfig.ParseWriterPriority(raw, LogWriterPriority.Lowest);
+    }
+
+    private static ThreadPriority MapThreadPriority(LogWriterPriority p) => p switch
+    {
+        LogWriterPriority.Lowest => ThreadPriority.Lowest,
+        LogWriterPriority.Normal => ThreadPriority.Normal,
+        _ => ThreadPriority.BelowNormal
+    };
 
     private static string ParseString(string[] args, string flag, string def) =>
         ParseStringOrNull(args, flag) ?? def;

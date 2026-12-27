@@ -152,7 +152,19 @@ public sealed class LogConfig
     public int QueueCapacity { get; set; } = 65536;
     public int FileBufferBytes { get; set; } = 64 * 1024;
     public int FlushIntervalMs { get; set; } = 250;
-    public LogWriterPriority WriterThreadPriority { get; set; } = LogWriterPriority.BelowNormal;
+    public LogWriterPriority WriterThreadPriority { get; set; } = LogWriterPriority.Lowest;
+
+    public static LogWriterPriority ParseWriterPriority(string? value, LogWriterPriority fallback = LogWriterPriority.Lowest)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return fallback;
+        return value.Trim().ToLowerInvariant() switch
+        {
+            "low" or "lowest" => LogWriterPriority.Lowest,
+            "below-normal" or "belownormal" or "below_normal" => LogWriterPriority.BelowNormal,
+            "normal" => LogWriterPriority.Normal,
+            _ => fallback
+        };
+    }
     public string? FilterSpec { get; set; }
     public bool IncludeCaller { get; set; } = false;
     public bool RedactEnabled { get; set; } = true;

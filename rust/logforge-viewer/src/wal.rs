@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -36,6 +36,30 @@ impl Default for RollInterval {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WalWriterPriority {
+    Lowest,
+    BelowNormal,
+    Normal,
+}
+
+impl Default for WalWriterPriority {
+    fn default() -> Self {
+        WalWriterPriority::Lowest
+    }
+}
+
+impl WalWriterPriority {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "low" | "lowest" => WalWriterPriority::Lowest,
+            "below-normal" | "belownormal" | "below_normal" => WalWriterPriority::BelowNormal,
+            "normal" => WalWriterPriority::Normal,
+            _ => WalWriterPriority::Lowest,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct WalOptions {
     pub data_dir: PathBuf,
@@ -50,6 +74,7 @@ pub struct WalOptions {
     pub async_write: bool,
     pub write_queue_capacity: usize,
     pub file_buffer_bytes: usize,
+    pub writer_priority: WalWriterPriority,
     pub enable_hash_chain: bool,
     pub enable_segment_index: bool,
     pub tail_sampling_enabled: bool,
@@ -72,6 +97,7 @@ impl WalOptions {
             async_write: true,
             write_queue_capacity: 65536,
             file_buffer_bytes: 64 * 1024,
+            writer_priority: WalWriterPriority::Lowest,
             enable_hash_chain: false,
             enable_segment_index: true,
             tail_sampling_enabled: false,
@@ -82,22 +108,32 @@ impl WalOptions {
 }
 
 #[cfg(windows)]
-fn set_wal_thread_priority_below_normal() {
+fn set_wal_thread_priority(priority: WalWriterPriority) {
     extern "system" {
         fn GetCurrentThread() -> *mut std::ffi::c_void;
         fn SetThreadPriority(h_thread: *mut std::ffi::c_void, n_priority: i32) -> i32;
     }
+    let level = match priority {
+        WalWriterPriority::Lowest => -2,
+        WalWriterPriority::BelowNormal => -1,
+        WalWriterPriority::Normal => 0,
+    };
     unsafe {
-        let _ = SetThreadPriority(GetCurrentThread(), -1 /* THREAD_PRIORITY_BELOW_NORMAL */);
+        let _ = SetThreadPriority(GetCurrentThread(), level);
     }
 }
 
 #[cfg(target_os = "linux")]
-fn set_wal_thread_priority_below_normal() {
+fn set_wal_thread_priority(priority: WalWriterPriority) {
     extern "C" {
         fn syscall(number: std::ffi::c_long, ...) -> std::ffi::c_long;
         fn setpriority(which: i32, who: u32, prio: i32) -> i32;
     }
+    let nice = match priority {
+        WalWriterPriority::Lowest => 15,
+        WalWriterPriority::BelowNormal => 10,
+        WalWriterPriority::Normal => 0,
+    };
     #[cfg(target_arch = "x86_64")]
     const SYS_GETTID: std::ffi::c_long = 186;
     #[cfg(target_arch = "aarch64")]
@@ -106,13 +142,15 @@ fn set_wal_thread_priority_below_normal() {
     unsafe {
         let tid = syscall(SYS_GETTID);
         if tid > 0 {
-            let _ = setpriority(0 /* PRIO_PROCESS */, tid as u32, 10);
+            let _ = setpriority(0 /* PRIO_PROCESS */, tid as u32, nice);
         }
     }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let _ = nice;
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
-fn set_wal_thread_priority_below_normal() {}
+fn set_wal_thread_priority(_priority: WalWriterPriority) {}
 
 #[derive(Debug, Clone, Default)]
 pub struct WalSegmentIndex {
@@ -340,6 +378,7 @@ pub struct DiskWal {
     inner: Arc<WalInner>,
     tx: Option<SyncSender<WalMsg>>,
     worker: Option<JoinHandle<()>>,
+    shutdown_flag: Arc<AtomicBool>,
 }
 
 impl DiskWal {
@@ -370,6 +409,9 @@ impl DiskWal {
         let file = OpenOptions::new().create(true).append(true).open(&cur_path)?;
         let async_write = options.async_write;
         let q_cap = options.write_queue_capacity.max(64);
+        let prio = options.writer_priority;
+        let shutdown_flag = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&shutdown_flag);
         let inner = Arc::new(WalInner {
             options,
             eff_max_segment_bytes,
@@ -394,7 +436,7 @@ impl DiskWal {
             let handle = thread::Builder::new()
                 .name("logforge-wal-writer".to_string())
                 .spawn(move || {
-                    set_wal_thread_priority_below_normal();
+                    set_wal_thread_priority(prio);
                     while let Ok(msg) = rx.recv() {
                         match msg {
                             WalMsg::Batch(evts) => bg.write_batch_direct(&evts, false),
@@ -413,6 +455,15 @@ impl DiskWal {
                                     let _ = ack.send(());
                                 }
                                 Ok(WalMsg::Shutdown) => {
+                                    set_wal_thread_priority(WalWriterPriority::Normal);
+                                    while let Ok(rem) = rx.try_recv() {
+                                        if let WalMsg::Batch(evts) = rem {
+                                            bg.write_batch_direct(&evts, false);
+                                        } else if let WalMsg::Flush(ack) = rem {
+                                            bg.flush_locked();
+                                            let _ = ack.send(());
+                                        }
+                                    }
                                     bg.flush_locked();
                                     return;
                                 }
@@ -420,6 +471,19 @@ impl DiskWal {
                             }
                         }
                         bg.flush_locked();
+                        if stop_bg.load(Ordering::Acquire) {
+                            break;
+                        }
+                    }
+                    // Boost priority temporarily so final WAL drain & index flush are never starved.
+                    set_wal_thread_priority(WalWriterPriority::Normal);
+                    while let Ok(rem) = rx.try_recv() {
+                        if let WalMsg::Batch(evts) = rem {
+                            bg.write_batch_direct(&evts, false);
+                        } else if let WalMsg::Flush(ack) = rem {
+                            bg.flush_locked();
+                            let _ = ack.send(());
+                        }
                     }
                     bg.flush_locked();
                 })
@@ -429,7 +493,7 @@ impl DiskWal {
             (None, None)
         };
 
-        Ok(Self { inner, tx, worker })
+        Ok(Self { inner, tx, worker, shutdown_flag })
     }
 
     pub fn flush(&self) {
@@ -597,8 +661,9 @@ impl DiskWal {
 
 impl Drop for DiskWal {
     fn drop(&mut self) {
+        self.shutdown_flag.store(true, Ordering::Release);
         if let Some(tx) = self.tx.take() {
-            let _ = tx.send(WalMsg::Shutdown);
+            let _ = tx.try_send(WalMsg::Shutdown);
         }
         if let Some(h) = self.worker.take() {
             let _ = h.join();

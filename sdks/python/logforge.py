@@ -104,7 +104,7 @@ class LogConfig:
     queue_capacity: int = 65536
     file_buffer_bytes: int = 64 * 1024
     flush_interval_ms: int = 250
-    writer_priority: str = "below_normal"  # "lowest" | "below_normal" | "normal"
+    writer_priority: str = "low"  # "low" | "lowest" | "below_normal" | "normal"
     circular_max_bytes: int = 0
     circular_segments: int = 4
     filter_spec: Optional[str] = None
@@ -280,8 +280,8 @@ def _set_current_thread_priority(priority: str) -> None:
         return
     try:
         import ctypes
-        p = (priority or "below_normal").strip().lower()
-        win_prio = -2 if p == "lowest" else (0 if p == "normal" else -1)
+        p = (priority or "low").strip().lower()
+        win_prio = -2 if p in ("low", "lowest") else (0 if p == "normal" else -1)
         kernel32 = ctypes.windll.kernel32
         handle = kernel32.GetCurrentThread()
         kernel32.SetThreadPriority(handle, win_prio)
@@ -432,6 +432,19 @@ class _BackgroundDispatcher:
             if time.monotonic() - self._last_flush >= self._flush_interval:
                 self._flush_file()
         self._flush_file()
+        # Boost priority temporarily on exit so final drain & close are never starved.
+        _set_current_thread_priority("normal")
+        while True:
+            try:
+                rem = self._queue.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                if rem is not None:
+                    self._handle_item(rem)
+            finally:
+                self._queue.task_done()
+        self._close_file()
 
     def _dispatch_item(self, line: str, pretty: str) -> None:
         if self._config.console_enabled:
@@ -1134,7 +1147,7 @@ class Log:
         queue_capacity: int = 65536,
         file_buffer_bytes: int = 64 * 1024,
         flush_interval_ms: int = 250,
-        writer_priority: str = "below_normal",
+        writer_priority: str = "low",
         tcp_endpoint: Optional[str] = None,
         udp_endpoint: Optional[str] = None,
         http_endpoint: Optional[str] = None,
@@ -1197,7 +1210,7 @@ class Log:
             cls._dispatcher = _BackgroundDispatcher(cfg) if needs_bg else None
             if cfg.enabled and cfg.flush_on_exit and not getattr(cls, "_exit_hook_installed", False):
                 cls._exit_hook_installed = True
-                atexit.register(lambda: cls.flush(1.0))
+                atexit.register(cls.shutdown)
             cls._recompute_effective_level()
 
     @classmethod

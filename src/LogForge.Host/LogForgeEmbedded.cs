@@ -30,6 +30,8 @@ public sealed class LogForgeEmbeddedOptions
     public string? DataDir { get; set; }
     public long WalMaxSegmentBytes { get; set; } = 10 * 1024 * 1024;
     public int WalMaxSegments { get; set; } = 10;
+    public long WalCircularMaxBytes { get; set; } = 0;
+    public ThreadPriority WalWriterPriority { get; set; } = ThreadPriority.Lowest;
     public bool CompressRotatedWalSegments { get; set; } = false;
     public bool TailSamplingEnabled { get; set; } = false;
     public RedactionOptions RedactionOptions { get; } = new();
@@ -102,6 +104,8 @@ public sealed class LogForgeEmbedded : IAsyncDisposable, IDisposable
                 DataDir = opts.DataDir,
                 MaxSegmentBytes = opts.WalMaxSegmentBytes,
                 MaxSegments = opts.WalMaxSegments,
+                CircularMaxBytes = opts.WalCircularMaxBytes,
+                WriterPriority = opts.WalWriterPriority,
                 CompressRotatedSegments = opts.CompressRotatedWalSegments,
                 TailSamplingEnabled = opts.TailSamplingEnabled
             };
