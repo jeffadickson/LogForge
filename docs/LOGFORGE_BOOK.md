@@ -104,12 +104,12 @@ Log.Configure(c =>
     c.Application = "LiveBarn.Capture";
     c.Machine = Environment.MachineName;
     c.RunId = "run-2026-11-29-01";
-    c.MinLevel = StaticLogLevel.Debug;
+    c.MinimumLevel = StaticLogLevel.Debug;
     c.ConsolePretty = true;
-    c.WithCaller = true;
+    c.IncludeCaller = true;
+    c.TcpEndpoint = "127.0.0.1:4560";
 });
-Log.AddTcpSink("127.0.0.1", 4560);
-Log.EnableBacktrace(capacity: 64, dumpOnLevel: StaticLogLevel.Error);
+Log.EnableBacktrace(capacity: 64, autoDumpOnError: true);
 ```
 
 ### 4.2 Structured Templates, Stages, Scopes & Evidence Artifacts
@@ -158,25 +158,42 @@ traceSource.Listeners.Add(forge.CreateTraceListener("LegacyWorker"));
 
 ## Chapter 5 — Rust, Python & C++20 Static SDKs
 
+### Queues and sinks
+
+The SDK records the time of the call, even when the writer is busy. Ordinarily the call copies the values and the normal-priority writer redacts them, runs sinks and builds JSON. A patcher, backtrace or caller-thread sink can move work into the call. C# also snapshots mutable values there.
+
+The queue reuses 64 KiB blocks. A record larger than a block gets a separate allocation. The default limits are 4 MiB of queued data and 1,048,576 records. The byte limit usually comes first. Each viewer connection has a separate sender and queue, so a slow viewer can fall behind while file output continues.
+
+The default policy drops the oldest waiting records to make room. Choose `Wait` when every record matters. A full sender queue can then stall the writer and eventually the logging call. Neither policy guarantees delivery to a disconnected viewer.
+
+A sink can still be running when the logging call returns. Flush and check for a timeout before reading the results. If the callback uses thread-local state, run it in the caller instead.
+
+| SDK | Wait for space | Run a sink in the caller |
+|---|---|---|
+| C# | `WhenFull = LogWhenFull.Wait` | `Log.AddSink(sink, LogSinkThread.Caller)` |
+| Rust | `when_full: WhenFull::Wait` | `Log::add_sink_on(SinkThread::Caller, level, None, sink)` |
+| Python | `when_full="wait"` | `Log.add_sink(sink, thread="caller")` |
+| C++ | `cfg.when_full = logforge::WhenFull::Wait` | Pass `logforge::SinkThread::Caller` as the fourth argument to `Log::add_sink` |
+
 ### 5.1 Rust (`sdks/rust/logforge`)
 ```rust
-use logforge::{lf_info, lf_warn, lf_success, lf_every_n, Log, LogConfig, RedactionMode};
+use logforge::{lf_every_n, lf_info, lf_success, Log, LogConfig, LogLevel};
 
-Log::configure(LogConfig {
-    application: "RustEncoder".into(),
-    run_id: Some("run-rs-01".into()),
-    redaction_mode: RedactionMode::HmacHash,
-    ..LogConfig::default()
-});
-Log::add_tcp_sink("127.0.0.1:4560");
-Log::enable_backtrace(32);
-
-let _stage = Log::stage("EncodeH264");
-let bound = Log::bind(&[("Camera", "cam-1".into())]);
-bound.info("Encoder ready");
-lf_info!("Frame encoded", "FrameId" => 42, "ElapsedMs" => 12.4);
-lf_every_n!(50, LogLevel::Debug, "Periodic status");
-lf_success!("Stream healthy");
+fn main() {
+    Log::configure(LogConfig {
+        application: "RustEncoder".into(),
+        run_id: Some("run-rs-01".into()),
+        tcp_endpoint: Some("127.0.0.1:4560".into()),
+        ..LogConfig::default()
+    });
+    {
+        let _stage = Log::stage("EncodeH264", [("Camera", "cam-1")]);
+        lf_info!("Frame encoded", "FrameId" => 42, "ElapsedMs" => 12.4);
+        lf_every_n!(50, LogLevel::Debug, "Periodic status");
+        lf_success!("Stream healthy");
+    }
+    Log::shutdown();
+}
 ```
 
 What still waits is written when `main` returns, also after a panic. On Windows, `std::process::exit` ends the program at once and loses it, so call `Log::shutdown()` before it.
@@ -196,9 +213,7 @@ def process_clip(clip_id: int):
         Log.success("Clip processed")
 ```
 
-Levels, filters, scopes, sinks and patchers are Python and run in the calling thread. The queue, the text, files, the console and connections belong to LogForge's C library
-(`sdks/c`), whose writer thread needs Python's interpreter lock only for the console (`sys.stdout`) and `https://`. `pip install ./sdks/python` compiles the library or takes it from `sdks/c/lib`; to use `logforge.py` straight
-from the repository, run `python sdks/c/build.py --local` once. Without a library, sinks work, and `Log.configure` with a file, the console or an endpoint raises an error that says what to do.
+Python writer-thread sinks receive the same values as the file, so a date arrives as text and a tuple as a list. They require the C library, as do file, console and network outputs. Install with `pip install ./sdks/python` or run `python sdks/c/build.py --local` to use the checkout directly. Caller-thread sinks work without the library.
 
 ### 5.3 C++20 (`sdks/cpp/include/logforge.hpp`)
 ```cpp
@@ -207,14 +222,16 @@ from the repository, run `python sdks/c/build.py --local` once. Without a librar
 int main() {
     logforge::LogConfig cfg;
     cfg.application = "CppMotorCtrl";
-    cfg.when_full = logforge::WhenFull::Wait; // Lose nothing; by default a full queue drops its oldest records
+    cfg.when_full = logforge::WhenFull::Wait;
+    cfg.tcp_endpoint = "127.0.0.1:4560";
     logforge::Log::configure(cfg);
-    logforge::Log::add_tcp_sink("127.0.0.1", 4560);
-
-    auto stage = logforge::Log::stage("ServoLoop");
-    LOGFORGE_INFO("Motor telemetry", logforge::kv("SupplyVoltage", logforge::quantity(24.1, "si.voltage", "V")));
-    LOGFORGE_EVERY_N(100, logforge::Level::Debug, "Encoder tick");
-    LOGFORGE_SUCCESS("Homing complete");
+    {
+        auto stage = logforge::Log::stage("ServoLoop");
+        logforge::Log::quantity("SupplyVoltage", 24.1, "si.voltage", "V");
+        LOGFORGE_EVERY_N(logforge::LogLevel::Debug, 100, "Encoder tick");
+        LOGFORGE_SUCCESS("Homing complete");
+    }
+    logforge::Log::shutdown();
 }
 ```
 
