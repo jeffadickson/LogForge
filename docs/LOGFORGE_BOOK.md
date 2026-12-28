@@ -183,17 +183,20 @@ lf_success!("Stream healthy");
 ```python
 from logforge import Log
 
-Log.configure(application="PyController", run_id="run-py-01", redact_mode="mask", redact_keys=["api_key"])
-Log.add_tcp_sink("127.0.0.1", 4560)
+Log.configure(application="PyController", run_id="run-py-01", tcp_endpoint="127.0.0.1:4560", redact_mode="mask", redact_keys=("api_key",))
 Log.enable_remote_level_control("http://127.0.0.1:5177/api/control/levels", application="PyController")
 
 @Log.catch(reraise=False)
 def process_clip(clip_id: int):
-    with Log.stage("ProcessClip"), Log.bind(ClipNumber=clip_id):
-        Log.info_template("Processing clip {clip_id}", clip_id)
-        Log.quantity("SupplyVoltage", 3.31, kind="si.voltage", unit="V", uncertainty=0.02)
+    with Log.stage("ProcessClip", ClipNumber=clip_id):
+        Log.log_template("Info", "Processing clip {ClipNumber}", ClipNumber=clip_id)
+        Log.quantity("SupplyVoltage", 3.31, "si.voltage", display_unit="V", standard_uncertainty=0.02)
         Log.success("Clip processed")
 ```
+
+Levels, filters, scopes, sinks and patchers are Python and run in the calling thread. The queue, the text, files, the console and connections belong to LogForge's C library
+(`sdks/c`), whose writer thread needs Python's interpreter lock only for the console (`sys.stdout`) and `https://`. `pip install ./sdks/python` compiles the library or takes it from `sdks/c/lib`; to use `logforge.py` straight
+from the repository, run `python sdks/c/build.py --local` once. Without a library, sinks work, and `Log.configure` with a file, the console or an endpoint raises an error that says what to do.
 
 ### 5.3 C++20 (`sdks/cpp/include/logforge.hpp`)
 ```cpp

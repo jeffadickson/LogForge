@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "logforge-sdk"
 version = "2.0.0"
-description = "Zero-dependency static-only structured logger SDK for LogForge with async contextvars, zero-eval disabled fast paths, and SharpUnits envelopes."
+description = "Static-only structured logger SDK for LogForge with async contextvars, zero-eval disabled fast paths, and SharpUnits envelopes."
 requires-python = ">=3.10"
 license = { text = "MIT" }
 authors = [{ name = "Jeff Dickson" }]

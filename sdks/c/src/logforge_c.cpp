@@ -2,11 +2,13 @@
 
 #include "logforge_c.h"
 
+#define LOGFORGE_UTF8_PATHS
 #include "logforge.hpp"
 
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
 
 using namespace logforge;
 
@@ -45,6 +47,8 @@ std::optional<std::string> optional_text(lf_string s) { return s.data ? std::opt
 lf_string view(const std::string& s) { return {s.data(), s.size()}; }
 lf_string view(const std::optional<std::string>& s) { return s ? view(*s) : lf_string{nullptr, 0}; }
 
+std::vector<Field> fields_of(const lf_field* fields, size_t count);
+
 Value value_of(const lf_field& field) {
     switch (field.type) {
         case LF_BOOL: return field.value.i != 0;
@@ -57,14 +61,89 @@ Value value_of(const lf_field& field) {
                                      q->has_uncertainty ? std::optional<double>(q->standard_uncertainty) : std::nullopt};
             }
             break;
+        case LF_LIST: {
+            ListValue list;
+            list.items.reserve(field.value.items.size);
+            for (size_t i = 0; i < field.value.items.size; ++i) list.items.push_back(value_of(field.value.items.data[i]));
+            return list;
+        }
+        case LF_MAP: return MapValue{fields_of(field.value.items.data, field.value.items.size)};
     }
     return std::monostate{};
 }
 
+// Reads the block of an LF_PACKED field.
+class PackedFields {
+public:
+    explicit PackedFields(lf_string block) : entries_(block.data), end_(block.data + block.size), text_(block.data) {
+        const auto count = number<int64_t>(entries_);
+        if (count < 0 || count > (end_ - entries_) / 16) throw std::invalid_argument("a packed block is too short");
+        text_ = entries_ + count * 16;
+        left_ = count;
+    }
+
+    void read_all(std::vector<Field>& out) {
+        out.reserve(out.size() + static_cast<size_t>(left_));
+        while (left_ > 0) out.push_back(next());
+    }
+
+private:
+    template <typename T>
+    static T number(const char*& at) {
+        T n;
+        std::memcpy(&n, at, sizeof(n));
+        at += sizeof(n);
+        return n;
+    }
+
+    std::string next_text(int64_t size) {
+        if (size < 0 || size > end_ - text_) throw std::invalid_argument("a packed text is too long");
+        std::string out(text_, static_cast<size_t>(size));
+        text_ += size;
+        return out;
+    }
+
+    Field next() {
+        if (left_-- <= 0) throw std::invalid_argument("a packed list is too long");
+        const auto type = number<int32_t>(entries_);
+        const auto key_size = number<int32_t>(entries_);
+        const char* value = entries_;
+        const auto n = number<int64_t>(entries_);
+        Field out(next_text(key_size), std::monostate{});
+        switch (type) {
+            case LF_BOOL: out.second = n != 0; break;
+            case LF_INT: out.second = n; break;
+            case LF_FLOAT: out.second = number<double>(value); break;
+            case LF_TEXT: out.second = next_text(n); break;
+            case LF_LIST: {
+                ListValue list;
+                for (int64_t i = 0; i < n; ++i) list.items.push_back(next().second);
+                out.second = std::move(list);
+                break;
+            }
+            case LF_MAP: {
+                MapValue map;
+                for (int64_t i = 0; i < n; ++i) map.items.push_back(next());
+                out.second = std::move(map);
+                break;
+            }
+        }
+        return out;
+    }
+
+    const char* entries_;
+    const char* end_;
+    const char* text_;
+    int64_t left_ = 0;
+};
+
 std::vector<Field> fields_of(const lf_field* fields, size_t count) {
     std::vector<Field> out;
     out.reserve(count);
-    for (size_t i = 0; i < count; ++i) out.emplace_back(text(fields[i].key), value_of(fields[i]));
+    for (size_t i = 0; i < count; ++i) {
+        if (fields[i].type == LF_PACKED) PackedFields(fields[i].value.text).read_all(out);
+        else out.emplace_back(text(fields[i].key), value_of(fields[i]));
+    }
     return out;
 }
 
@@ -91,8 +170,9 @@ LogRecord record_of(const lf_record& r) {
     out.process_id = static_cast<int>(r.process_id);
     out.stage = optional_text(r.stage);
     if (r.has_elapsed) out.elapsed_ms = r.elapsed_ms;
-    for (size_t i = 0; i < r.field_count; ++i) out.properties[text(r.fields[i].key)] = value_of(r.fields[i]);
+    for (auto& [key, value] : fields_of(r.fields, r.field_count)) out.properties[std::move(key)] = std::move(value);
     out.artifacts = artifacts_of(r.artifacts, r.artifact_count);
+    out.thread_id = r.thread_id;
     return out;
 }
 
@@ -101,35 +181,12 @@ class RecordView {
 public:
     explicit RecordView(const LogRecord& r) {
         fields_.reserve(r.properties.size());
-        quantities_.reserve(r.properties.size());
-        for (const auto& [key, value] : r.properties) {
-            lf_field field{};
-            field.key = view(key);
-            if (const auto* b = std::get_if<bool>(&value)) {
-                field.type = LF_BOOL;
-                field.value.i = *b;
-            } else if (const auto* i = std::get_if<int64_t>(&value)) {
-                field.type = LF_INT;
-                field.value.i = *i;
-            } else if (const auto* f = std::get_if<double>(&value)) {
-                field.type = LF_FLOAT;
-                field.value.f = *f;
-            } else if (const auto* s = std::get_if<std::string>(&value)) {
-                field.type = LF_TEXT;
-                field.value.text = view(*s);
-            } else if (const auto* q = std::get_if<QuantityValue>(&value)) {
-                quantities_.push_back({view(q->kind), view(q->display_unit), q->si_value, q->standard_uncertainty.value_or(0.0),
-                                       q->standard_uncertainty.has_value()});
-                field.type = LF_QUANTITY;
-                field.value.quantity = &quantities_.back();
-            }
-            fields_.push_back(field);
-        }
+        for (const auto& [key, value] : r.properties) fields_.push_back(field_of(key, value));
         artifacts_.reserve(r.artifacts.size());
         for (const auto& a : r.artifacts) artifacts_.push_back({view(a.kind), view(a.path), view(a.label), view(a.mime_type)});
         record_ = {static_cast<int32_t>(r.level), r.elapsed_ms.has_value(), r.process_id, r.elapsed_ms.value_or(0.0),
                    view(r.timestamp_utc), view(r.logger), view(r.message), view(r.exception), view(r.run_id), view(r.machine),
-                   view(r.application), view(r.stage), fields_.data(), fields_.size(), artifacts_.data(), artifacts_.size()};
+                   view(r.application), view(r.stage), fields_.data(), fields_.size(), artifacts_.data(), artifacts_.size(), r.thread_id};
     }
     RecordView(const RecordView&) = delete;
     RecordView& operator=(const RecordView&) = delete;
@@ -137,8 +194,51 @@ public:
     const lf_record* get() const { return &record_; }
 
 private:
+    lf_field field_of(const std::string& key, const Value& value) {
+        lf_field field{};
+        field.key = view(key);
+        if (const auto* b = std::get_if<bool>(&value)) {
+            field.type = LF_BOOL;
+            field.value.i = *b;
+        } else if (const auto* i = std::get_if<int64_t>(&value)) {
+            field.type = LF_INT;
+            field.value.i = *i;
+        } else if (const auto* f = std::get_if<double>(&value)) {
+            field.type = LF_FLOAT;
+            field.value.f = *f;
+        } else if (const auto* s = std::get_if<std::string>(&value)) {
+            field.type = LF_TEXT;
+            field.value.text = view(*s);
+        } else if (const auto* q = std::get_if<QuantityValue>(&value)) {
+            quantities_.push_back({view(q->kind), view(q->display_unit), q->si_value, q->standard_uncertainty.value_or(0.0),
+                                   q->standard_uncertainty.has_value()});
+            field.type = LF_QUANTITY;
+            field.value.quantity = &quantities_.back();
+        } else if (const auto* list = std::get_if<ListValue>(&value)) {
+            static const std::string no_name;
+            std::vector<lf_field> items;
+            items.reserve(list->items.size());
+            for (const auto& item : list->items) items.push_back(field_of(no_name, item));
+            field.type = LF_LIST;
+            field.value.items = kept(std::move(items));
+        } else if (const auto* map = std::get_if<MapValue>(&value)) {
+            std::vector<lf_field> items;
+            items.reserve(map->items.size());
+            for (const auto& [name, item] : map->items) items.push_back(field_of(name, item));
+            field.type = LF_MAP;
+            field.value.items = kept(std::move(items));
+        }
+        return field;
+    }
+
+    lf_fields kept(std::vector<lf_field> items) {
+        nested_.push_back(std::move(items));
+        return {nested_.back().data(), nested_.back().size()};
+    }
+
     std::vector<lf_field> fields_;
-    std::vector<lf_quantity> quantities_;
+    std::deque<lf_quantity> quantities_; // Both keep their addresses while they grow
+    std::deque<std::vector<lf_field>> nested_;
     std::vector<lf_artifact> artifacts_;
     lf_record record_{};
 };
@@ -229,6 +329,7 @@ int32_t lf_configure(const lf_config* config) {
         out.max_file_bytes = c.max_file_bytes;
         out.file_retention = static_cast<size_t>(c.file_retention);
         out.compress_rotated_files = c.compress_rotated_files != 0;
+        if (c.zip_rotated_files != 0) out.file_compression = "zip";
         out.roll_interval = static_cast<RollInterval>(c.roll_interval);
         out.max_age_days = c.max_age_days;
         out.max_total_bytes = c.max_total_bytes;
@@ -254,6 +355,8 @@ int32_t lf_configure(const lf_config* config) {
         for (size_t i = 0; i < c.redact_key_count; ++i) out.redact_keys.push_back(text(c.redact_keys[i]));
         out.sampling_initial = static_cast<size_t>(c.sampling_initial);
         out.sampling_thereafter = static_cast<size_t>(c.sampling_thereafter);
+        if (const auto fn = c.console_output) out.console_output = [fn, user = c.output_user](const std::string& s) { fn(user, view(s)); };
+        if (const auto fn = c.http_output) out.http_output = [fn, user = c.output_user](const std::string& s) { return fn(user, view(s)) != 0; };
         Log::configure(std::move(out));
         return 1;
     });
@@ -283,8 +386,16 @@ void lf_log(const lf_event* e) {
         if (!Log::is_enabled(level)) return;
         Log::emit(level, text(e->message), optional_text(e->exception), optional_text(e->logger), optional_text(e->stage),
                   e->has_elapsed ? std::optional<double>(e->elapsed_ms) : std::nullopt,
-                  artifacts_of(e->artifacts, e->artifact_count), fields_of(e->fields, e->field_count));
+                  artifacts_of(e->artifacts, e->artifact_count), fields_of(e->fields, e->field_count), e->thread_id);
     });
+}
+
+void lf_write_record(const lf_record* record) {
+    guarded([&] { Log::write_record(record_of(*record)); });
+}
+
+void lf_after_fork(void) {
+    guarded([] { Log::after_fork_in_child(); });
 }
 
 void lf_scope_push(const lf_field* fields, size_t field_count) {

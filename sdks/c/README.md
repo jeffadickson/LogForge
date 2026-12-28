@@ -23,10 +23,19 @@ lf_shutdown();
 | | Command | Result in `sdks/c/lib/<system>-<processor>` |
 |---|---|---|
 | Shared, for all six systems, from any of them | `python sdks/c/build.py` (needs [Zig](https://ziglang.org): `pip install ziglang`) | `logforge_c.dll`, `liblogforge_c.so`, `liblogforge_c.dylib`, about 800 KB each |
+| Shared, for this computer | `python sdks/c/build.py --local` (needs a C++20 compiler) | the same names |
 | Static, for this computer | `python sdks/c/build.py --static` (needs a C++20 compiler) | `logforge_c.lib`, `liblogforge_c.a` |
 
 The shared libraries need nothing but the system: Windows 10, glibc 2.28 or macOS 11. The static one leaves the C++ library to the program that takes it.
 `lib` isn't in the repository.
+
+## Python
+
+`sdks/python` calls the library with `ctypes`. `sdks/python/setup.py` puts it into the package; `LOGFORGE_TARGET=windows-x86_64 pip wheel ./sdks/python` makes the package for another system.
+`logforge.py` looks at `LOGFORGE_C_LIBRARY`, then beside itself in `logforge_native`, then in `sdks/c/lib`, and refuses a library with another `LF_ABI_VERSION`.
+
+For languages where making many C structs is slow there is `LF_PACKED`: all fields of a call in one block of memory. A language that keeps its own levels, sinks and patchers hands finished
+records to `lf_write_record`. After a `fork()`, the child calls `lf_after_fork` first.
 
 ## Test
 

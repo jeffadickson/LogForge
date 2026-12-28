@@ -70,7 +70,7 @@ int main(int argc, char** argv) {
     char line[4096];
     FILE* file;
     uint64_t id;
-    int lines = 0;
+    int lines = 0, count_before;
 
     memset(&seen, 0, sizeof(seen));
     CHECK(lf_abi_version() == LF_ABI_VERSION);
@@ -121,6 +121,64 @@ int main(int argc, char** argv) {
     CHECK(seen.count == 1 && seen.dropped == 1);
     lf_clear_patchers();
 
+    { /* lists, maps, a packed block, and a finished record */
+        static const char packed_text[] = "kPortNamebox";
+        lf_field items[2], nested[2];
+        lf_record record;
+        char block[8 + 4 * 16 + 12];
+        char* at = block;
+        const int64_t count = 4;
+        const struct { int32_t type, key; int64_t value; } entries[4] = {{LF_LIST, 1, 1}, {LF_BOOL, 0, 1}, {LF_INT, 4, 80}, {LF_TEXT, 4, 3}};
+        memcpy(at, &count, 8);
+        memcpy(at + 8, entries, sizeof(entries));
+        memcpy(at + 8 + sizeof(entries), packed_text, 12);
+
+        items[0] = text_field("password", "abc");
+        items[1] = text_field("safe", "x");
+        nested[0] = text_field("Map", NULL);
+        nested[0].type = LF_MAP;
+        nested[0].value.items.data = items;
+        nested[0].value.items.size = 2;
+        nested[1] = text_field("List", NULL);
+        nested[1].type = LF_LIST;
+        nested[1].value.items.data = nested;
+        nested[1].value.items.size = 1;
+        id = lf_add_sink(sink, &seen, NULL, LF_INFO, LF_SINK_ON_WRITER);
+        event.level = LF_INFO;
+        event.fields = nested;
+        event.field_count = 2;
+        event.thread_id = 77;
+        lf_log(&event);
+        CHECK(lf_flush(5000));
+        CHECK(strstr(seen.json, "\"threadId\":77"));
+        CHECK(strstr(seen.json, "\"properties\":{\"List\":[{\"password\":\"[REDACTED]\",\"safe\":\"x\"}],"
+                                "\"Map\":{\"password\":\"[REDACTED]\",\"safe\":\"x\"}}"));
+
+        memset(&fields[0], 0, sizeof(fields[0]));
+        fields[0].type = LF_PACKED;
+        fields[0].value.text.data = block;
+        fields[0].value.text.size = sizeof(block);
+        event.fields = fields;
+        event.field_count = 1;
+        lf_log(&event);
+        CHECK(lf_flush(5000));
+        CHECK(strstr(seen.json, "\"properties\":{\"Name\":\"box\",\"Port\":80,\"k\":[true]}"));
+        count_before = seen.count;
+        fields[0].value.text.size = 60; /* cut off: refused, not read past its end */
+        lf_log(&event);
+
+        memset(&record, 0, sizeof(record));
+        record.level = LF_WARN;
+        record.timestamp_utc = str("2026-01-02T03:04:05Z");
+        record.message = str("finished");
+        lf_write_record(&record);
+        CHECK(lf_flush(5000));
+        CHECK(seen.count == count_before); /* sinks don't get finished records */
+        CHECK(lf_remove_sink(id));
+        event.field_count = 0;
+        event.level = LF_DEBUG;
+    }
+
     lf_set_filter(str("warn"));
     CHECK(*lf_level_address() == LF_WARN);
     lf_log(&event);
@@ -132,7 +190,7 @@ int main(int argc, char** argv) {
     CHECK(file);
     while (fgets(line, sizeof(line), file)) ++lines;
     fclose(file);
-    CHECK(lines == 2);
+    CHECK(lines == 5);
     remove(path);
     CHECK(lf_crc32("123456789", 9) == 0xCBF43926u);
     puts("PASS: the C interface");

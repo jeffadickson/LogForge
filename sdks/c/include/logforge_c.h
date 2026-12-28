@@ -29,10 +29,10 @@ extern "C" {
 #endif
 
 /* Changes when a function or a struct changes. Compare with lf_abi_version(). */
-#define LF_ABI_VERSION 1
+#define LF_ABI_VERSION 2
 
 enum { LF_TRACE = 0, LF_DEBUG = 1, LF_INFO = 2, LF_WARN = 3, LF_ERROR = 4, LF_FATAL = 5, LF_OFF = 99 };
-enum { LF_NULL = 0, LF_BOOL = 1, LF_INT = 2, LF_FLOAT = 3, LF_TEXT = 4, LF_QUANTITY = 5 };
+enum { LF_NULL = 0, LF_BOOL = 1, LF_INT = 2, LF_FLOAT = 3, LF_TEXT = 4, LF_QUANTITY = 5, LF_LIST = 6, LF_MAP = 7, LF_PACKED = 8 };
 enum { LF_REDACT_ERASE = 0, LF_REDACT_MASK = 1, LF_REDACT_HMAC = 2 };
 enum { LF_ROLL_NONE = 0, LF_ROLL_HOURLY = 1, LF_ROLL_DAILY = 2 };
 enum { LF_PRIORITY_LOWEST = 0, LF_PRIORITY_BELOW_NORMAL = 1, LF_PRIORITY_NORMAL = 2 };
@@ -52,14 +52,28 @@ typedef struct lf_quantity {
     int32_t has_uncertainty;
 } lf_quantity;
 
+/* LF_PACKED is for languages where making many C structs is slow, such as Python. One field of that type stands for any
+ * number of fields. Its key is unused, and value.text is one block of memory, in the processor's byte order and without gaps:
+ *   int64  number of entries
+ *   entries of 16 bytes: int32 type, int32 length of the key, and 8 bytes: an int64 (LF_BOOL, LF_INT), a double (LF_FLOAT),
+ *          the length of the text (LF_TEXT), or the number of items (LF_LIST, LF_MAP), whose entries follow right after it
+ *   the text of all entries in the same order: the key, then the value if it is a text
+ * It can't hold LF_QUANTITY and LF_PACKED. */
+
+typedef struct lf_fields {
+    const struct lf_field* data;
+    size_t size;
+} lf_fields;
+
 typedef struct lf_field {
-    lf_string key;
-    int32_t type; /* LF_NULL to LF_QUANTITY */
+    lf_string key; /* Unused in a list */
+    int32_t type; /* LF_NULL to LF_PACKED */
     union {
         int64_t i; /* LF_BOOL (0 or 1) and LF_INT */
         double f;
         lf_string text;
         const lf_quantity* quantity;
+        lf_fields items; /* LF_LIST and LF_MAP */
     } value;
 } lf_field;
 
@@ -83,6 +97,7 @@ typedef struct lf_event {
     size_t field_count;
     const lf_artifact* artifacts;
     size_t artifact_count;
+    uint64_t thread_id; /* 0: the system's number of the calling thread */
 } lf_event;
 
 /* A finished record, as sinks and patchers get it. */
@@ -103,7 +118,12 @@ typedef struct lf_record {
     size_t field_count;
     const lf_artifact* artifacts;
     size_t artifact_count;
+    uint64_t thread_id;
 } lf_record;
+
+/* Takes the place of the console or of the library's own HTTP. It runs on the writer thread. The text is valid only during the
+ * call. The result counts for HTTP only: 1 if the text arrived, 0 to keep it in the spool. */
+typedef int32_t (*lf_output_fn)(void* user, lf_string text);
 
 /* Fill it with lf_config_init first. Then a program built for an older header still works. */
 typedef struct lf_config {
@@ -145,6 +165,10 @@ typedef struct lf_config {
     int32_t compress_rotated_files;
     int32_t redact_enabled;
     int32_t flush_on_exit;
+    int32_t zip_rotated_files; /* with compress_rotated_files: .zip instead of .gz */
+    lf_output_fn console_output; /* NULL: standard output. Gets one or more whole lines */
+    lf_output_fn http_output;    /* NULL: the library's own HTTP, which has no https. Gets the body of one POST */
+    void* output_user;
 } lf_config;
 
 LF_API int32_t lf_abi_version(void);
@@ -162,6 +186,10 @@ LF_API void lf_set_global_property(const lf_field* field);
 LF_API const int32_t* lf_level_address(void);
 
 LF_API void lf_log(const lf_event* event);
+/* For a program that has its own levels, sinks and patchers: writes a finished record as it is. */
+LF_API void lf_write_record(const lf_record* record);
+/* Call it first in the child of a fork(). The child gets its own writer; the parent keeps what was waiting. */
+LF_API void lf_after_fork(void);
 LF_API void lf_scope_push(const lf_field* fields, size_t field_count);
 LF_API void lf_scope_pop(void);
 

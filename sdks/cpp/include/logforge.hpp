@@ -45,6 +45,7 @@
 #include <iterator>
 #include <map>
 #include <memory>
+#include <new>
 #include <mutex>
 #include <optional>
 #include <source_location>
@@ -60,6 +61,10 @@
 
 #ifdef _WIN32
 #include <process.h>
+#elif defined(__APPLE__)
+#include <pthread.h>
+#elif defined(__linux__)
+#include <sys/syscall.h>
 #endif
 
 namespace logforge {
@@ -94,8 +99,18 @@ struct QuantityValue {
     std::optional<double> standard_uncertainty;
 };
 
-using Value = std::variant<std::monostate, bool, int64_t, double, std::string, QuantityValue>;
+struct ListValue;
+struct MapValue;
+using Value = std::variant<std::monostate, bool, int64_t, double, std::string, QuantityValue, ListValue, MapValue>;
 using Field = std::pair<std::string, Value>;
+
+struct ListValue {
+    std::vector<Value> items;
+};
+
+struct MapValue {
+    std::vector<Field> items;
+};
 
 struct Artifact {
     std::string kind;
@@ -118,6 +133,7 @@ struct LogRecord {
     std::optional<double> elapsed_ms;
     std::map<std::string, Value> properties;
     std::vector<Artifact> artifacts;
+    uint64_t thread_id = 0; // The system's number of the thread that logged; 0 isn't written
 };
 
 enum class RedactionMode {
@@ -163,6 +179,7 @@ struct LogConfig {
     uint64_t max_file_bytes = 10ULL * 1024ULL * 1024ULL;
     size_t file_retention = 5;
     bool compress_rotated_files = false;
+    std::string file_compression = "gz"; // or "zip"
     RollInterval roll_interval = RollInterval::None;
     uint32_t max_age_days = 0;
     uint64_t max_total_bytes = 0;
@@ -193,6 +210,10 @@ struct LogConfig {
     };
     size_t sampling_initial = 0;
     size_t sampling_thereafter = 0;
+    // Take the place of the console and of our own HTTP, on the writer thread. The first gets the text of one or more
+    // lines; the second the body of one POST to http_endpoint, and returns whether it arrived. They must not throw.
+    std::function<void(const std::string&)> console_output;
+    std::function<bool(const std::string&)> http_output;
 };
 
 namespace detail {
@@ -244,9 +265,40 @@ inline int current_pid() {
 #endif
 }
 
+inline uint64_t system_thread_id() {
+#if defined(_WIN32)
+    return GetCurrentThreadId();
+#elif defined(__APPLE__)
+    uint64_t number = 0;
+    pthread_threadid_np(nullptr, &number);
+    return number;
+#elif defined(__linux__)
+    return static_cast<uint64_t>(syscall(SYS_gettid));
+#else
+    return static_cast<uint64_t>(std::hash<std::thread::id>{}(std::this_thread::get_id()));
+#endif
+}
+
+// The system's number of this thread. Asking for it costs a system call, so it is kept.
+inline uint64_t& current_thread_id() {
+    thread_local uint64_t id = 0;
+    if (id == 0) id = system_thread_id();
+    return id;
+}
+
+// Text as the path of a file. The C interface takes UTF-8 on Windows too, where a narrow text is otherwise in the
+// system's code page.
+inline std::filesystem::path path_of(const std::string& text) {
+#if defined(_WIN32) && defined(LOGFORGE_UTF8_PATHS)
+    return std::filesystem::path(std::u8string(text.begin(), text.end()));
+#else
+    return std::filesystem::path(text);
+#endif
+}
+
 inline std::string iso_utc(std::chrono::system_clock::time_point when) {
     using namespace std::chrono;
-    const auto ms = duration_cast<milliseconds>(when.time_since_epoch()) % 1000;
+    const auto us = duration_cast<microseconds>(when.time_since_epoch()) % 1000000;
     const std::time_t tt = system_clock::to_time_t(when);
     std::tm tm_utc{};
 #ifdef _WIN32
@@ -256,7 +308,7 @@ inline std::string iso_utc(std::chrono::system_clock::time_point when) {
 #endif
     char text[40];
     const size_t length = std::strftime(text, sizeof(text), "%Y-%m-%dT%H:%M:%S", &tm_utc);
-    std::snprintf(text + length, sizeof(text) - length, ".%03dZ", static_cast<int>(ms.count()));
+    std::snprintf(text + length, sizeof(text) - length, ".%06dZ", static_cast<int>(us.count()));
     return text;
 }
 
@@ -320,6 +372,73 @@ inline void append_json_string(std::string& out, std::string_view s) {
     out.push_back('"');
 }
 
+inline void append_json_number(std::string& out, double v) {
+    if (std::isfinite(v)) append_number(out, v);
+    else out += "null";
+}
+
+inline void append_json_value(std::string& out, const Value& value) {
+    std::visit([&](const auto& v) {
+        using T = std::decay_t<decltype(v)>;
+        if constexpr (std::is_same_v<T, std::monostate>) {
+            out += "null";
+        } else if constexpr (std::is_same_v<T, bool>) {
+            out += (v ? "true" : "false");
+        } else if constexpr (std::is_same_v<T, int64_t>) {
+            out += std::to_string(v);
+        } else if constexpr (std::is_same_v<T, double>) {
+            append_json_number(out, v);
+        } else if constexpr (std::is_same_v<T, std::string>) {
+            append_json_string(out, v);
+        } else if constexpr (std::is_same_v<T, QuantityValue>) {
+            out += "{\"version\":1,\"kind\":";
+            append_json_string(out, v.kind);
+            out += ",\"siValue\":";
+            append_json_number(out, v.si_value);
+            if (v.display_unit) {
+                out += ",\"displayUnit\":";
+                append_json_string(out, *v.display_unit);
+            }
+            if (v.standard_uncertainty) {
+                out += ",\"standardUncertainty\":";
+                append_json_number(out, *v.standard_uncertainty);
+            }
+            out.push_back('}');
+        } else if constexpr (std::is_same_v<T, ListValue>) {
+            out.push_back('[');
+            for (size_t i = 0; i < v.items.size(); ++i) {
+                if (i > 0) out.push_back(',');
+                append_json_value(out, v.items[i]);
+            }
+            out.push_back(']');
+        } else if constexpr (std::is_same_v<T, MapValue>) {
+            out.push_back('{');
+            for (size_t i = 0; i < v.items.size(); ++i) {
+                if (i > 0) out.push_back(',');
+                append_json_string(out, v.items[i].first);
+                out.push_back(':');
+                append_json_value(out, v.items[i].second);
+            }
+            out.push_back('}');
+        }
+    }, value);
+}
+
+// The memory that a value holds besides itself
+inline size_t heap_bytes(const Value& value) noexcept {
+    size_t sum = 0;
+    if (const auto* text = std::get_if<std::string>(&value)) {
+        sum = text->capacity();
+    } else if (const auto* list = std::get_if<ListValue>(&value)) {
+        sum = list->items.capacity() * sizeof(Value);
+        for (const auto& item : list->items) sum += heap_bytes(item);
+    } else if (const auto* map = std::get_if<MapValue>(&value)) {
+        sum = map->items.capacity() * sizeof(Field);
+        for (const auto& [name, item] : map->items) sum += name.capacity() + heap_bytes(item);
+    }
+    return sum;
+}
+
 inline std::string serialize_record(const LogRecord& r) {
     std::string out;
     out.reserve(300);
@@ -339,6 +458,7 @@ inline std::string serialize_record(const LogRecord& r) {
     add_str("machine", r.machine, true);
     add_str("application", r.application, true);
     out += ",\"processId\":" + std::to_string(r.process_id);
+    if (r.thread_id != 0) out += ",\"threadId\":" + std::to_string(r.thread_id);
     if (r.stage) add_str("stage", *r.stage, true);
     if (r.elapsed_ms) {
         if (std::isfinite(*r.elapsed_ms)) {
@@ -358,50 +478,7 @@ inline std::string serialize_record(const LogRecord& r) {
         first = false;
         append_json_string(out, k);
         out.push_back(':');
-        std::visit([&](const auto& v) {
-            using T = std::decay_t<decltype(v)>;
-            if constexpr (std::is_same_v<T, std::monostate>) {
-                out += "null";
-            } else if constexpr (std::is_same_v<T, bool>) {
-                out += (v ? "true" : "false");
-            } else if constexpr (std::is_same_v<T, int64_t>) {
-                out += std::to_string(v);
-            } else if constexpr (std::is_same_v<T, double>) {
-                if (std::isfinite(v)) {
-                    append_number(out, v);
-                } else {
-                    out += "null";
-                }
-            } else if constexpr (std::is_same_v<T, std::string>) {
-                append_json_string(out, v);
-            } else if constexpr (std::is_same_v<T, QuantityValue>) {
-                out += "{\"version\":1,";
-                append_json_string(out, "kind");
-                out.push_back(':');
-                append_json_string(out, v.kind);
-                if (std::isfinite(v.si_value)) {
-                    out += ",\"siValue\":";
-                    append_number(out, v.si_value);
-                } else {
-                    out += ",\"siValue\":null";
-                }
-                if (v.display_unit) {
-                    out.push_back(',');
-                    append_json_string(out, "displayUnit");
-                    out.push_back(':');
-                    append_json_string(out, *v.display_unit);
-                }
-                if (v.standard_uncertainty) {
-                    if (std::isfinite(*v.standard_uncertainty)) {
-                        out += ",\"standardUncertainty\":";
-                        append_number(out, *v.standard_uncertainty);
-                    } else {
-                        out += ",\"standardUncertainty\":null";
-                    }
-                }
-                out.push_back('}');
-            }
-        }, val);
+        append_json_value(out, val);
     }
     out.push_back('}');
 
@@ -630,20 +707,22 @@ struct PendingRecord {
     std::optional<std::string> stage;
     std::optional<double> elapsed_ms;
     std::vector<Artifact> artifacts;
+    uint64_t thread_id = 0;
     std::vector<Field> fields; // Those of open scopes first; a later one wins
+    bool finished = false; // ready goes past the sinks
     std::unique_ptr<LogRecord> ready; // Set, and everything else unused, if a sink or patcher needed the whole record
 
     size_t bytes() const noexcept {
         size_t sum = sizeof(*this) + message.capacity() + fields.capacity() * sizeof(Field) + artifacts.capacity() * sizeof(Artifact);
         if (exception) sum += exception->capacity();
         for (const auto& [name, value] : fields) {
-            if (const auto* text = std::get_if<std::string>(&value)) sum += text->capacity();
+            sum += heap_bytes(value);
         }
         if (ready) {
             sum += sizeof(LogRecord) + ready->message.capacity() + ready->properties.size() * (sizeof(Field) + 48);
             if (ready->exception) sum += ready->exception->capacity();
             for (const auto& [name, value] : ready->properties) {
-                if (const auto* text = std::get_if<std::string>(&value)) sum += text->capacity();
+                sum += heap_bytes(value);
             }
         }
         return sum;
@@ -762,6 +841,10 @@ inline std::string format_value_inline(const Value& val) {
             oss << v;
         } else if constexpr (std::is_same_v<T, QuantityValue>) {
             oss << number_text(v.si_value) << ' ' << v.display_unit.value_or("SI");
+        } else {
+            std::string json;
+            append_json_value(json, val);
+            oss << json;
         }
     }, val);
     return oss.str();
@@ -877,41 +960,52 @@ inline std::string hmac_token(std::string key, const std::string& value) {
     return out;
 }
 
+inline Value redacted(const Value& value, const LogConfig& cfg) {
+    if (cfg.redact_mode == RedactionMode::Mask) {
+        const auto raw = format_value_inline(value);
+        std::string masked = "****";
+        if (raw.size() > 4) {
+            size_t from = raw.size(); // The last four characters, which can be longer in UTF-8
+            for (int left = 4; left > 0 && from > 0;) {
+                if ((static_cast<unsigned char>(raw[--from]) & 0xC0) != 0x80) --left;
+            }
+            if (from > 0) masked = "***" + raw.substr(from);
+        }
+        return masked;
+    }
+    if (cfg.redact_mode == RedactionMode::HmacHash) {
+        // A quantity's number without its unit, and nothing for null, as in the other languages
+        std::string raw;
+        if (const auto* quantity = std::get_if<QuantityValue>(&value)) raw = number_text(quantity->si_value);
+        else if (!std::holds_alternative<std::monostate>(value)) raw = format_value_inline(value);
+        return hmac_token(cfg.redact_hmac_key, raw);
+    }
+    return std::string("[REDACTED]");
+}
+
+// Hides the secrets inside a list or map.
+inline void redact_nested(Value& value, const std::vector<std::string>& lower_keys, const LogConfig& cfg);
+
+inline void redact_field(const std::string& name, Value& value, const std::vector<std::string>& lower_keys, const LogConfig& cfg) {
+    const auto lower = lower_ascii(name);
+    if (!lower.empty() && std::find(lower_keys.begin(), lower_keys.end(), lower) != lower_keys.end()) value = redacted(value, cfg);
+    else redact_nested(value, lower_keys, cfg);
+}
+
+inline void redact_nested(Value& value, const std::vector<std::string>& lower_keys, const LogConfig& cfg) {
+    if (auto* list = std::get_if<ListValue>(&value)) {
+        for (auto& item : list->items) redact_nested(item, lower_keys, cfg);
+    } else if (auto* map = std::get_if<MapValue>(&value)) {
+        for (auto& [name, item] : map->items) redact_field(name, item, lower_keys, cfg);
+    }
+}
+
 inline void redact_record_if_enabled(LogRecord& rec, const LogConfig& cfg) {
     if (!cfg.redact_enabled || cfg.redact_keys.empty() || rec.properties.empty()) return;
     std::vector<std::string> lower_keys;
     lower_keys.reserve(cfg.redact_keys.size());
-    for (const auto& k : cfg.redact_keys) {
-        lower_keys.push_back(lower_ascii(k));
-    }
-    for (auto& [k, v] : rec.properties) {
-        auto lk = lower_ascii(k);
-        for (const auto& rk : lower_keys) {
-            if (!rk.empty() && lk == rk) {
-                if (cfg.redact_mode == RedactionMode::Mask) {
-                    auto raw = format_value_inline(v);
-                    std::string masked = "****";
-                    if (raw.size() > 4) {
-                        size_t from = raw.size(); // The last four characters, which can be longer in UTF-8
-                        for (int left = 4; left > 0 && from > 0;) {
-                            if ((static_cast<unsigned char>(raw[--from]) & 0xC0) != 0x80) --left;
-                        }
-                        if (from > 0) masked = "***" + raw.substr(from);
-                    }
-                    v = Value(std::move(masked));
-                } else if (cfg.redact_mode == RedactionMode::HmacHash) {
-                    // A quantity's number without its unit, and nothing for null, as in the other languages
-                    std::string raw;
-                    if (const auto* quantity = std::get_if<QuantityValue>(&v)) raw = number_text(quantity->si_value);
-                    else if (!std::holds_alternative<std::monostate>(v)) raw = format_value_inline(v);
-                    v = Value(hmac_token(cfg.redact_hmac_key, raw));
-                } else {
-                    v = Value(std::string("[REDACTED]"));
-                }
-                break;
-            }
-        }
-    }
+    for (const auto& k : cfg.redact_keys) lower_keys.push_back(lower_ascii(k));
+    for (auto& [name, value] : rec.properties) redact_field(name, value, lower_keys, cfg);
 }
 
 inline LogRecord complete_record(PendingRecord&& pending, const RecordContext& context) {
@@ -943,7 +1037,8 @@ inline LogRecord complete_record(PendingRecord&& pending, const RecordContext& c
         std::move(pending.stage),
         pending.elapsed_ms,
         std::move(props),
-        std::move(pending.artifacts)
+        std::move(pending.artifacts),
+        pending.thread_id
     };
 }
 
@@ -1129,23 +1224,70 @@ inline void set_current_thread_priority(WriterPriority prio) noexcept {
 #endif
 }
 
+// The same data as a ZIP archive with one file.
+inline std::vector<uint8_t> zip_bytes(const std::string& name, const std::vector<uint8_t>& data) {
+    const auto gz = gzip_compress_bytes(data); // 10 bytes of header, the compressed data, 4 bytes checksum, 4 bytes size
+    const size_t packed_size = gz.size() - 18;
+    std::vector<uint8_t> out;
+    const auto put = [&](uint64_t value, int bytes) {
+        for (int i = 0; i < bytes; ++i) out.push_back(static_cast<uint8_t>(value >> (8 * i)));
+    };
+    const auto put_details = [&] {
+        put(20, 2);     // Needs version 2.0
+        put(0x0800, 2); // The name is UTF-8
+        put(8, 2);      // Deflate
+        put(0, 2);      // Midnight on January 1, 1980; the file's own time isn't kept
+        put(0x21, 2);
+        put(crc32_bytes(data.data(), data.size()), 4);
+        put(packed_size, 4);
+        put(data.size(), 4);
+        put(name.size(), 2);
+        put(0, 2);
+    };
+    put(0x04034b50, 4);
+    put_details();
+    out.insert(out.end(), name.begin(), name.end());
+    out.insert(out.end(), gz.begin() + 10, gz.begin() + 10 + static_cast<std::ptrdiff_t>(packed_size));
+    const size_t directory = out.size();
+    put(0x02014b50, 4);
+    put(20, 2);
+    put_details();
+    put(0, 14); // No comment, first disk, no attributes, starts at 0
+    out.insert(out.end(), name.begin(), name.end());
+    const size_t directory_size = out.size() - directory;
+    put(0x06054b50, 4);
+    put(0, 4);
+    put(1, 2);
+    put(1, 2);
+    put(directory_size, 4);
+    put(directory, 4);
+    put(0, 2);
+    return out;
+}
+
 inline void rotate_and_prune_file(
     const std::string& path_str,
     size_t retention,
     bool compress_gz = false,
     uint32_t max_age_days = 0,
     uint64_t max_total_bytes = 0,
-    uint64_t active_bytes = 0) {
+    uint64_t active_bytes = 0,
+    bool as_zip = false) {
     static std::atomic<uint64_t> rot_seq{1};
     std::error_code ec;
-    auto p = std::filesystem::path(path_str);
-    auto parent = p.has_parent_path() ? p.parent_path() : std::filesystem::path(".");
-    auto fname = p.filename().string();
+    auto p = path_of(path_str);
+    const auto parent = p.has_parent_path() ? p.parent_path() : std::filesystem::path(".");
+    const auto fname = p.filename();
     uint64_t seq = rot_seq.fetch_add(1, std::memory_order_relaxed);
-    auto bak = parent / (fname + "." + std::to_string(seq) + ".bak");
+    const auto numbered = [&](uint64_t number) {
+        auto name = parent / fname;
+        name += "." + std::to_string(number) + ".bak";
+        return name;
+    };
+    auto bak = numbered(seq);
     while (std::filesystem::exists(bak, ec)) {
         seq = rot_seq.fetch_add(1, std::memory_order_relaxed);
-        bak = parent / (fname + "." + std::to_string(seq) + ".bak");
+        bak = numbered(seq);
     }
     std::filesystem::rename(p, bak, ec);
     if (!ec && compress_gz) {
@@ -1153,8 +1295,10 @@ inline void rotate_and_prune_file(
         if (src) {
             std::vector<uint8_t> raw((std::istreambuf_iterator<char>(src)), std::istreambuf_iterator<char>());
             src.close();
-            auto gz = gzip_compress_bytes(raw);
-            auto gz_path = std::filesystem::path(bak.string() + ".gz");
+            const auto name = bak.filename().u8string();
+            const auto gz = as_zip ? zip_bytes(std::string(name.begin(), name.end()), raw) : gzip_compress_bytes(raw);
+            auto gz_path = bak;
+            gz_path += as_zip ? ".zip" : ".gz";
             std::ofstream dst(gz_path, std::ios::binary | std::ios::trunc);
             if (dst) {
                 dst.write(reinterpret_cast<const char*>(gz.data()), static_cast<std::streamsize>(gz.size()));
@@ -1165,13 +1309,13 @@ inline void rotate_and_prune_file(
     }
 
     std::vector<std::pair<std::filesystem::file_time_type, std::filesystem::path>> rotated;
-    std::string prefix = fname + ".";
+    const auto prefix = std::filesystem::path(fname).concat(".").native();
     for (const auto& entry : std::filesystem::directory_iterator(parent, ec)) {
         if (!entry.is_regular_file(ec)) continue;
-        auto ename = entry.path().filename().string();
-        bool is_bak = (ename.size() > 4 && ename.substr(ename.size() - 4) == ".bak");
-        bool is_gz = (ename.size() > 7 && ename.substr(ename.size() - 7) == ".bak.gz");
-        if (ename.rfind(prefix, 0) == 0 && (is_bak || is_gz)) {
+        const auto ename = entry.path().filename();
+        const bool is_bak = ename.extension() == ".bak" || 
+            ((ename.extension() == ".gz" || ename.extension() == ".zip") && ename.stem().extension() == ".bak");
+        if (is_bak && ename.native().rfind(prefix, 0) == 0) {
             rotated.emplace_back(entry.last_write_time(ec), entry.path());
         }
     }
@@ -1369,7 +1513,9 @@ private:
             record = complete_record(std::move(pending), context);
             redact_record_if_enabled(record, context.config);
         }
+        const bool finished = pending.finished;
         for (const auto& sink : context.sinks) {
+            if (finished) break;
             try {
                 call_sink(sink, record);
             } catch (const std::exception& error) {
@@ -1390,6 +1536,15 @@ private:
             file_stream_.flush();
             file_dirty_ = false;
             last_flush_ = std::chrono::steady_clock::now();
+        }
+        if (console_dirty_) {
+            if (cfg_.console_output) {
+                cfg_.console_output(console_text_);
+                console_text_.clear();
+            } else {
+                std::cout.flush();
+            }
+            console_dirty_ = false;
         }
     }
 
@@ -1455,11 +1610,10 @@ private:
     void dispatch(const Line& item) {
         const std::string& line = item.json;
         if (cfg_.console_enabled) {
-            if (cfg_.console_pretty && !item.pretty.empty()) {
-                std::cout << item.pretty << '\n';
-            } else {
-                std::cout << line << '\n';
-            }
+            console_dirty_ = true;
+            const std::string& text = cfg_.console_pretty && !item.pretty.empty() ? item.pretty : line;
+            if (cfg_.console_output) console_text_.append(text).push_back('\n');
+            else std::cout << text << '\n';
         }
         if (cfg_.file_path) {
             std::error_code ec;
@@ -1482,11 +1636,12 @@ private:
                     file_dirty_ = false;
                 }
                 last_bucket_ = bucket;
-                rotate_and_prune_file(*cfg_.file_path, eff_retention, cfg_.compress_rotated_files, cfg_.max_age_days, eff_max_total, 0);
+                rotate_and_prune_file(*cfg_.file_path, eff_retention, cfg_.compress_rotated_files, cfg_.max_age_days, eff_max_total, 0,
+                                      lower_ascii(cfg_.file_compression) == "zip");
                 current_file_bytes_ = 0;
             }
             if (!file_stream_.is_open()) {
-                const std::filesystem::path p(*cfg_.file_path);
+                const auto p = path_of(*cfg_.file_path);
                 if (p.has_parent_path()) std::filesystem::create_directories(p.parent_path(), ec);
                 size_t buf_bytes = std::clamp<size_t>(cfg_.file_buffer_bytes, 4096, 4 * 1024 * 1024);
                 if (file_buf_.size() != buf_bytes) {
@@ -1494,7 +1649,7 @@ private:
                     file_stream_.rdbuf()->pubsetbuf(file_buf_.data(), static_cast<std::streamsize>(file_buf_.size()));
                 }
                 current_file_bytes_ = std::filesystem::exists(p, ec) ? std::filesystem::file_size(p, ec) : 0;
-                file_stream_.open(*cfg_.file_path, std::ios::app | std::ios::binary);
+                file_stream_.open(p, std::ios::app | std::ios::binary);
             }
             if (file_stream_) {
                 file_stream_.write(line.data(), static_cast<std::streamsize>(line.size()));
@@ -1525,7 +1680,14 @@ private:
             if (!delivered) enqueue_spool("tcp", line);
         }
         if (cfg_.http_endpoint) {
-            const auto post = [&](const std::string& text) { return post_http(*cfg_.http_endpoint, text, http_pause_); };
+            const auto post = [&](const std::string& text) {
+                if (!cfg_.http_output) return post_http(*cfg_.http_endpoint, text, http_pause_);
+                if (!http_pause_.is_over()) return false;
+                const auto started_at = ConnectPause::Clock::now();
+                const bool sent = cfg_.http_output(text + "\n");
+                if (!sent) http_pause_.attempt_failed(started_at);
+                return sent;
+            };
             if (post(line)) drain_spool("http", post);
             else enqueue_spool("http", line);
         }
@@ -1553,8 +1715,8 @@ private:
     void enqueue_spool(const std::string& kind, const std::string& line) {
         if (!cfg_.spool_dir || cfg_.spool_dir->empty()) return;
         std::error_code ec;
-        std::filesystem::create_directories(*cfg_.spool_dir, ec);
-        auto sp = std::filesystem::path(*cfg_.spool_dir) / ("logforge-spool-" + kind + ".ndjson");
+        std::filesystem::create_directories(path_of(*cfg_.spool_dir), ec);
+        auto sp = path_of(*cfg_.spool_dir) / ("logforge-spool-" + kind + ".ndjson");
         uint64_t max_b = cfg_.max_spool_bytes > 0 ? cfg_.max_spool_bytes : (16ULL * 1024ULL * 1024ULL);
         uint64_t existing = std::filesystem::exists(sp, ec) ? std::filesystem::file_size(sp, ec) : 0;
         if (existing + line.size() + 1 > max_b) return;
@@ -1569,7 +1731,7 @@ private:
     void drain_spool(const std::string& kind, Send send_line) {
         if (!cfg_.spool_dir || cfg_.spool_dir->empty()) return;
         std::error_code ec;
-        auto sp = std::filesystem::path(*cfg_.spool_dir) / ("logforge-spool-" + kind + ".ndjson");
+        auto sp = path_of(*cfg_.spool_dir) / ("logforge-spool-" + kind + ".ndjson");
         if (!std::filesystem::exists(sp, ec)) return;
         std::vector<std::string> lines;
         {
@@ -1606,6 +1768,8 @@ private:
     std::ofstream file_stream_;
     std::vector<char> file_buf_;
     bool file_dirty_ = false;
+    bool console_dirty_ = false;
+    std::string console_text_; // Waits for console_output
     bool force_flush_ = false;
     std::chrono::steady_clock::time_point last_flush_{};
     std::atomic<uint64_t> dropped_count_{0};
@@ -2169,7 +2333,7 @@ public:
                 } else if constexpr (std::is_same_v<T, std::string>) return arg;
                 else if constexpr (std::is_same_v<T, QuantityValue>) {
                     return detail::number_text(arg.si_value) + (arg.display_unit ? (" " + *arg.display_unit) : "");
-                } else return "";
+                } else return detail::format_value_inline(arg);
             }, v);
         };
         for (size_t i = 0; i < tmpl.size(); ++i) {
@@ -2333,7 +2497,8 @@ public:
                      std::optional<std::string> stage,
                      std::optional<double> elapsed_ms,
                      std::vector<Artifact> artifacts,
-                     std::vector<Field> fields) {
+                     std::vector<Field> fields,
+                     uint64_t thread_id = 0) { // 0: this thread's
         if (!is_enabled(level)) return;
         auto& st = detail::global_state();
         detail::PendingRecord pending;
@@ -2366,6 +2531,7 @@ public:
             // Only what the caller alone can give: the time, copies of the arguments, and the fields of its open scopes
             pending.time = std::chrono::system_clock::now();
             pending.level = level;
+            pending.thread_id = thread_id != 0 ? thread_id : detail::current_thread_id();
             pending.message = std::move(message);
             pending.exception = std::move(exception);
             pending.logger = std::move(logger);
@@ -2432,6 +2598,31 @@ public:
             deliver_record(std::move(b_rec), sinks, has_dispatcher);
         }
         if (!dump_after) deliver_record(std::move(rec), sinks, has_dispatcher);
+    }
+
+    // Writes a finished record as it is: no level, sampling, patcher, redaction or sink.
+    static void write_record(LogRecord record) {
+        auto& st = detail::global_state();
+        std::lock_guard<std::mutex> lk(st.mu);
+        if (!st.dispatcher) return;
+        const bool urgent = record.level >= LogLevel::Error;
+        detail::PendingRecord pending;
+        pending.finished = true;
+        pending.ready = std::make_unique<LogRecord>(std::move(record));
+        st.dispatcher->enqueue(std::move(pending), st.context(), urgent);
+    }
+
+    // For the child of a fork(), which has no writer thread: starts a new one. What waited belongs to the parent,
+    // which writes it. No other thread may have been inside LogForge except in log calls that had already returned.
+    static void after_fork_in_child() {
+        auto& st = detail::global_state();
+        new (&st.mu) std::mutex; // The parent's writer or another thread may have held it
+        new std::shared_ptr<detail::Dispatcher>(std::move(st.dispatcher)); // Never destroyed: its thread isn't here
+        st.dispatcher.reset();
+        detail::current_thread_id() = 0;
+        std::lock_guard<std::mutex> lk(st.mu);
+        if (st.needs_dispatcher()) st.dispatcher = std::make_shared<detail::Dispatcher>(st.config);
+        detail::recompute_effective_min_level(st);
     }
 
 private:

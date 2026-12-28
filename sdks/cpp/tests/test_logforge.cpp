@@ -16,6 +16,24 @@
 #include <sys/select.h>
 #endif
 
+static void test_nested_values() {
+    using namespace logforge;
+    std::vector<LogRecord> seen;
+    LogConfig config;
+    config.redact_mode = RedactionMode::Mask;
+    Log::configure(config);
+    Log::add_sink([&](const LogRecord& record) { seen.push_back(record); }, LogLevel::Trace, nullptr, SinkThread::Caller);
+    const MapValue user{{{"Name", std::string("Ann")}, {"Token", std::string("abc-1234")}, {"None", std::monostate{}}}};
+    Log::log_template(LogLevel::Info, "User {User}", {{"User", user}, {"List", ListValue{{int64_t(1), 2.5, user}}}});
+    Log::clear_sinks();
+    assert(seen.size() == 1 && seen[0].thread_id != 0);
+    assert(seen[0].message == "User {\"Name\":\"Ann\",\"Token\":\"abc-1234\",\"None\":null}");
+    const auto json = detail::serialize_record(seen[0]);
+    assert(json.find("\"List\":[1,2.5,{\"Name\":\"Ann\",\"Token\":\"***1234\",\"None\":null}]") != std::string::npos);
+    assert(json.find("\"threadId\":" + std::to_string(seen[0].thread_id)) != std::string::npos);
+    assert(detail::heap_bytes(user) >= 3 * sizeof(Field));
+}
+
 static void test_missing_viewer() {
     using namespace logforge;
     namespace fs = std::filesystem;
@@ -939,7 +957,7 @@ static void run_unit_tests() {
             }
         }
         assert(file_count >= 2 && file_count <= 4);
-        assert(total_bytes <= 4096 + 1024);
+        assert(total_bytes <= 4096 + 4 * 450); // Each file may end one record late
         std::ifstream active_ifs(circ_log);
         std::string active_txt((std::istreambuf_iterator<char>(active_ifs)), std::istreambuf_iterator<char>());
         assert(active_txt.find("cpp-circ-59-") != std::string::npos);
@@ -1006,5 +1024,6 @@ int main(int argc, char** argv) {
 
     run_library_tests();
     run_unit_tests();
+    test_nested_values();
     return 0;
 }

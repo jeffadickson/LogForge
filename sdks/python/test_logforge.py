@@ -1,13 +1,19 @@
 import asyncio
+import contextlib
+import io
 import json
 import logging
 import os
 import socket
 import socketserver
+import subprocess
+import sys
 import tempfile
 import threading
 import time
 import unittest
+import zipfile
+from unittest import mock
 
 from logforge import Log, LogConfig, LogForgeHandler
 
@@ -204,6 +210,10 @@ class PythonLogForgeTests(unittest.TestCase):
                 py_logger.warning("Python stdlib warning")
                 Log.info("Direct static info", Language="python")
                 self.assertTrue(Log.flush(3.0))
+                # The server may not have accepted the connection yet
+                deadline = time.monotonic() + 20
+                while len(srv.lines) < 2 and time.monotonic() < deadline:
+                    time.sleep(0.01)
             finally:
                 py_logger.removeHandler(handler)
                 Log.shutdown()
@@ -341,6 +351,22 @@ class PythonLogForgeTests(unittest.TestCase):
             self.assertGreaterEqual(len(gz_files), 1)
             self.assertLessEqual(len(gz_files), 2)
 
+    def test_rotated_files_as_zip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            Log.configure(file_path=os.path.join(tmp, "z.ndjson"), max_file_bytes=20_000, file_retention=2, file_compression="zip")
+            for i in range(400):
+                Log.info("zipped", I=i, Text="Zoë" * 20)
+            Log.shutdown()
+            archives = [f for f in os.listdir(tmp) if f.endswith(".zip")]
+            self.assertEqual(2, len(archives))
+            for name in archives:
+                with zipfile.ZipFile(os.path.join(tmp, name)) as archive:
+                    self.assertIsNone(archive.testzip())
+                    self.assertEqual([name[: -len(".zip")]], archive.namelist())
+                    rows = [json.loads(line) for line in archive.read(archive.namelist()[0]).splitlines()]
+                self.assertEqual("Zoë" * 20, rows[0]["properties"]["Text"])
+                self.assertGreater(len(rows), 10)
+
     def test_v2_hmac_mask_templates_and_remote_control(self) -> None:
         import http.server
         import json as _json
@@ -413,9 +439,6 @@ class PythonLogForgeTests(unittest.TestCase):
             Log.shutdown()
 
     def test_directed_mutation_boundaries_and_nan_json(self) -> None:
-        from logforge import _dumps_strict_ndjson
-        import math
-
         captured: list[dict] = []
         Log.clear_sinks()
         Log.clear_patchers()
@@ -447,8 +470,13 @@ class PythonLogForgeTests(unittest.TestCase):
 
         # NaN / Infinity JSON strictness
         captured.clear()
-        Log.info("nan-check", BadF=float("nan"), InfF=float("inf"))
-        line = _dumps_strict_ndjson(captured[0])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "nan.ndjson")
+            Log.configure(file_path=path)
+            Log.info("nan-check", BadF=float("nan"), InfF=float("inf"))
+            Log.shutdown()
+            with open(path, encoding="utf-8") as fh:
+                line = fh.read()
         parsed = json.loads(line, parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)))
         self.assertIsNone(parsed["properties"]["BadF"])
         self.assertIsNone(parsed["properties"]["InfF"])
@@ -543,7 +571,7 @@ class PythonLogForgeTests(unittest.TestCase):
             self.assertGreaterEqual(len(files), 2)
             self.assertLessEqual(len(files), 4)
             total_bytes = sum(os.path.getsize(f) for f in files)
-            self.assertLessEqual(total_bytes, 4096 + 1024)
+            self.assertLessEqual(total_bytes, 4096 + 4 * 450)  # Each file may end one record late
             with open(log_path, "r", encoding="utf-8") as fh:
                 content = fh.read()
             self.assertIn("py-circ-059", content)
@@ -579,28 +607,170 @@ class PythonLogForgeTests(unittest.TestCase):
                 numbers = [json.loads(line)["properties"]["I"] for line in list(fh)[3:]]
             self.assertEqual(list(range(100_000)), numbers)
 
-    def test_shutdown_leaves_the_file_to_a_writer_that_is_still_busy(self) -> None:
+    def test_the_file_is_the_same_with_and_without_a_sink(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            path = os.path.join(tmp, "busy.ndjson")
+            nested = {"list": [1, 2.5, None, True, {"Token": "abc"}], 7: "seven", None: (), "empty": {}}
+            cyclic: dict = {}
+            cyclic["self"] = cyclic
+            values = dict(
+                Text="Zoë 😀 \"quoted\"\n", Half="\udc80", Big=2**70, Small=-(2**63), Float=0.1, Tiny=1e-300, Yes=True, Nothing=None,
+                Nested=nested, Cyclic=cyclic, Where=self, password="secret-1234", RunId="own-run", Stage="own-stage",
+            )
+            for mode, hidden in (("erase", "[REDACTED]"), ("mask", "***1234")):
+                rows = []
+                for name, sink in (("fast", None), ("sink", lambda record: None)):
+                    path = os.path.join(tmp, f"{mode}-{name}-ü.ndjson")
+                    Log.clear_sinks()
+                    Log.configure(file_path=path, machine="M", redact_mode=mode)
+                    if sink:
+                        Log.add_sink(sink)
+                    with Log.scope(Scoped=1, Text="replaced"):
+                        Log.artifact("saved", "screenshot", "/tmp/a.png", **values)
+                    Log.shutdown()
+                    with open(path, encoding="utf-8") as fh:
+                        rows.append(json.loads(fh.read()))
+                fast, slow = rows
+                fast.pop("timestampUtc"), slow.pop("timestampUtc")
+                cyclic_parts = fast["properties"].pop("Cyclic"), slow["properties"].pop("Cyclic")
+                self.assertTrue(all(part["self"]["self"] for part in cyclic_parts))
+                self.assertEqual(fast, slow)
+                props = fast["properties"]
+                self.assertEqual(hidden, props["password"])
+                self.assertEqual("Zoë 😀 \"quoted\"\n", props["Text"])
+                self.assertEqual("\\udc80", props["Half"])
+                self.assertEqual(str(2**70), props["Big"])
+                self.assertEqual(-(2**63), props["Small"])
+                self.assertEqual([1, 2.5, None, True], props["Nested"]["list"][:4])
+                self.assertNotEqual("abc", props["Nested"]["list"][4]["Token"])
+                self.assertEqual("seven", props["Nested"]["7"])
+                self.assertEqual("own-run", fast["runId"])
+                self.assertEqual("own-stage", fast["stage"])
+                self.assertEqual(threading.get_ident(), fast["threadId"])
+                self.assertEqual("image/png", fast["artifacts"][0]["mimeType"])
+
+    @unittest.skipUnless(hasattr(os, "fork"), "needs fork")
+    def test_a_forked_child_logs_with_its_own_writer(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "fork.ndjson")
             Log.clear_sinks()
             Log.configure(file_path=path)
-            Log.info("first")
-            self.assertTrue(Log.flush(5.0))
-            writer = Log._dispatcher
-            file, to_text, go_on = writer._file_fh, writer._to_text, threading.Event()
-            writer._to_text = lambda *item: (go_on.wait(30), to_text(*item))[1]
-            writer._SHUTDOWN_STEP = 0.05
-            for i in range(10):
-                Log.info("late", I=i)
+            # Little enough for one buffer, so that the lines of the processes don't mix in the file
+            for i in range(100):
+                Log.info("parent", I=i)
+            children = []
+            for _ in range(3):
+                pid = os.fork()
+                if pid == 0:
+                    for i in range(100):
+                        Log.info("child", I=i)
+                    Log.shutdown()
+                    os._exit(0)
+                children.append(pid)
+            for pid in children:
+                self.assertEqual(0, os.waitpid(pid, 0)[1])
             Log.shutdown()
-            self.assertTrue(writer._thread.is_alive())
-            self.assertIs(file, writer._file_fh)
-            self.assertFalse(file.closed)
-            go_on.set()
-            writer._thread.join(30)
-            self.assertTrue(file.closed)
-            with open(path, "r", encoding="utf-8") as fh:
-                self.assertEqual(["first"] + ["late"] * 10, [json.loads(line)["message"] for line in fh])
+            with open(path, encoding="utf-8") as fh:
+                rows = [json.loads(line) for line in fh]
+            self.assertEqual(list(range(100)), [r["properties"]["I"] for r in rows if r["message"] == "parent"])
+            for pid in children:
+                self.assertEqual(list(range(100)), [r["properties"]["I"] for r in rows if r["processId"] == pid])
+
+    def test_without_the_library_only_sinks_work(self) -> None:
+        code = """
+import logforge
+seen = []
+logforge.Log.configure(application="NoLibrary")
+logforge.Log.add_sink(seen.append)
+logforge.Log.info("works")
+assert seen[0]["message"] == "works"
+try:
+    logforge.Log.configure(file_path="never.ndjson")
+except RuntimeError as error:
+    assert "sdks/c/build.py" in str(error), error
+else:
+    raise SystemExit("no error")
+"""
+        env = {**os.environ, "LOGFORGE_C_LIBRARY": "missing-library", "PYTHONPATH": os.path.dirname(os.path.abspath(__file__))}
+        self.assertEqual(0, subprocess.run([sys.executable, "-c", code], env=env, timeout=60).returncode)
+
+    def test_console_goes_through_sys_stdout(self) -> None:
+        class Loud(io.StringIO):
+            def write(self, text: str) -> int:
+                Log.info("from the output itself")  # Must neither hang nor go round in circles
+                return super().write(text)
+
+        for pretty in (False, True):
+            out = Loud()
+            Log.clear_sinks()
+            Log.configure(console_enabled=True, console_pretty=pretty, console_colorize=False)
+            with contextlib.redirect_stdout(out):
+                for i in range(1000):
+                    Log.info(f"line-{i}-ü")
+                self.assertTrue(Log.flush(5.0))
+                Log.info("last")
+                Log.shutdown()
+            lines = out.getvalue().splitlines()
+            self.assertEqual(1001, len(lines))
+            self.assertTrue(all(f"line-{i}-ü" in line for i, line in enumerate(lines[:1000])))
+
+    def test_console_with_an_encoding_that_lacks_characters(self) -> None:
+        code = """
+import logforge
+logforge.Log.configure(console_enabled=True)
+for i in range(1000):
+    logforge.Log.info(f"line-{i}" + ("-\\U0001f600\\u2192\\u00fc" if i % 250 == 0 else ""))
+"""
+        env = {**os.environ, "PYTHONPATH": os.path.dirname(os.path.abspath(__file__)), "PYTHONIOENCODING": "cp1252"}
+        done = subprocess.run([sys.executable, "-c", code], env=env, timeout=60, capture_output=True, check=True)
+        self.assertEqual(b"", done.stderr)
+        messages = [json.loads(line)["message"] for line in done.stdout.decode("cp1252").splitlines()]
+        self.assertEqual([f"line-{i}" + ("-\U0001f600\u2192\u00fc" if i % 250 == 0 else "") for i in range(1000)], messages)
+
+    def test_a_console_that_fails_is_reported_once(self) -> None:
+        class Full(io.StringIO):
+            def write(self, text: str) -> int:
+                raise OSError("disk full")
+
+        errors = io.StringIO()
+        Log.configure(console_enabled=True)
+        with contextlib.redirect_stdout(Full()), contextlib.redirect_stderr(errors):
+            for _ in range(2):
+                Log.info("lost on the console")
+                self.assertTrue(Log.flush(5.0))
+            Log.shutdown()
+        self.assertEqual(1, errors.getvalue().count("LogForge: "))
+        self.assertIn("disk full", errors.getvalue())
+
+    def test_https_and_its_spool(self) -> None:
+        bodies: list[bytes] = []
+        answers = [False, True, True]
+
+        def urlopen(request, timeout):
+            self.assertEqual("https://logs.example/in", request.full_url)
+            if not answers.pop(0):
+                raise OSError("no network")
+            bodies.append(request.data)
+            return contextlib.nullcontext(mock.Mock(status=200))
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch("urllib.request.urlopen", urlopen):
+            Log.configure(http_endpoint="https://logs.example/in", spool_dir=tmp)
+            Log.info("one")
+            self.assertTrue(Log.flush(5.0))
+            Log.info("two")
+            Log.shutdown()
+            self.assertEqual(["two", "one"], [json.loads(body)["message"] for body in bodies])
+            self.assertEqual([], os.listdir(tmp))
+
+    def test_console_and_a_queue_that_waits(self) -> None:
+        code = """
+import logforge
+logforge.Log.configure(console_enabled=True, queue_capacity=64, when_full="wait")
+for i in range(5000):
+    logforge.Log.info("line", I=i)
+"""
+        env = {**os.environ, "PYTHONPATH": os.path.dirname(os.path.abspath(__file__))}
+        out = subprocess.run([sys.executable, "-c", code], env=env, timeout=60, capture_output=True, check=True).stdout
+        self.assertEqual(list(range(5000)), [json.loads(line)["properties"]["I"] for line in out.splitlines()])
 
     def test_shutdown_is_quick_when_the_viewer_is_missing(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, socket.socket() as viewer:
