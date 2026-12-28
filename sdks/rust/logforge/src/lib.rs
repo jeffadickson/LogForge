@@ -9,7 +9,7 @@ use std::io::{BufWriter, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs, UdpSocket};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread::{self, JoinHandle};
@@ -28,6 +28,11 @@ pub enum LogLevel {
 }
 
 impl LogLevel {
+    fn from_number(number: u8) -> LogLevel {
+        use LogLevel::*;
+        [Trace, Debug, Info, Warn, Error, Fatal].into_iter().find(|level| *level as u8 == number).unwrap_or(Off)
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             LogLevel::Trace => "Trace",
@@ -166,7 +171,7 @@ pub enum WriterPriority {
 
 impl Default for WriterPriority {
     fn default() -> Self {
-        WriterPriority::Lowest
+        WriterPriority::Normal
     }
 }
 
@@ -176,7 +181,7 @@ impl WriterPriority {
             "low" | "lowest" => WriterPriority::Lowest,
             "below-normal" | "belownormal" | "below_normal" => WriterPriority::BelowNormal,
             "normal" => WriterPriority::Normal,
-            _ => WriterPriority::Lowest,
+            _ => WriterPriority::Normal,
         }
     }
 }
@@ -329,12 +334,12 @@ impl Default for LogConfig {
             udp_endpoint: None,
             http_endpoint: None,
             queue_capacity: 1_048_576,
-            queue_max_bytes: 1024 * 1024 * 1024,
+            queue_max_bytes: 4 * 1024 * 1024, // Some 40,000 small records
             when_full: WhenFull::DropOldest,
             flush_on_exit: true,
             file_buffer_bytes: 64 * 1024,
             flush_interval_ms: 250,
-            writer_priority: WriterPriority::Lowest,
+            writer_priority: WriterPriority::Normal, // A lower one lets the queue grow while the processors are busy
             filter_spec: None,
             redact_enabled: true,
             redact_mode: RedactionMode::Erase,
@@ -356,12 +361,35 @@ type SinkFn = Arc<dyn Fn(&LogRecord) + Send + Sync>;
 type SinkFilterFn = Arc<dyn Fn(&LogRecord) -> bool + Send + Sync>;
 type PatcherFn = Arc<dyn Fn(&mut LogRecord) + Send + Sync>;
 
+/// Where a sink's filter and function run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SinkThread {
+    /// On LogForge's thread, after the logging call has returned. `Log::flush` waits for it.
+    #[default]
+    Writer,
+    /// In the logging call, which then has to complete the record itself.
+    Caller,
+}
+
 #[derive(Clone)]
 struct SinkEntry {
     id: u64,
     min_level: LogLevel,
     filter: Option<SinkFilterFn>,
     callback: SinkFn,
+    thread: SinkThread,
+    removed: Arc<AtomicBool>,
+}
+
+impl SinkEntry {
+    fn call(&self, record: &LogRecord) {
+        if record.level >= self.min_level
+            && !self.removed.load(Ordering::SeqCst)
+            && self.filter.as_ref().is_none_or(|filter| filter(record))
+        {
+            (self.callback)(record);
+        }
+    }
 }
 
 /// How long the worker collects records after the first one.
@@ -372,6 +400,8 @@ struct PendingRecord {
     level: LogLevel,
     logger: Option<String>,
     message: String,
+    /// The message is a template for the fields from this one on.
+    template: Option<usize>,
     exception: Option<String>,
     run_id: Option<String>,
     stage: Option<String>,
@@ -382,14 +412,231 @@ struct PendingRecord {
     thread_id: u64,
 }
 
-/// The memory that a value holds besides itself.
-fn heap_bytes(value: &LogValue) -> usize {
-    match value {
-        LogValue::Text(s) => s.len(),
-        LogValue::Quantity { kind, display_unit, .. } => kind.len() + display_unit.as_ref().map_or(0, String::len),
-        LogValue::List(items) => items.iter().map(|v| std::mem::size_of::<LogValue>() + heap_bytes(v)).sum(),
-        LogValue::Map(items) => items.iter().map(|(k, v)| std::mem::size_of::<(String, LogValue)>() + k.len() + heap_bytes(v)).sum(),
-        _ => 0,
+/// What a logging call hands over, still in the caller's hands.
+struct Call<'a, K> {
+    logged_at: SystemTime,
+    level: LogLevel,
+    logger: Option<&'a str>,
+    message: &'a str,
+    is_template: bool,
+    exception: Option<&'a str>,
+    stage: Option<&'a str>,
+    elapsed_ms: Option<f64>,
+    artifacts: &'a [LogArtifact],
+    /// Outer scopes first, then inner ones, then the fields of the call: the last value of a key counts.
+    scopes: &'a [Vec<(String, LogValue)>],
+    fields: &'a [(K, LogValue)],
+    thread_id: u64,
+}
+
+impl<K: AsRef<str>> Call<'_, K> {
+    fn packed_size(&self) -> usize {
+        let mut counter = Packer::default();
+        counter.call(self);
+        HEAD_BYTES + counter.size
+    }
+}
+
+/// Fills the names in braces with the values of the fields.
+fn render_template(template: &str, fields: &[(String, LogValue)]) -> String {
+    let mut rendered = template.to_string();
+    for (k, v) in fields {
+        let disp = match v {
+            LogValue::Text(s) => s.clone(),
+            LogValue::Int(i) => i.to_string(),
+            LogValue::Float(f) => number_text(*f),
+            LogValue::Bool(b) => b.to_string(),
+            LogValue::Null => "null".to_string(),
+            LogValue::Quantity { si_value, display_unit, .. } => {
+                format!("{si_value}{}", display_unit.as_deref().unwrap_or(""))
+            }
+            LogValue::List(_) | LogValue::Map(_) => json_text(v),
+        };
+        rendered = rendered.replace(&format!("{{{k}}}"), &disp);
+    }
+    rendered
+}
+
+/// How a record waits in the queue: as plain bytes, one value after the other, in this process's memory only.
+/// Without `out` it only counts them.
+#[derive(Default)]
+struct Packer<'a> {
+    out: Option<&'a mut Vec<u8>>,
+    size: usize,
+}
+
+impl Packer<'_> {
+    fn raw(&mut self, data: &[u8]) {
+        if let Some(out) = &mut self.out {
+            out.extend_from_slice(data);
+        }
+        self.size += data.len();
+    }
+    fn byte(&mut self, value: u8) {
+        self.raw(&[value]);
+    }
+    /// Seven bits per byte.
+    fn count(&mut self, mut value: usize) {
+        while value >= 128 {
+            self.byte(value as u8 | 128);
+            value >>= 7;
+        }
+        self.byte(value as u8);
+    }
+    fn number(&mut self, value: u64) {
+        self.raw(&value.to_ne_bytes());
+    }
+    fn text(&mut self, value: &str) {
+        self.count(value.len());
+        self.raw(value.as_bytes());
+    }
+    fn maybe<T>(&mut self, value: Option<T>, pack: impl FnOnce(&mut Self, T)) {
+        self.byte(value.is_some() as u8);
+        if let Some(value) = value {
+            pack(self, value);
+        }
+    }
+    fn value(&mut self, value: &LogValue) {
+        match value {
+            LogValue::Null => self.byte(0),
+            LogValue::Bool(b) => self.byte(1 + *b as u8),
+            LogValue::Int(i) => {
+                self.byte(3);
+                self.number(*i as u64);
+            }
+            LogValue::Float(f) => {
+                self.byte(4);
+                self.number(f.to_bits());
+            }
+            LogValue::Text(t) => {
+                self.byte(5);
+                self.text(t);
+            }
+            LogValue::Quantity { kind, si_value, display_unit, standard_uncertainty } => {
+                self.byte(6);
+                self.text(kind);
+                self.number(si_value.to_bits());
+                self.maybe(display_unit.as_deref(), Self::text);
+                self.maybe(*standard_uncertainty, |p, u| p.number(u.to_bits()));
+            }
+            LogValue::List(items) => {
+                self.byte(7);
+                self.count(items.len());
+                items.iter().for_each(|item| self.value(item));
+            }
+            LogValue::Map(items) => {
+                self.byte(8);
+                self.count(items.len());
+                self.fields(items);
+            }
+        }
+    }
+    fn fields<K: AsRef<str>>(&mut self, fields: &[(K, LogValue)]) {
+        for (name, value) in fields {
+            self.text(name.as_ref());
+            self.value(value);
+        }
+    }
+    fn call<K: AsRef<str>>(&mut self, call: &Call<K>) {
+        let since = call.logged_at.duration_since(UNIX_EPOCH).unwrap_or_default();
+        self.number(since.as_secs());
+        self.number(since.subsec_nanos() as u64);
+        self.byte(call.level as u8);
+        self.number(call.thread_id);
+        self.maybe(call.logger, Self::text);
+        self.text(call.message);
+        self.maybe(call.exception, Self::text);
+        self.maybe(call.stage, Self::text);
+        self.maybe(call.elapsed_ms, |p, ms| p.number(ms.to_bits()));
+        self.count(call.artifacts.len());
+        for a in call.artifacts {
+            self.text(&a.kind);
+            self.text(&a.path);
+            self.maybe(a.label.as_deref(), Self::text);
+            self.maybe(a.mime_type.as_deref(), Self::text);
+        }
+        let in_scopes = call.scopes.iter().map(Vec::len).sum::<usize>();
+        self.maybe(call.is_template.then_some(in_scopes), Self::count);
+        self.count(in_scopes + call.fields.len());
+        call.scopes.iter().for_each(|scope| self.fields(scope));
+        self.fields(call.fields);
+    }
+}
+
+/// Reads what `Packer` wrote.
+struct Unpacker<'a>(&'a [u8]);
+
+impl Unpacker<'_> {
+    fn byte(&mut self) -> u8 {
+        let value = self.0[0];
+        self.0 = &self.0[1..];
+        value
+    }
+    fn count(&mut self) -> usize {
+        let (mut value, mut shift) = (0, 0);
+        loop {
+            let part = self.byte();
+            value |= ((part & 127) as usize) << shift;
+            if part < 128 {
+                return value;
+            }
+            shift += 7;
+        }
+    }
+    fn number(&mut self) -> u64 {
+        let (number, rest) = self.0.split_at(8);
+        self.0 = rest;
+        u64::from_ne_bytes(number.try_into().unwrap_or_default())
+    }
+    fn float(&mut self) -> f64 {
+        f64::from_bits(self.number())
+    }
+    fn text(&mut self) -> String {
+        let size = self.count();
+        let (text, rest) = self.0.split_at(size);
+        self.0 = rest;
+        String::from_utf8_lossy(text).into_owned()
+    }
+    fn maybe<T>(&mut self, unpack: impl FnOnce(&mut Self) -> T) -> Option<T> {
+        (self.byte() != 0).then(|| unpack(self))
+    }
+    fn many<T>(&mut self, mut unpack: impl FnMut(&mut Self) -> T) -> Vec<T> {
+        let count = self.count();
+        (0..count).map(|_| unpack(self)).collect()
+    }
+    fn value(&mut self) -> LogValue {
+        match self.byte() {
+            0 => LogValue::Null,
+            b @ (1 | 2) => LogValue::Bool(b == 2),
+            3 => LogValue::Int(self.number() as i64),
+            4 => LogValue::Float(self.float()),
+            5 => LogValue::Text(self.text()),
+            6 => LogValue::Quantity {
+                kind: self.text(),
+                si_value: self.float(),
+                display_unit: self.maybe(Self::text),
+                standard_uncertainty: self.maybe(Self::float),
+            },
+            7 => LogValue::List(self.many(Self::value)),
+            _ => LogValue::Map(self.many(|u| (u.text(), u.value()))),
+        }
+    }
+    fn record(mut self, globals: Arc<BTreeMap<String, LogValue>>, run_id: Option<String>) -> PendingRecord {
+        PendingRecord {
+            logged_at: UNIX_EPOCH + Duration::from_secs(self.number()) + Duration::from_nanos(self.number()),
+            level: LogLevel::from_number(self.byte()),
+            thread_id: self.number(),
+            logger: self.maybe(Self::text),
+            message: self.text(),
+            exception: self.maybe(Self::text),
+            stage: self.maybe(Self::text),
+            elapsed_ms: self.maybe(Self::float),
+            artifacts: self.many(|u| LogArtifact { kind: u.text(), path: u.text(), label: u.maybe(Self::text), mime_type: u.maybe(Self::text) }),
+            template: self.maybe(Self::count),
+            fields: self.many(|u| (u.text(), u.value())),
+            globals,
+            run_id,
+        }
     }
 }
 
@@ -406,7 +653,12 @@ fn name_of(value: &LogValue) -> Option<String> {
 
 impl PendingRecord {
     /// Joins the properties and resolves run and stage. Runs in the worker or in the caller.
-    fn complete(self, cfg: &LogConfig) -> LogRecord {
+    fn complete(mut self, cfg: &LogConfig) -> LogRecord {
+        if let Some(first) = self.template {
+            let rendered = render_template(&self.message, &self.fields[first..]);
+            let template = std::mem::replace(&mut self.message, rendered);
+            self.fields.push(("MessageTemplate".to_string(), LogValue::Text(template)));
+        }
         let mut props = (*self.globals).clone();
         props.extend(self.fields);
         let run_id = props.get("RunId").or_else(|| props.get("runId")).and_then(name_of).or(self.run_id);
@@ -430,54 +682,126 @@ impl PendingRecord {
     }
 }
 
-enum WorkerMsg {
-    /// What a call leaves for the worker, which completes it and turns it into text.
-    Pending(Box<PendingRecord>),
-    /// A record that a sink, a patcher or the backtrace buffer needed complete in the caller.
-    Record(Box<LogRecord>),
-    Flush(SyncSender<()>),
+/// About the memory of a record that waits as an object.
+fn object_bytes(record: &LogRecord) -> usize {
+    let mut packer = Packer::default();
+    for (name, value) in &record.properties {
+        packer.text(name);
+        packer.value(value);
+        packer.size += std::mem::size_of::<(String, LogValue)>();
+    }
+    std::mem::size_of::<LogRecord>() + record.message.len() + record.exception.as_ref().map_or(0, String::len) + packer.size
 }
 
-impl WorkerMsg {
-    fn is_record(&self) -> bool {
-        !matches!(self, WorkerMsg::Flush(_))
-    }
+/// So many waiting records wake the worker before `COLLECT` is over.
+const WAKE_RECORDS: usize = 256;
+/// Large enough for some hundred records, small enough that a quiet program needs little.
+const SLAB_BYTES: usize = 64 * 1024;
+/// Stands before each record in a slab: its packed size with this head, and what it counts for in the queue, which is more
+/// if an object waits beside the slab.
+const HEAD_BYTES: usize = 16;
 
-    fn is_urgent(&self) -> bool {
-        match self {
-            WorkerMsg::Pending(p) => p.level >= LogLevel::Error,
-            WorkerMsg::Record(r) => r.level >= LogLevel::Error,
-            WorkerMsg::Flush(_) => true,
-        }
-    }
-
-    fn bytes(&self) -> usize {
-        const FIELD: usize = std::mem::size_of::<(String, LogValue)>();
-        let text = |s: &Option<String>| s.as_ref().map_or(0, String::len);
-        match self {
-            WorkerMsg::Pending(p) => {
-                let fields: usize = p.fields.iter().map(|(k, v)| FIELD + k.len() + heap_bytes(v)).sum();
-                std::mem::size_of::<PendingRecord>() + p.message.len() + text(&p.exception) + fields
-            }
-            WorkerMsg::Record(r) => {
-                let fields: usize = r.properties.iter().map(|(k, v)| FIELD + k.len() + heap_bytes(v)).sum();
-                std::mem::size_of::<LogRecord>() + r.message.len() + text(&r.exception) + fields
-            }
-            WorkerMsg::Flush(_) => 0,
-        }
-    }
+/// Global properties, run id and sinks, which seldom change.
+struct SlabContext {
+    from: usize,
+    sinks: Arc<Vec<SinkEntry>>,
+    globals: Arc<BTreeMap<String, LogValue>>,
+    run_id: Option<String>,
 }
 
-/// How many messages the worker takes at once, and how many wake it before `COLLECT` is over.
-const BATCH: usize = 256;
+/// A piece of the queue's memory. It is allocated once and goes back to `Queue::spare` when the worker has emptied it, so once
+/// the queue has been at its fullest, it allocates nothing more. A whole slab goes to the worker at once.
+#[derive(Default)]
+struct Slab {
+    memory: Vec<u8>,
+    begin: usize,
+    /// The number of the record at `begin`. Those before it were dropped.
+    first: usize,
+    records: usize,
+    bytes: usize,
+    contexts: Vec<SlabContext>,
+    /// Records that a sink, a patcher or the backtrace buffer needed complete in the caller.
+    objects: VecDeque<Box<LogRecord>>,
+    /// Who waits until the records before this have been written.
+    flushes: Vec<SyncSender<()>>,
+}
+
+impl Slab {
+    fn with_capacity(size: usize) -> Self {
+        Slab { memory: Vec::with_capacity(size), ..Slab::default() }
+    }
+
+    fn left(&self) -> usize {
+        self.records - self.first
+    }
+
+    fn head(&self) -> (usize, usize) {
+        let mut head = Unpacker(&self.memory[self.begin..]);
+        (head.number() as usize, head.number() as usize)
+    }
+
+    /// Leaves the first record behind. Gives the place of its bytes, and the object if it is one.
+    fn next(&mut self) -> (std::ops::Range<usize>, Option<Box<LogRecord>>, usize) {
+        let (packed, bytes) = self.head();
+        let place = self.begin + HEAD_BYTES..self.begin + packed;
+        self.begin += packed;
+        self.first += 1;
+        self.bytes -= bytes;
+        let object = if packed == HEAD_BYTES { self.objects.pop_front() } else { None };
+        (place, object, bytes)
+    }
+
+    fn clear(&mut self) {
+        self.memory.clear();
+        self.contexts.clear();
+        self.objects.clear();
+        self.flushes.clear();
+        (self.begin, self.first, self.records, self.bytes) = (0, 0, 0, 0);
+    }
+}
 
 #[derive(Default)]
 struct QueueState {
-    messages: VecDeque<WorkerMsg>,
+    slabs: VecDeque<Slab>,
+    spare: Vec<Slab>,
     records: usize,
     bytes: usize,
     urgent: bool,
     closed: bool,
+}
+
+impl QueueState {
+    /// The last slab, if it has room for so many bytes more, or another one.
+    fn slab_with_room(&mut self, packed: usize) -> &mut Slab {
+        if self.slabs.back().is_none_or(|last| last.memory.capacity() - last.memory.len() < packed) {
+            // A record that is larger than a slab gets one of its own, which is freed afterwards.
+            let slab = if packed > SLAB_BYTES { None } else { self.spare.pop() };
+            self.slabs.push_back(slab.unwrap_or_else(|| Slab::with_capacity(packed.max(SLAB_BYTES))));
+        }
+        let last = self.slabs.len() - 1;
+        &mut self.slabs[last]
+    }
+
+    fn give_back(&mut self, mut slab: Slab) {
+        if slab.memory.capacity() == SLAB_BYTES {
+            slab.clear();
+            self.spare.push(slab);
+        }
+    }
+
+    fn drop_oldest(&mut self) {
+        // A slab without records may still have a flush that waits.
+        let Some(oldest) = self.slabs.iter().position(|slab| slab.left() > 0) else { return };
+        let slab = &mut self.slabs[oldest];
+        let (_, _, bytes) = slab.next();
+        self.records -= 1;
+        self.bytes -= bytes;
+        if slab.left() == 0 && slab.flushes.is_empty() {
+            if let Some(slab) = self.slabs.remove(oldest) {
+                self.give_back(slab);
+            }
+        }
+    }
 }
 
 /// The records on their way to the worker.
@@ -501,40 +825,292 @@ impl Queue {
 
     /// Half of the smallest queue at most, so that waiting for company never makes a queue drop records.
     fn wake_count(&self) -> usize {
-        BATCH.min(self.capacity / 2)
+        WAKE_RECORDS.min(self.capacity / 2)
     }
 
-    /// Waits for messages and moves some of them to `batch`. False if the queue is closed and empty.
-    fn take(&self, batch: &mut VecDeque<WorkerMsg>, idle: Duration) -> bool {
+    fn wait_for_room(&self, bytes: usize) {
         let mut state = self.lock();
-        if state.messages.is_empty() && !state.closed {
+        state.urgent = true;
+        self.filled.notify_one();
+        while !state.closed && self.is_full(&state, bytes) {
+            state = self.room.wait(state).unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+
+    /// Waits for records and takes the first slab, which may be empty. None if the queue is closed and empty.
+    fn take(&self, idle: Duration) -> Option<Slab> {
+        let mut state = self.lock();
+        if state.slabs.is_empty() && !state.closed {
             state = self.filled.wait_timeout(state, idle).unwrap_or_else(|poisoned| poisoned.into_inner()).0;
         }
         // Collect what follows a first record, so that a burst doesn't wake this thread for each one.
         let deadline = Instant::now() + COLLECT;
-        while !state.messages.is_empty() && !state.urgent && !state.closed && state.records < self.wake_count() {
+        while !state.slabs.is_empty() && !state.urgent && !state.closed && state.records < self.wake_count() {
             let Some(left) = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) else { break };
             state = self.filled.wait_timeout(state, left).unwrap_or_else(|poisoned| poisoned.into_inner()).0;
         }
-        while batch.len() < BATCH {
-            let Some(msg) = state.messages.pop_front() else { break };
-            if msg.is_record() {
-                state.records -= 1;
-                state.bytes -= msg.bytes();
-            }
-            batch.push_back(msg);
-        }
-        if state.messages.is_empty() {
+        let Some(slab) = state.slabs.pop_front() else { return (!state.closed).then(Slab::default) };
+        state.records -= slab.left();
+        state.bytes -= slab.bytes;
+        if state.slabs.is_empty() {
             state.urgent = false;
         }
-        let more = !batch.is_empty() || !state.closed;
         drop(state);
         self.room.notify_all();
-        more
+        Some(slab)
+    }
+}
+
+/// Where a [`Sender`] takes its lines.
+#[derive(Clone, Copy, PartialEq)]
+enum Target {
+    Tcp,
+    Http,
+    Udp,
+}
+
+#[derive(Default)]
+struct SenderState {
+    lines: VecDeque<Arc<str>>,
+    bytes: usize,
+    busy: bool,
+    closed: bool,
+}
+
+/// Takes finished lines to one viewer or server on a thread of its own, so that a slow one holds up neither the file nor
+/// the other connections. It has a queue with the same limits as the writer's.
+struct Sender {
+    state: Mutex<SenderState>,
+    filled: Condvar,
+    room: Condvar,
+    idle: Condvar,
+    ending: AtomicBool,
+    cfg: Arc<LogConfig>,
+    dropped_count: Arc<AtomicU64>,
+    handle: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Sender {
+    fn start(target: Target, cfg: &Arc<LogConfig>, dropped_count: &Arc<AtomicU64>) -> Arc<Self> {
+        let sender = Arc::new(Sender {
+            state: Mutex::default(),
+            filled: Condvar::new(),
+            room: Condvar::new(),
+            idle: Condvar::new(),
+            ending: AtomicBool::new(false),
+            cfg: Arc::clone(cfg),
+            dropped_count: Arc::clone(dropped_count),
+            handle: Mutex::new(None),
+        });
+        let sender_bg = Arc::clone(&sender);
+        let handle = thread::Builder::new().name("logforge-rust-sender".to_string()).spawn(move || sender_bg.run(target)).ok();
+        if handle.is_none() {
+            sender.lock().closed = true; // Nobody would ever take a line
+        }
+        *sender.handle.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = handle;
+        sender
+    }
+
+    fn lock(&self) -> MutexGuard<'_, SenderState> {
+        self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn is_full(&self, state: &SenderState, more_bytes: usize) -> bool {
+        state.lines.len() >= self.cfg.queue_capacity.max(64)
+            || (!state.lines.is_empty() && state.bytes + more_bytes > self.cfg.queue_max_bytes)
+    }
+
+    /// With `WhenFull::Wait` the writer waits here, and so in the end does the program.
+    fn push(&self, lines: &[Arc<str>]) {
+        let mut state = self.lock();
+        for line in lines {
+            while !state.closed && self.is_full(&state, line.len()) {
+                if self.cfg.when_full == WhenFull::Wait {
+                    state = self.room.wait(state).unwrap_or_else(|poisoned| poisoned.into_inner());
+                } else if let Some(oldest) = state.lines.pop_front() {
+                    state.bytes -= oldest.len();
+                    self.dropped_count.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            if state.closed {
+                return;
+            }
+            state.bytes += line.len();
+            state.lines.push_back(Arc::clone(line));
+            if state.lines.len() == 1 {
+                self.filled.notify_one();
+            }
+        }
+    }
+
+    fn flush(&self, until: Instant) -> bool {
+        let mut state = self.lock();
+        while state.busy || !state.lines.is_empty() {
+            let Some(left) = until.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) else { return false };
+            state = self.idle.wait_timeout(state, left).unwrap_or_else(|poisoned| poisoned.into_inner()).0;
+        }
+        true
+    }
+
+    /// From now on, a viewer that takes nothing for 5 s is given up. Before, it may take as long as it likes.
+    fn end_soon(&self) {
+        self.ending.store(true, Ordering::Relaxed);
+    }
+
+    /// Sends what waits.
+    fn shutdown(&self) {
+        self.end_soon();
+        self.lock().closed = true;
+        self.filled.notify_one();
+        let handle = self.handle.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take();
+        if let Some(handle) = handle {
+            let _ = handle.join();
+        }
+    }
+
+    fn run(&self, target: Target) {
+        const BATCH_BYTES: usize = 256 * 1024;
+        let mut tcp = TcpSender::default();
+        let mut http = Connector::default();
+        let udp_socket = (target == Target::Udp).then(|| UdpSocket::bind("0.0.0.0:0").ok()).flatten();
+        let mut batch: Vec<Arc<str>> = Vec::new();
+        let mut state = self.lock();
+        loop {
+            while state.lines.is_empty() && !state.closed {
+                state = self.filled.wait(state).unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+            // Over TCP several lines go out together. The others send one by one, so what waits stays in the queue.
+            let mut size = 0;
+            while let Some(line) = state.lines.pop_front() {
+                size += line.len();
+                state.bytes -= line.len();
+                batch.push(line);
+                if target != Target::Tcp || size >= BATCH_BYTES {
+                    break;
+                }
+            }
+            if batch.is_empty() {
+                return;
+            }
+            state.busy = true;
+            drop(state);
+            self.room.notify_all();
+
+            match target {
+                Target::Tcp => tcp.send(&self.cfg, &batch, &self.ending),
+                Target::Http => {
+                    let url = self.cfg.http_endpoint.as_deref().unwrap_or_default();
+                    if send_http_post(&mut http, url, &batch[0]).is_ok() {
+                        drain_spool(&self.cfg, "http", |line| send_http_post(&mut http, url, line).is_ok());
+                    } else {
+                        enqueue_spool(&self.cfg, "http", &batch[0]);
+                    }
+                }
+                Target::Udp => {
+                    if let (Some(socket), Some(endpoint)) = (&udp_socket, &self.cfg.udp_endpoint) {
+                        let _ = socket.send_to(format!("{}\n", batch[0]).as_bytes(), endpoint);
+                    }
+                }
+            }
+            batch.clear();
+
+            state = self.lock();
+            state.busy = false;
+            if state.lines.is_empty() {
+                self.idle.notify_all();
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct TcpSender {
+    stream: Option<TcpStream>,
+    connector: Connector,
+    given_up: bool,
+}
+
+impl TcpSender {
+    fn send(&mut self, cfg: &LogConfig, lines: &[Arc<str>], ending: &AtomicBool) {
+        let endpoint = cfg.tcp_endpoint.as_deref().unwrap_or_default();
+        let mut sent = 0;
+        for _ in 0..2 {
+            if sent == lines.len() || self.given_up {
+                break;
+            }
+            if self.stream.is_none() {
+                self.stream = self.connector.connect(endpoint).filter(|s| s.set_nonblocking(true).is_ok());
+            }
+            if self.stream.is_none() {
+                break;
+            }
+            sent += self.send_lines(&lines[sent..], ending);
+            if sent < lines.len() {
+                self.stream = None;
+            }
+        }
+        if sent == lines.len() {
+            drain_spool(cfg, "tcp", |line| self.send_lines(&[Arc::from(line)], ending) == 1);
+        }
+        for line in &lines[sent..] {
+            enqueue_spool(cfg, "tcp", line);
+        }
+    }
+
+    /// How many lines the connection took completely.
+    fn send_lines(&mut self, lines: &[Arc<str>], ending: &AtomicBool) -> usize {
+        let Some(stream) = &mut self.stream else { return 0 };
+        let mut data = String::with_capacity(lines.iter().map(|l| l.len() + 1).sum());
+        let mut ends = Vec::with_capacity(lines.len());
+        for line in lines {
+            data.push_str(line);
+            data.push('\n');
+            ends.push(data.len());
+        }
+        let mut done = 0;
+        let mut last_progress = Instant::now();
+        while done < data.len() {
+            match stream.write(&data.as_bytes()[done..]) {
+                Ok(0) => break,
+                Ok(n) => {
+                    done += n;
+                    last_progress = Instant::now();
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if !ending.load(Ordering::Relaxed) {
+                        last_progress = Instant::now();
+                    } else if last_progress.elapsed() >= Duration::from_secs(5) {
+                        self.given_up = true;
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(5)); // The standard library can't wait for room
+                }
+                Err(_) => break,
+            }
+        }
+        ends.partition_point(|end| *end <= done)
+    }
+}
+
+fn has_outputs(cfg: &LogConfig) -> bool {
+    cfg.console_enabled || cfg.file_path.is_some() || cfg.tcp_endpoint.is_some() || cfg.udp_endpoint.is_some() || cfg.http_endpoint.is_some()
+}
+
+struct Flush {
+    ack: mpsc::Receiver<()>,
+    senders: Vec<Arc<Sender>>,
+}
+
+impl Flush {
+    fn wait(&self, timeout: Duration) -> bool {
+        let until = Instant::now() + timeout;
+        self.ack.recv_timeout(timeout).is_ok() && self.senders.iter().all(|sender| sender.flush(until))
     }
 }
 
 struct Dispatcher {
+    senders: Vec<Arc<Sender>>,
     queue: Arc<Queue>,
     handle: Option<JoinHandle<()>>,
     waiting: Arc<AtomicUsize>,
@@ -552,6 +1128,15 @@ impl Dispatcher {
             capacity: cfg.queue_capacity.max(64),
             max_bytes: cfg.queue_max_bytes,
         });
+        let cfg = Arc::new(cfg);
+        let dropped_count = Arc::new(AtomicU64::new(0));
+        let senders: Vec<Arc<Sender>> =
+            [(Target::Tcp, &cfg.tcp_endpoint), (Target::Http, &cfg.http_endpoint), (Target::Udp, &cfg.udp_endpoint)]
+                .into_iter()
+                .filter(|(_, endpoint)| endpoint.is_some())
+                .map(|(target, _)| Sender::start(target, &cfg, &dropped_count))
+                .collect();
+        let senders_bg = senders.clone();
         let queue_bg = Arc::clone(&queue);
         let priority = cfg.writer_priority;
         let when_full = cfg.when_full;
@@ -565,7 +1150,14 @@ impl Dispatcher {
                 if waiting_bg.load(Ordering::SeqCst) > 0 {
                     set_current_thread_priority(WriterPriority::Normal);
                 }
-                let mut network = Network::default();
+                // One batch's lines on their way to the senders
+                let mut outgoing: Vec<Arc<str>> = Vec::new();
+                let send_out = |outgoing: &mut Vec<Arc<str>>| {
+                    for sender in &senders_bg {
+                        sender.push(outgoing);
+                    }
+                    outgoing.clear();
+                };
                 let mut file_writer: Option<BufWriter<File>> = None;
                 let mut file_dirty = false;
                 let mut last_flush = Instant::now();
@@ -576,55 +1168,20 @@ impl Dispatcher {
                     .unwrap_or(0);
                 let mut last_bucket: u64 = roll_bucket(unix_epoch_secs(), cfg.roll_interval);
                 let mut rotate_seq: u64 = 0;
-                let udp_socket = cfg
-                    .udp_endpoint
-                    .as_ref()
-                    .and_then(|_| UdpSocket::bind("0.0.0.0:0").ok());
 
-                let handle_one = |msg: WorkerMsg,
-                                  network: &mut Network,
-                                  file_writer: &mut Option<BufWriter<File>>,
-                                  file_dirty: &mut bool,
-                                  last_flush: &mut Instant,
-                                  current_file_bytes: &mut u64,
-                                  last_bucket: &mut u64,
-                                  rotate_seq: &mut u64| {
-                    match msg {
-                        msg @ (WorkerMsg::Pending(_) | WorkerMsg::Record(_)) => {
-                            let record = match msg {
-                                WorkerMsg::Pending(p) => {
-                                    let mut record = p.complete(&cfg);
-                                    redact_record(&mut record, &cfg);
-                                    record
-                                }
-                                WorkerMsg::Record(record) => *record,
-                                _ => unreachable!(),
-                            };
-                            let json = serialize_record(&record);
-                            let pretty = cfg.console_pretty.then(|| format_pretty_record(&record, cfg.console_colorize));
-                            dispatch_line(
-                                &cfg,
-                                &json,
-                                pretty.as_deref(),
-                                network,
-                                file_writer,
-                                current_file_bytes,
-                                last_bucket,
-                                udp_socket.as_ref(),
-                                rotate_seq,
-                            );
-                            *file_dirty = true;
-                        }
-                        WorkerMsg::Flush(ack) => {
-                            if let Some(ref mut w) = file_writer {
-                                let _ = w.flush();
-                            }
-                            *file_dirty = false;
-                            *last_flush = Instant::now();
-                            if let Some(ref mut s) = network.tcp_stream {
-                                let _ = s.flush();
-                            }
-                            let _ = ack.send(());
+                let write_record = |record: LogRecord,
+                                    outgoing: &mut Vec<Arc<str>>,
+                                    file_writer: &mut Option<BufWriter<File>>,
+                                    current_file_bytes: &mut u64,
+                                    last_bucket: &mut u64,
+                                    rotate_seq: &mut u64| {
+                    let json = serialize_record(&record);
+                    let pretty = cfg.console_pretty.then(|| format_pretty_record(&record, cfg.console_colorize));
+                    dispatch_line(&cfg, &json, pretty.as_deref(), file_writer, current_file_bytes, last_bucket, rotate_seq);
+                    if !senders_bg.is_empty() {
+                        outgoing.push(Arc::from(json));
+                        if outgoing.len() >= WAKE_RECORDS {
+                            send_out(outgoing);
                         }
                     }
                 };
@@ -639,74 +1196,128 @@ impl Dispatcher {
                     }
                 };
 
-                let mut batch = VecDeque::with_capacity(BATCH);
-                while queue_bg.take(&mut batch, flush_interval) {
-                    for msg in batch.drain(..) {
-                        handle_one(
-                            msg,
-                            &mut network,
+                while let Some(mut slab) = queue_bg.take(flush_interval) {
+                    let mut context = 0;
+                    while slab.left() > 0 {
+                        while slab.contexts.get(context + 1).is_some_and(|next| next.from <= slab.first) {
+                            context += 1;
+                        }
+                        let next = slab.next();
+                        let SlabContext { globals, run_id, sinks, .. } = &slab.contexts[context];
+                        let record = match next {
+                            (_, Some(object), _) => *object,
+                            (place, None, _) => {
+                                let pending = Unpacker(&slab.memory[place]).record(globals.clone(), run_id.clone());
+                                let mut record = pending.complete(&cfg);
+                                redact_record(&mut record, &cfg);
+                                record
+                            }
+                        };
+                        for sink in sinks.iter().filter(|sink| sink.thread == SinkThread::Writer) {
+                            if catch_unwind(AssertUnwindSafe(|| sink.call(&record))).is_err() {
+                                eprintln!("LogForge: a sink failed");
+                            }
+                        }
+                        if !has_outputs(&cfg) {
+                            continue;
+                        }
+                        write_record(
+                            record,
+                            &mut outgoing,
                             &mut file_writer,
-                            &mut file_dirty,
-                            &mut last_flush,
                             &mut current_file_bytes,
                             &mut last_bucket,
                             &mut rotate_seq,
                         );
+                        file_dirty = true;
                         flush_when_due(&mut file_writer, &mut file_dirty, &mut last_flush);
                     }
+                    send_out(&mut outgoing);
+                    if !slab.flushes.is_empty() {
+                        if let Some(ref mut w) = file_writer {
+                            let _ = w.flush();
+                        }
+                        file_dirty = false;
+                        last_flush = Instant::now();
+                        for ack in slab.flushes.drain(..) {
+                            let _ = ack.send(());
+                        }
+                    }
                     flush_when_due(&mut file_writer, &mut file_dirty, &mut last_flush);
+                    queue_bg.lock().give_back(slab);
                 }
                 if let Some(ref mut w) = file_writer {
                     let _ = w.flush();
                 }
                 drop(file_writer);
-                if let Some(ref mut s) = network.tcp_stream {
-                    let _ = s.flush();
+                for sender in &senders_bg {
+                    sender.shutdown();
                 }
-                drop(network);
             })
             .ok();
 
-        Self { queue, handle, waiting, priority, when_full, dropped_count: Arc::new(AtomicU64::new(0)) }
+        Self { senders, queue, handle, waiting, priority, when_full, dropped_count }
     }
 
-    fn enqueue(&self, msg: WorkerMsg) {
-        let bytes = msg.bytes();
+    /// On the worker, which must not wait for itself.
+    fn on_worker(&self) -> bool {
+        self.handle.as_ref().is_some_and(|handle| handle.thread().id() == thread::current().id())
+    }
+
+    /// With `WhenFull::Wait`, whether the queue has no room. A sink that logs would wait for itself, so its record goes in regardless.
+    fn must_wait(&self, bytes: usize) -> bool {
+        if self.when_full != WhenFull::Wait || self.on_worker() {
+            return false;
+        }
+        let state = self.queue.lock();
+        !state.closed && self.queue.is_full(&state, bytes)
+    }
+
+    fn log<K: AsRef<str>>(&self, call: &Call<K>, state: &GlobalState) {
+        let packed = call.packed_size();
+        self.add(packed, packed, call.level, state, |slab| Packer { out: Some(&mut slab.memory), size: 0 }.call(call));
+    }
+
+    /// A record that a sink, a patcher or the backtrace buffer needed complete in the caller.
+    fn write(&self, record: LogRecord, state: &GlobalState) {
+        let (level, bytes) = (record.level, HEAD_BYTES + object_bytes(&record));
+        self.add(HEAD_BYTES, bytes, level, state, |slab| slab.objects.push_back(Box::new(record)));
+    }
+
+    /// Called with the lock of the global state, after `must_wait` was false.
+    fn add(&self, packed: usize, bytes: usize, level: LogLevel, global: &GlobalState, fill: impl FnOnce(&mut Slab)) {
         let mut state = self.queue.lock();
-        if self.queue.is_full(&state, bytes) {
-            if self.when_full == WhenFull::Wait {
-                state.urgent = true;
-                self.queue.filled.notify_one();
-                self.hurry();
-                while !state.closed && self.queue.is_full(&state, bytes) {
-                    state = self.queue.room.wait(state).unwrap_or_else(|poisoned| poisoned.into_inner());
-                }
-                self.end_hurry();
-            } else {
-                while state.records > 0 && self.queue.is_full(&state, bytes) {
-                    // A flush that waits in between stays where it is.
-                    let Some(oldest) = state.messages.iter().position(WorkerMsg::is_record) else { break };
-                    if let Some(dropped) = state.messages.remove(oldest) {
-                        state.records -= 1;
-                        state.bytes -= dropped.bytes();
-                        self.dropped_count.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
+        if self.when_full == WhenFull::DropOldest {
+            while state.records > 0 && self.queue.is_full(&state, bytes) {
+                state.drop_oldest();
+                self.dropped_count.fetch_add(1, Ordering::Relaxed);
             }
         }
         if state.closed {
             return;
         }
+        let slab = state.slab_with_room(packed);
+        slab.memory.extend_from_slice(&(packed as u64).to_ne_bytes());
+        slab.memory.extend_from_slice(&(bytes as u64).to_ne_bytes());
+        fill(slab);
+        let is_same = |last: &SlabContext| {
+            Arc::ptr_eq(&last.globals, &global.global_props) && Arc::ptr_eq(&last.sinks, &global.sinks) && last.run_id == global.config.run_id
+        };
+        if !slab.contexts.last().is_some_and(is_same) {
+            slab.contexts.push(SlabContext {
+                from: slab.records,
+                sinks: global.sinks.clone(),
+                globals: global.global_props.clone(),
+                run_id: global.config.run_id.clone(),
+            });
+        }
+        slab.records += 1;
+        slab.bytes += bytes;
         state.records += 1;
         state.bytes += bytes;
-        self.push(state, msg);
-    }
-
-    fn push(&self, mut state: MutexGuard<'_, QueueState>, msg: WorkerMsg) {
-        let urgent = msg.is_urgent();
+        let urgent = level >= LogLevel::Error;
         state.urgent |= urgent;
-        state.messages.push_back(msg);
-        if urgent || state.messages.len() == 1 || state.records == self.queue.wake_count() {
+        if urgent || state.records == 1 || state.records == self.queue.wake_count() {
             self.queue.filled.notify_one();
         }
     }
@@ -727,13 +1338,15 @@ impl Dispatcher {
         self.dropped_count.load(Ordering::Relaxed)
     }
 
-    fn flush(&self, timeout: Duration) -> bool {
-        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+    /// Asks for a flush. The rest needs no `Dispatcher`, so it can wait without the lock of the global state, which a sink needs.
+    fn start_flush(&self) -> Flush {
+        let (ack_tx, ack) = mpsc::sync_channel(1);
         self.hurry();
-        self.push(self.queue.lock(), WorkerMsg::Flush(ack_tx));
-        let done = ack_rx.recv_timeout(timeout).is_ok();
-        self.end_hurry();
-        done
+        let mut state = self.queue.lock();
+        state.slab_with_room(0).flushes.push(ack_tx);
+        state.urgent = true;
+        self.queue.filled.notify_one();
+        Flush { ack, senders: self.senders.clone() }
     }
 
     fn shutdown(mut self) {
@@ -742,8 +1355,17 @@ impl Dispatcher {
         self.queue.lock().closed = true;
         self.queue.filled.notify_all();
         self.queue.room.notify_all();
+        for sender in &self.senders {
+            sender.end_soon(); // The writer may be waiting for one that is full
+        }
+        if self.on_worker() {
+            return; // A sink ends the logging. The worker goes on until the queue is empty, and sends that.
+        }
         if let Some(h) = self.handle.take() {
             let _ = h.join();
+        }
+        for sender in &self.senders {
+            sender.shutdown();
         }
     }
 }
@@ -957,39 +1579,16 @@ fn enqueue_spool(cfg: &LogConfig, kind: &str, line: &str) {
     }
 }
 
-fn drain_spool_tcp(cfg: &LogConfig, stream: &mut TcpStream) {
+/// Sends what was kept while the connection was gone.
+fn drain_spool(cfg: &LogConfig, kind: &str, mut send: impl FnMut(&str) -> bool) {
     let Some(ref dir) = cfg.spool_dir else { return };
-    let sp = Path::new(dir).join("logforge-spool-tcp.ndjson");
+    let sp = Path::new(dir).join(format!("logforge-spool-{kind}.ndjson"));
     let Ok(raw) = fs::read_to_string(&sp) else { return };
     let _ = fs::remove_file(&sp);
-    let lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
-    let mut sent = 0usize;
-    for ln in &lines {
-        if stream.write_all(format!("{ln}\n").as_bytes()).is_err() || stream.flush().is_err() {
-            break;
-        }
-        sent += 1;
-    }
-    for ln in &lines[sent..] {
-        enqueue_spool(cfg, "tcp", ln);
-    }
-}
-
-fn drain_spool_http(connector: &mut Connector, cfg: &LogConfig, http_url: &str) {
-    let Some(ref dir) = cfg.spool_dir else { return };
-    let sp = Path::new(dir).join("logforge-spool-http.ndjson");
-    let Ok(raw) = fs::read_to_string(&sp) else { return };
-    let _ = fs::remove_file(&sp);
-    let lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
-    let mut sent = 0usize;
-    for ln in &lines {
-        if send_http_post(connector, http_url, ln).is_err() {
-            break;
-        }
-        sent += 1;
-    }
-    for ln in &lines[sent..] {
-        enqueue_spool(cfg, "http", ln);
+    let mut lines = raw.lines().filter(|l| !l.trim().is_empty()).peekable();
+    while lines.next_if(|line| send(line)).is_some() {}
+    for line in lines {
+        enqueue_spool(cfg, kind, line);
     }
 }
 
@@ -1023,23 +1622,14 @@ impl Connector {
     }
 }
 
-#[derive(Default)]
-struct Network {
-    tcp_stream: Option<TcpStream>,
-    tcp: Connector,
-    http: Connector,
-}
-
 #[allow(clippy::too_many_arguments)]
 fn dispatch_line(
     cfg: &LogConfig,
     line: &str,
     pretty: Option<&str>,
-    network: &mut Network,
     file_writer: &mut Option<BufWriter<File>>,
     current_file_bytes: &mut u64,
     last_bucket: &mut u64,
-    udp_socket: Option<&UdpSocket>,
     rotate_seq: &mut u64,
 ) {
     if cfg.console_enabled {
@@ -1101,40 +1691,6 @@ fn dispatch_line(
             if writeln!(w, "{line}").is_ok() {
                 *current_file_bytes += (line.len() + 1) as u64;
             }
-        }
-    }
-
-    if let Some(ref endpoint) = cfg.tcp_endpoint {
-        let payload = format!("{line}\n");
-        let mut sent = false;
-        for _ in 0..2 {
-            if network.tcp_stream.is_none() {
-                network.tcp_stream = network.tcp.connect(endpoint);
-            }
-            if let Some(ref mut s) = network.tcp_stream {
-                if s.write_all(payload.as_bytes()).is_ok() && s.flush().is_ok() {
-                    drain_spool_tcp(cfg, s);
-                    sent = true;
-                    break;
-                }
-            }
-            network.tcp_stream = None;
-        }
-        if !sent {
-            enqueue_spool(cfg, "tcp", line);
-        }
-    }
-
-    if let (Some(sock), Some(ref endpoint)) = (udp_socket, &cfg.udp_endpoint) {
-        let payload = format!("{line}\n");
-        let _ = sock.send_to(payload.as_bytes(), endpoint);
-    }
-
-    if let Some(ref http_url) = cfg.http_endpoint {
-        if send_http_post(&mut network.http, http_url, line).is_ok() {
-            drain_spool_http(&mut network.http, cfg, http_url);
-        } else {
-            enqueue_spool(cfg, "http", line);
         }
     }
 }
@@ -1238,7 +1794,7 @@ fn prune_rotated_files(base_path: &str, retention: usize, max_age_days: u32, max
 struct GlobalState {
     config: LogConfig,
     global_props: Arc<BTreeMap<String, LogValue>>,
-    sinks: Vec<SinkEntry>,
+    sinks: Arc<Vec<SinkEntry>>,
     next_sink_id: u64,
     patchers: Vec<PatcherFn>,
     disabled_prefixes: HashSet<String>,
@@ -1257,7 +1813,7 @@ impl GlobalState {
         Self {
             config: LogConfig::default(),
             global_props: Arc::new(BTreeMap::new()),
-            sinks: Vec::new(),
+            sinks: Arc::default(),
             next_sink_id: 1,
             patchers: Vec::new(),
             disabled_prefixes: HashSet::new(),
@@ -1399,7 +1955,7 @@ fn resolve_logger_min_level(guard: &GlobalState, logger_name: &str) -> LogLevel 
 }
 
 fn recompute_effective_min_level(guard: &GlobalState) {
-    let eff = if !guard.config.enabled || (guard.sinks.is_empty() && guard.dispatcher.is_none() && guard.bt_capacity == 0) {
+    let eff = if !guard.config.enabled || (guard.sinks.is_empty() && !(guard.dispatcher.is_some() && has_outputs(&guard.config)) && guard.bt_capacity == 0) {
         LogLevel::Off as u8
     } else if guard.bt_capacity > 0 {
         LogLevel::Trace as u8
@@ -1667,20 +2223,19 @@ impl Log {
             old.shutdown();
             guard = state().lock().unwrap();
         }
-        guard.dispatcher = Self::start_dispatcher(&cfg);
+        guard.dispatcher = Self::start_dispatcher(&cfg, &guard.sinks);
         let spec = cfg.filter_spec.clone();
         guard.config = cfg;
         apply_filter_spec(&mut guard, spec.as_deref());
         recompute_effective_min_level(&guard);
     }
 
-    fn start_dispatcher(cfg: &LogConfig) -> Option<Dispatcher> {
-        let needs_one = cfg.enabled
-            && (cfg.console_enabled
-                || cfg.file_path.is_some()
-                || cfg.tcp_endpoint.is_some()
-                || cfg.udp_endpoint.is_some()
-                || cfg.http_endpoint.is_some());
+    fn needs_dispatcher(cfg: &LogConfig, sinks: &[SinkEntry]) -> bool {
+        cfg.enabled && (has_outputs(cfg) || sinks.iter().any(|sink| sink.thread == SinkThread::Writer))
+    }
+
+    fn start_dispatcher(cfg: &LogConfig, sinks: &[SinkEntry]) -> Option<Dispatcher> {
+        let needs_one = Self::needs_dispatcher(cfg, sinks);
         if needs_one && cfg.flush_on_exit {
             shut_down_at_exit();
         }
@@ -1692,7 +2247,7 @@ impl Log {
         guard.config.enabled = enabled;
         let old = if enabled { None } else { guard.dispatcher.take() };
         if enabled && guard.dispatcher.is_none() {
-            guard.dispatcher = Self::start_dispatcher(&guard.config);
+            guard.dispatcher = Self::start_dispatcher(&guard.config, &guard.sinks);
         }
         recompute_effective_min_level(&guard);
         drop(guard);
@@ -1722,30 +2277,52 @@ impl Log {
     where
         F: Fn(&LogRecord) + Send + Sync + 'static,
     {
+        Self::add_sink_on(SinkThread::Writer, min_level, filter, sink)
+    }
+
+    /// As `add_sink_filtered`, on the thread of your choice.
+    pub fn add_sink_on<F>(thread: SinkThread, min_level: LogLevel, filter: Option<SinkFilterFn>, sink: F) -> u64
+    where
+        F: Fn(&LogRecord) + Send + Sync + 'static,
+    {
         let mut guard = state().lock().unwrap();
         let id = guard.next_sink_id;
         guard.next_sink_id += 1;
-        guard.sinks.push(SinkEntry {
-            id,
-            min_level,
-            filter,
-            callback: Arc::new(sink),
-        });
+        let entry = SinkEntry { id, min_level, filter, callback: Arc::new(sink), thread, removed: Arc::default() };
+        Arc::make_mut(&mut guard.sinks).push(entry);
+        if guard.dispatcher.is_none() {
+            guard.dispatcher = Self::start_dispatcher(&guard.config, &guard.sinks);
+        }
         recompute_effective_min_level(&guard);
         id
     }
 
+    /// First gives the sink what was logged for it before, for up to 5 s. No call begins once this returns.
+    /// Don't hold a lock that the sink takes.
     pub fn remove_sink(sink_id: u64) -> bool {
-        let mut guard = state().lock().unwrap();
-        let before = guard.sinks.len();
-        guard.sinks.retain(|s| s.id != sink_id);
-        recompute_effective_min_level(&guard);
-        guard.sinks.len() < before
+        Self::remove_sinks_if(|sink| sink.id == sink_id)
+    }
+
+    fn remove_sinks_if(matches: impl Fn(&SinkEntry) -> bool) -> bool {
+        let removed: Vec<SinkEntry> = {
+            let mut guard = state().lock().unwrap();
+            let (removed, kept) = guard.sinks.iter().cloned().partition(|sink| matches(sink));
+            guard.sinks = Arc::new(kept);
+            recompute_effective_min_level(&guard);
+            removed
+        };
+        if !removed.is_empty() {
+            Self::flush(Duration::from_secs(5));
+        }
+        for sink in &removed {
+            sink.removed.store(true, Ordering::SeqCst);
+        }
+        !removed.is_empty()
     }
 
     pub fn clear_sinks() {
+        Self::remove_sinks_if(|_| true);
         let mut guard = state().lock().unwrap();
-        guard.sinks.clear();
         guard.patchers.clear();
         guard.disabled_prefixes.clear();
         guard.env_default = None;
@@ -1854,7 +2431,7 @@ impl Log {
                         None,
                         None,
                         Vec::new(),
-                        Vec::new(),
+                        Vec::<(String, LogValue)>::new(),
                     );
                 }
                 None
@@ -1886,7 +2463,7 @@ impl Log {
                         None,
                         None,
                         Vec::new(),
-                        Vec::new(),
+                        Vec::<(String, LogValue)>::new(),
                     );
                 }
                 None
@@ -2082,25 +2659,7 @@ impl Log {
         if !Self::is_enabled(level) {
             return;
         }
-        let mut rendered = template.to_string();
-        let mut owned: Vec<(String, LogValue)> = Vec::with_capacity(fields.len() + 1);
-        for (k, v) in fields {
-            let disp = match &v {
-                LogValue::Text(s) => s.clone(),
-                LogValue::Int(i) => i.to_string(),
-                LogValue::Float(f) => number_text(*f),
-                LogValue::Bool(b) => b.to_string(),
-                LogValue::Null => "null".to_string(),
-                LogValue::Quantity { si_value, display_unit, .. } => {
-                    format!("{si_value}{}", display_unit.as_deref().unwrap_or(""))
-                }
-                LogValue::List(_) | LogValue::Map(_) => json_text(&v),
-            };
-            rendered = rendered.replace(&format!("{{{k}}}"), &disp);
-            owned.push((k.to_string(), v));
-        }
-        owned.push(("MessageTemplate".to_string(), LogValue::Text(template.to_string())));
-        Self::emit_internal(level, &rendered, None, None, None, None, Vec::new(), owned);
+        Self::emit_message(level, template, true, None, None, None, None, Vec::new(), fields);
     }
 
     pub fn apply_remote_level_spec(spec: Option<&str>) {
@@ -2168,12 +2727,36 @@ impl Log {
         Self::emit_internal(LogLevel::Info, message, None, None, None, None, vec![art], owned);
     }
 
+    /// False if it takes longer, and in a sink, which can't wait for its own record.
     pub fn flush(timeout: Duration) -> bool {
-        let guard = state().lock().unwrap();
-        if let Some(ref d) = guard.dispatcher {
-            return d.flush(timeout);
+        let (flush, queue) = {
+            let guard = state().lock().unwrap();
+            let Some(ref d) = guard.dispatcher else { return true };
+            if d.on_worker() {
+                return false;
+            }
+            (d.start_flush(), d.queue.clone())
+        };
+        let done = flush.wait(timeout);
+        if let Some(d) = state().lock().unwrap().dispatcher.as_ref().filter(|d| Arc::ptr_eq(&d.queue, &queue)) {
+            d.end_hurry();
         }
-        true
+        done
+    }
+
+    /// Waits until the queue has room for a record, if that is asked for, without the lock in the meantime.
+    fn with_room(mut guard: MutexGuard<'static, GlobalState>, bytes: usize) -> MutexGuard<'static, GlobalState> {
+        while let Some(d) = guard.dispatcher.as_ref().filter(|d| d.must_wait(bytes)) {
+            d.hurry();
+            let queue = d.queue.clone();
+            drop(guard);
+            queue.wait_for_room(bytes);
+            guard = state().lock().unwrap();
+            if let Some(d) = guard.dispatcher.as_ref().filter(|d| Arc::ptr_eq(&d.queue, &queue)) {
+                d.end_hurry();
+            }
+        }
+        guard
     }
 
     pub fn shutdown() {
@@ -2197,8 +2780,7 @@ impl Log {
         if !Self::is_enabled(level) {
             return;
         }
-        let owned = fields.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
-        Self::emit_internal(level, message, exception, None, None, None, Vec::new(), owned);
+        Self::emit_internal(level, message, exception, None, None, None, Vec::new(), fields);
     }
 
     pub fn emit_with_logger(
@@ -2211,7 +2793,6 @@ impl Log {
         if !Self::is_enabled(level) {
             return;
         }
-        let owned = fields.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
         Self::emit_internal(
             level,
             message,
@@ -2220,33 +2801,24 @@ impl Log {
             None,
             None,
             Vec::new(),
-            owned,
+            fields,
         );
     }
 
     fn deliver_record(record: LogRecord, sinks: &[SinkEntry], has_dispatcher: bool) {
-        let r = &record;
-        for entry in sinks {
-            if r.level < entry.min_level {
-                continue;
-            }
-            if let Some(ref flt) = entry.filter {
-                if !flt(r) {
-                    continue;
-                }
-            }
-            (entry.callback)(r);
+        for sink in sinks.iter().filter(|sink| sink.thread == SinkThread::Caller || !has_dispatcher) {
+            sink.call(&record);
         }
-
         if has_dispatcher {
-            let guard = state().lock().unwrap();
+            let guard = Self::with_room(state().lock().unwrap(), HEAD_BYTES + object_bytes(&record));
             if let Some(ref d) = guard.dispatcher {
-                d.enqueue(WorkerMsg::Record(Box::new(record)));
+                d.write(record, &guard);
             }
         }
     }
 
-    fn emit_internal(
+    #[allow(clippy::too_many_arguments)]
+    fn emit_internal<K: AsRef<str> + Into<String>>(
         level: LogLevel,
         message: &str,
         exception: Option<String>,
@@ -2254,13 +2826,28 @@ impl Log {
         stage: Option<String>,
         elapsed_ms: Option<f64>,
         artifacts: Vec<LogArtifact>,
-        fields: Vec<(String, LogValue)>,
+        fields: Vec<(K, LogValue)>,
+    ) {
+        Self::emit_message(level, message, false, exception, logger, stage, elapsed_ms, artifacts, fields);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_message<K: AsRef<str> + Into<String>>(
+        level: LogLevel,
+        message: &str,
+        is_template: bool,
+        exception: Option<String>,
+        logger: Option<String>,
+        stage: Option<String>,
+        elapsed_ms: Option<f64>,
+        artifacts: Vec<LogArtifact>,
+        fields: Vec<(K, LogValue)>,
     ) {
         if !Self::is_enabled(level) {
             return;
         }
         let now = SystemTime::now();
-        let (caller_cfg, run_id, globals, sinks, patchers, has_dispatcher, should_buffer) = {
+        let (cfg, run_id, globals, sinks, patchers, has_dispatcher, should_buffer) = {
             let mut guard = state().lock().unwrap();
             if !guard.config.enabled {
                 return;
@@ -2296,10 +2883,35 @@ impl Log {
             }
 
             // Usually the worker does everything it can. What has to see the finished record in this thread
-            // (sinks, patchers, the backtrace buffer) completes it here.
-            let in_caller = !guard.sinks.is_empty() || !guard.patchers.is_empty() || guard.bt_capacity > 0;
+            // (its sinks, patchers, the backtrace buffer) completes it here.
+            let has_dispatcher = guard.dispatcher.is_some();
+            let in_caller = guard.sinks.iter().any(|sink| level >= sink.min_level && (sink.thread == SinkThread::Caller || !has_dispatcher)) || !guard.patchers.is_empty() || guard.bt_capacity > 0;
+            if !in_caller {
+                SCOPE_STACK.with(|scopes| {
+                    let call = Call {
+                        logged_at: now,
+                        level,
+                        logger: logger.as_deref(),
+                        message,
+                        is_template,
+                        exception: exception.as_deref(),
+                        stage: stage.as_deref(),
+                        elapsed_ms,
+                        artifacts: &artifacts,
+                        scopes: &scopes.borrow(),
+                        fields: &fields,
+                        thread_id: current_thread_number(),
+                    };
+                    let must_wait = guard.dispatcher.as_ref().is_some_and(|d| d.when_full == WhenFull::Wait);
+                    let guard = if must_wait { Self::with_room(guard, call.packed_size()) } else { guard };
+                    if let Some(ref d) = guard.dispatcher {
+                        d.log(&call, &guard);
+                    }
+                });
+                return;
+            }
             (
-                in_caller.then(|| guard.config.clone()),
+                guard.config.clone(),
                 guard.config.run_id.clone(),
                 guard.global_props.clone(),
                 guard.sinks.clone(),
@@ -2310,35 +2922,25 @@ impl Log {
         };
 
         // Outer scopes first, then inner ones, then the fields of the call: the last value of a key counts.
-        let fields = SCOPE_STACK.with(|s| {
-            let stack = s.borrow();
-            if stack.is_empty() {
-                return fields;
-            }
-            stack.iter().flatten().cloned().chain(fields).collect()
-        });
+        let mut all: Vec<(String, LogValue)> = SCOPE_STACK.with(|s| s.borrow().iter().flatten().cloned().collect());
+        let template = is_template.then_some(all.len());
+        all.extend(fields.into_iter().map(|(k, v)| (k.into(), v)));
         let pending = PendingRecord {
             logged_at: now,
             level,
             logger,
             message: message.to_string(),
+            template,
             exception,
             run_id,
             stage,
             elapsed_ms,
             artifacts,
             globals,
-            fields,
+            fields: all,
             thread_id: current_thread_number(),
         };
 
-        let Some(cfg) = caller_cfg else {
-            let guard = state().lock().unwrap();
-            if let Some(ref d) = guard.dispatcher {
-                d.enqueue(WorkerMsg::Pending(Box::new(pending)));
-            }
-            return;
-        };
         let mut record = pending.complete(&cfg);
 
         for p in patchers {
@@ -2998,6 +3600,7 @@ mod tests {
         Log::shutdown();
         let _ = srv.join();
 
+        assert!(Log::flush(Duration::from_secs(5)));
         let local = in_proc.lock().unwrap();
         assert_eq!(local.len(), 2);
         assert!(local[0].contains("\"stage\":\"RustEncode\""));
@@ -3032,6 +3635,7 @@ mod tests {
             Log::metric("DecodeLatency", 14.25, Some("ms"), vec![("ClipNumber", LogValue::from(42))]);
         }
 
+        assert!(Log::flush(Duration::from_secs(5)));
         let items = captured.lock().unwrap();
         assert_eq!(items.len(), 2);
         assert!(items[0].properties.contains_key("TraceId"));
@@ -3076,6 +3680,7 @@ mod tests {
         Log::set_enabled(true);
         lf_info!("Enabled now", "Val" => expensive());
         assert_eq!(evals.load(Ordering::Relaxed), 1);
+        assert!(Log::flush(Duration::from_secs(5)));
         assert_eq!(captured.lock().unwrap().len(), 1);
         Log::clear_sinks();
     }
@@ -3090,6 +3695,7 @@ mod tests {
         Log::configure(LogConfig::default());
 
         Log::measurement("SupplyVoltage", 3.31, 0.01, "si.voltage", Some("V"), vec![]);
+        assert!(Log::flush(Duration::from_secs(5)));
         let lines = captured.lock().unwrap();
         assert_eq!(lines.len(), 1);
         assert!(lines[0].contains("\"kind\":\"si.voltage\""));
@@ -3108,6 +3714,7 @@ mod tests {
         Log::configure(LogConfig::default());
 
         lf_info!("Line1\n\"Quoted\"\\Slash\tÜnicode", "Note" => "a\"b\\c");
+        assert!(Log::flush(Duration::from_secs(5)));
         let lines = captured.lock().unwrap();
         assert_eq!(lines.len(), 1);
         assert!(lines[0].contains("Line1\\n\\\"Quoted\\\"\\\\Slash\\tÜnicode"));
@@ -3137,6 +3744,7 @@ mod tests {
         for h in handles {
             h.join().unwrap();
         }
+        assert!(Log::flush(Duration::from_secs(5)));
         assert_eq!(count.load(Ordering::Relaxed), 1200);
         Log::clear_sinks();
     }
@@ -3150,6 +3758,7 @@ mod tests {
         Log::configure(LogConfig {
             file_path: Some(path.to_string_lossy().into_owned()),
             max_file_bytes: 1 << 30,
+            queue_max_bytes: 1 << 30,
             run_id: Some("first".into()),
             ..Default::default()
         });
@@ -3218,6 +3827,7 @@ mod tests {
         Log::enable("DynLib");
         Log::emit_with_logger(LogLevel::Error, "allowed-dyn", None, Some("DynLib::Worker"), vec![]);
 
+        assert!(Log::flush(Duration::from_secs(5)));
         let items = captured.lock().unwrap();
         assert!(items.iter().any(|r| {
             matches!(r.properties.get("LogSubLevel"), Some(LogValue::Text(s)) if s == "Success")
@@ -3255,9 +3865,11 @@ mod tests {
         for i in 0..5 {
             lf_debug!("bt-dbg", "Idx" => i);
         }
+        assert!(Log::flush(Duration::from_secs(5)));
         assert_eq!(captured.lock().unwrap().len(), 0);
         lf_error!("trigger-bt");
         {
+            assert!(Log::flush(Duration::from_secs(5)));
             let guard = captured.lock().unwrap();
             assert_eq!(guard.len(), 4);
             assert_eq!(guard[0].message, "trigger-bt");
@@ -3265,6 +3877,7 @@ mod tests {
         }
         Log::disable_backtrace();
 
+        assert!(Log::flush(Duration::from_secs(5)));
         captured.lock().unwrap().clear();
         Log::configure(LogConfig {
             application: "RustEveryFirst".into(),
@@ -3285,6 +3898,7 @@ mod tests {
         for _ in 0..8 {
             lf_warn!("burst-rs");
         }
+        assert!(Log::flush(Duration::from_secs(5)));
         let guard = captured.lock().unwrap();
         assert_eq!(guard.iter().filter(|r| r.message == "every-4").count(), 3);
         assert_eq!(guard.iter().filter(|r| r.message == "first-2").count(), 2);
@@ -3332,6 +3946,7 @@ mod tests {
         Log::add_sink(move |rec| cap_c.lock().unwrap().push(rec.clone()));
         lf_info!("mask test", "api_key" => "secret-token-7788");
         {
+            assert!(Log::flush(Duration::from_secs(5)));
             let g = captured.lock().unwrap();
             match g.last().unwrap().properties.get("api_key") {
                 Some(LogValue::Text(s)) => assert!(s.contains("***") && s.ends_with("7788"), "got {s}"),
@@ -3339,6 +3954,7 @@ mod tests {
             }
         }
 
+        assert!(Log::flush(Duration::from_secs(5)));
         captured.lock().unwrap().clear();
         Log::configure(LogConfig {
             application: "RustV2".into(),
@@ -3363,6 +3979,7 @@ mod tests {
             vec![("Id", LogValue::Int(8)), ("Stage", LogValue::Text("Test".into())), ("password", LogValue::Text("pw-123".into()))],
         );
         {
+            assert!(Log::flush(Duration::from_secs(5)));
             let g = captured.lock().unwrap();
             assert_eq!(g.len(), 2);
             assert_eq!(g[0].message, "Job 7 in Build");
@@ -3382,17 +3999,20 @@ mod tests {
             assert_eq!(h1, h2);
         }
 
+        assert!(Log::flush(Duration::from_secs(5)));
         captured.lock().unwrap().clear();
         Log::apply_remote_level_spec(Some("error,Worker=debug"));
         Log::emit_with_logger(LogLevel::Debug, "worker-debug-visible", None, Some("Worker"), vec![]);
         Log::emit_with_logger(LogLevel::Debug, "other-debug-filtered", None, Some("Other"), vec![]);
         {
+            assert!(Log::flush(Duration::from_secs(5)));
             let g = captured.lock().unwrap();
             assert!(g.iter().any(|r| r.message == "worker-debug-visible"));
             assert!(!g.iter().any(|r| r.message == "other-debug-filtered"));
         }
 
         // Directed mutation boundaries: sampling_initial exact cap, patcher-injected redaction, NaN/Inf JSON safety
+        assert!(Log::flush(Duration::from_secs(5)));
         captured.lock().unwrap().clear();
         Log::clear_sinks();
         Log::clear_patchers();
@@ -3413,6 +4033,7 @@ mod tests {
             lf_info!("rs-cap2", "BadF" => f64::NAN, "InfF" => f64::INFINITY);
         }
         {
+            assert!(Log::flush(Duration::from_secs(5)));
             let g = captured.lock().unwrap();
             assert_eq!(g.len(), 2);
             match g[0].properties.get("secret") {
@@ -3589,5 +4210,96 @@ mod tests {
             assert!(text.lines().enumerate().all(|(i, line)| line.contains(&format!("\"many-{i}\""))), "{file:?}");
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// While the worker is held up, the times are still those of the calls, a full queue lets a sink log, and the queue
+    /// takes no more memory after the first burst.
+    #[test]
+    fn times_and_memory_of_the_queue() {
+        let _guard = test_lock();
+        Log::clear_sinks();
+        Log::configure(LogConfig { minimum_level: LogLevel::Trace, ..LogConfig::default() });
+        let hold = Arc::new(AtomicBool::new(true));
+        let times = Arc::new(Mutex::new(Vec::new()));
+        let (held, seen) = (hold.clone(), times.clone());
+        Log::add_sink(move |r| {
+            while held.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(1));
+            }
+            if r.level == LogLevel::Warn {
+                seen.lock().unwrap().push(r.timestamp_utc.clone());
+            }
+        });
+        let mut limits = Vec::new();
+        for _ in 0..20 {
+            let before = iso_utc(SystemTime::now());
+            Log::log_template(LogLevel::Warn, "time {A}", vec![("A", LogValue::Int(1))]);
+            limits.push((before, iso_utc(SystemTime::now())));
+            thread::sleep(Duration::from_millis(2));
+        }
+        thread::sleep(Duration::from_millis(50));
+        hold.store(false, Ordering::SeqCst);
+        assert!(Log::flush(Duration::from_secs(20)));
+        let times = times.lock().unwrap().clone();
+        assert_eq!(times.len(), 20);
+        for (time, (before, after)) in times.iter().zip(&limits) {
+            assert!(before <= time && time <= after, "{before} {time} {after}");
+        }
+
+        let slabs = || {
+            let guard = state().lock().unwrap();
+            let queue = guard.dispatcher.as_ref().unwrap().queue.lock();
+            let mut all: Vec<usize> = queue.spare.iter().chain(&queue.slabs).map(|slab| slab.memory.as_ptr() as usize).collect();
+            all.sort();
+            all
+        };
+        let mut first = Vec::new();
+        for round in 0..6 {
+            hold.store(true, Ordering::SeqCst);
+            for _ in 0..5000 {
+                Log::info("short", vec![]);
+            }
+            hold.store(false, Ordering::SeqCst);
+            assert!(Log::flush(Duration::from_secs(20)));
+            thread::sleep(Duration::from_millis(20)); // The last slab goes back after the flush
+            match round {
+                0 => {}
+                1 => first = slabs(),
+                _ => assert!(slabs().len() <= first.len() + 1 && first.iter().all(|slab| slabs().contains(slab))),
+            }
+        }
+        assert!(first.len() >= 2);
+        Log::clear_sinks();
+
+        Log::configure(LogConfig { queue_capacity: 64, when_full: WhenFull::Wait, minimum_level: LogLevel::Trace, ..LogConfig::default() });
+        let count = Arc::new(AtomicUsize::new(0));
+        let counter = count.clone();
+        Log::add_sink(move |r| {
+            if r.level == LogLevel::Info {
+                Log::debug("from the sink", vec![]);
+            }
+            counter.fetch_add(1, Ordering::SeqCst);
+        });
+        let callers: Vec<_> = (0..4).map(|_| thread::spawn(|| (0..2000).for_each(|_| Log::info("full", vec![])))).collect();
+        callers.into_iter().for_each(|caller| caller.join().unwrap());
+        let started = Instant::now();
+        while count.load(Ordering::SeqCst) < 16000 && started.elapsed() < Duration::from_secs(20) {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(count.load(Ordering::SeqCst), 16000);
+        Log::clear_sinks();
+        Log::shutdown();
+    }
+
+    #[test]
+    fn values_survive_the_queue() {
+        let value = LogValue::Map(vec![
+            ("Text".into(), "x".repeat(300).into()),
+            ("List".into(), LogValue::List(vec![LogValue::Null, true.into(), LogValue::Int(-1), 0.1.into()])),
+            ("Q".into(), LogValue::Quantity { kind: "P".into(), si_value: 5.0, display_unit: Some("kPa".into()), standard_uncertainty: Some(0.5) }),
+        ]);
+        let mut bytes = Vec::new();
+        Packer { out: Some(&mut bytes), size: 0 }.value(&value);
+        assert_eq!(json_text(&Unpacker(&bytes).value()), json_text(&value));
     }
 }

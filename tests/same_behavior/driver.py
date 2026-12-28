@@ -1,6 +1,7 @@
 """Runs a script of tests/same_behavior/run.py with the Python version. The format is described there."""
 
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "sdks" / "python"))
@@ -58,6 +59,10 @@ def main():
             scopes.pop().__exit__(None, None, None)
         elif command == "sink":
             Log.add_sink(lambda record: None)
+        elif command == "slow_sink":
+            Log.add_sink(lambda record: time.sleep(0.3))
+        elif command == "template":
+            Log.log_template("Info", words[0], **fields_of(words[1:]))
         elif command == "set_enabled":
             Log.set_enabled(words[0] == "true")
         elif command == "disable":
@@ -66,6 +71,8 @@ def main():
             Log.enable(words[0])
         elif command == "flush":
             Log.flush(20)
+        elif command == "sleep":
+            time.sleep(1)
         elif command == "print_dropped":
             print("dropped", Log.dropped_count(), flush=True)
         elif command == "wait":

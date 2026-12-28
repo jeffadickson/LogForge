@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
+#include <thread>
 
 using namespace logforge;
 
@@ -54,6 +55,7 @@ static std::vector<Field> fields_of(const std::vector<std::string>& words, size_
 static void set(LogConfig& config, const std::string& key, const std::string& value) {
     if (key == "file_path") config.file_path = value;
     else if (key == "http_endpoint") config.http_endpoint = value;
+    else if (key == "tcp_endpoint") config.tcp_endpoint = value;
     else if (key == "spool_dir") config.spool_dir = value;
     else if (key == "run_id") config.run_id = value;
     else if (key == "filter") config.filter_spec = value;
@@ -92,10 +94,13 @@ int main(int, char** argv) {
         else if (command == "scope") scopes.push_back(Log::scope(fields_of(words, 1)));
         else if (command == "end_scope") scopes.pop_back();
         else if (command == "sink") Log::add_sink([](const LogRecord&) {});
+        else if (command == "slow_sink") Log::add_sink([](const LogRecord&) { std::this_thread::sleep_for(std::chrono::milliseconds(300)); });
+        else if (command == "template") Log::log_template(LogLevel::Info, words[1], fields_of(words, 2));
         else if (command == "set_enabled") Log::set_enabled(words[1] == "true");
         else if (command == "disable") Log::disable(words[1]);
         else if (command == "enable") Log::enable(words[1]);
         else if (command == "flush") Log::flush(std::chrono::seconds(20));
+        else if (command == "sleep") std::this_thread::sleep_for(std::chrono::seconds(1));
         else if (command == "print_dropped") std::cout << "dropped " << Log::dropped_count() << std::endl;
         else if (command == "wait") {
             std::string answer;

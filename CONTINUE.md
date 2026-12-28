@@ -195,3 +195,34 @@ The Rust viewer (`rust/logforge-viewer/src/embedded.rs`, `convert_value`) hands 
 `LogValue`; the four changes had been checked without building it. `cargo test --all-targets` in `rust/logforge-viewer` passes (27). Run it after every change of `LogValue`.
 
 Next: Jeff said yes to merging (December 28, 5:58 AM) once this has passed on native Windows, the viewer's build included. Then the small, fast queue follows as a pull request of its own.
+
+## A small, fast queue (December 28, 2026), a pull request
+
+It builds on the pull request above, which passed on native Windows and is merged (pull request 7). Jeff said (December 28, 6:52 AM) to merge this one too once its tests are clean, Windows included.
+What the sections above say about 1 GiB, a million records, low priority and sinks in the caller's thread is replaced by this.
+
+Jeff's decisions (December 28): the queue's thread has normal priority; every viewer connection has a thread of its own, so that a slow viewer holds nothing up; the queue is small ("a GB buffer
+seems extreme", these logs come "maybe once a second at most", so don't tune for millions of records); its memory is never reallocated; the call converts nothing; the time is accurate; a program's own sinks run on
+LogForge's thread in C#, Rust and Python too, as in C++.
+
+- **Queue**: records wait as plain bytes (`Packer`, `Unpacker`) in slabs of 64 KB (`Slab`). A slab is allocated once and goes back for reuse; more are made only when a burst first needs them. A record larger than
+  a slab gets one of its own, which is freed. Limit `queue_max_bytes` 4 MB, about 25,000 to 40,000 small records; then the oldest is dropped, or the call waits with `WhenFull::Wait`. C#'s slabs are pinned arrays without
+  references, so the garbage collector neither moves nor scans them (`Internal/RecordQueue.cs`); objects and exceptions wait beside them.
+- **Viewers**: `Sender` in C++ and Rust, `Internal/NetworkSender.cs` in C#, with their own queue and the same limit.
+- **Time**: read right after the level check, from the system's precise clock, stored raw. Python reads it through the C library (`lf_now`), because its own clock is coarse on Windows before 3.13.
+- **Sinks**: on LogForge's thread. A program that reads what a sink got must call flush first. `LogSinkThread.Caller` (C#), `add_sink_on(SinkThread::Caller, ...)` (Rust), `thread="caller"` (Python) keep the old way. Removing a
+  sink first gives it what waits. Python's sinks get the record as a file does (a date is text, a tuple a list) and need the C library, unless they run in the caller.
+- **Still done in the call**: texts that metrics, quantities and stages compose; copies of lists and own classes in C# (they may change afterwards); Python's `str()` and templates; everything if there is a patcher, a
+  backtrace, caller information or a sink in the caller's thread.
+- C interface: `LF_ABI_VERSION` 3 (`time_ns` in `lf_event`, `lf_now`); `lf_write_record` also reaches the sinks on LogForge's thread. C#'s `Log.Flush` returns whether everything was done in time.
+- Waiting for room, `configure` and `shutdown` don't hold the global lock any more: a sink that logs could have blocked forever.
+
+Checked on Linux: the shared test (112 runs, new cases: times, templates, viewers), C++ (plain, address, undefined behavior and thread sanitizers), C, Rust 15, Rust viewer 27, C# 49, Python 29. The libraries for Windows (x86, ARM),
+ARM Linux and ARM Mac compile with Zig.
+
+NOT done, in this order:
+1. The native Windows round: the shared test, the tests of C++, Rust, C#, Python and the Rust viewer. Then merge.
+2. Not run yet with this change: `tests/cross_language_e2e.py` (needs `LOGFORGE_RUST_VIEWER_BIN` and the .NET viewer built); `sdks/python/fuzz_logforge.py`, the C# and Rust fuzzers; speed and
+   allocations per call in C# and Python (C++ and Rust were measured: about 0.3 microseconds per call in C++).
+3. Texts that still name the old settings: README.md (low priority writers, sinks), `sdks/c/README.md`, `docs/FLAGSHIP_V2_FEATURES.md`, `docs/LOGFORGE_BOOK.md` (5.1). `tests/mutation_runner.py` may name changed lines.
+4. Programs that hold a copy of LogForge need the new one after the merge. Not before Jeff says to go on.

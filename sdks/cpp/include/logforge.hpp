@@ -35,6 +35,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
+#include <cstring>
 #include <deque>
 #include <exception>
 #include <filesystem>
@@ -50,6 +51,7 @@
 #include <optional>
 #include <source_location>
 #include <sstream>
+#include <span>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -193,11 +195,11 @@ struct LogConfig {
     std::optional<std::string> http_endpoint; // http://host:port/path; one POST per record. No https
     // The queue takes memory only for what waits in it. It is full at the first of these two limits.
     size_t queue_capacity = 1024 * 1024;
-    uint64_t queue_max_bytes = 1024ULL * 1024ULL * 1024ULL;
+    uint64_t queue_max_bytes = 4ULL * 1024ULL * 1024ULL; // Some 40,000 small records
     WhenFull when_full = WhenFull::DropOldest;
     size_t file_buffer_bytes = 64 * 1024;
     uint32_t flush_interval_ms = 250;
-    WriterPriority writer_priority = WriterPriority::Lowest;
+    WriterPriority writer_priority = WriterPriority::Normal; // A lower one lets the queue grow while the processors are busy
     std::optional<std::string> filter_spec; // "warn,net=debug,*db*=off". Not given: the environment variable LOGFORGE_FILTER
     bool include_caller = false;
     bool redact_enabled = true;
@@ -421,21 +423,6 @@ inline void append_json_value(std::string& out, const Value& value) {
     }, value);
 }
 
-// The memory that a value holds besides itself
-inline size_t heap_bytes(const Value& value) noexcept {
-    size_t sum = 0;
-    if (const auto* text = std::get_if<std::string>(&value)) {
-        sum = text->capacity();
-    } else if (const auto* list = std::get_if<ListValue>(&value)) {
-        sum = list->items.capacity() * sizeof(Value);
-        for (const auto& item : list->items) sum += heap_bytes(item);
-    } else if (const auto* map = std::get_if<MapValue>(&value)) {
-        sum = map->items.capacity() * sizeof(Field);
-        for (const auto& [name, item] : map->items) sum += name.capacity() + heap_bytes(item);
-    }
-    return sum;
-}
-
 inline std::string serialize_record(const LogRecord& r) {
     std::string out;
     out.reserve(300);
@@ -584,6 +571,37 @@ inline bool send_all(SocketHandle sock, std::string_view data) {
     return true;
 }
 
+inline void set_nonblocking(SocketHandle sock) {
+#ifdef _WIN32
+    u_long nonblocking = 1;
+    ioctlsocket(sock, FIONBIO, &nonblocking);
+#else
+    fcntl(sock, F_SETFL, fcntl(sock, F_GETFL, 0) | O_NONBLOCK);
+#endif
+}
+
+// Sends as much as a non-blocking socket takes, for which it waits up to 200 ms: the number of bytes, or -1 if the
+// connection is lost.
+inline int64_t send_some(SocketHandle sock, std::string_view data) {
+#ifdef MSG_NOSIGNAL
+    constexpr int flags = MSG_NOSIGNAL;
+#else
+    constexpr int flags = 0;
+#endif
+    pollfd waiting{};
+    waiting.fd = sock;
+    waiting.events = POLLOUT;
+#ifdef _WIN32
+    if (WSAPoll(&waiting, 1, 200) == 0) return 0;
+    const auto n = send(sock, data.data(), static_cast<int>(std::min<size_t>(data.size(), 1 << 30)), flags);
+    return n < 0 && WSAGetLastError() == WSAEWOULDBLOCK ? 0 : n;
+#else
+    if (poll(&waiting, 1, 200) == 0) return 0;
+    const auto n = send(sock, data.data(), data.size(), flags);
+    return n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) ? 0 : n;
+#endif
+}
+
 // Posts one line and waits up to 5 s for the answer. True if it is 2xx.
 inline bool post_http(const std::string& url, const std::string& line, ConnectPause& pause) {
     constexpr std::string_view scheme = "http://";
@@ -609,6 +627,7 @@ inline bool post_http(const std::string& url, const std::string& line, ConnectPa
     limit.tv_sec = 5;
 #endif
     setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&limit), sizeof(limit));
+    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&limit), sizeof(limit));
     std::string answer;
     if (send_all(sock, "POST " + path + " HTTP/1.1\r\nHost: " + host + "\r\nContent-Type: application/x-ndjson\r\nContent-Length: " +
                            std::to_string(line.size() + 1) + "\r\nConnection: close\r\n\r\n" + line + "\n")) {
@@ -699,6 +718,7 @@ struct PendingRecord {
     std::chrono::system_clock::time_point time;
     LogLevel level = LogLevel::Info;
     std::string message;
+    std::optional<size_t> template_fields; // The message is a template for so many of the last fields
     std::optional<std::string> exception;
     std::optional<std::string> logger;
     std::optional<std::string> stage;
@@ -706,25 +726,180 @@ struct PendingRecord {
     std::vector<Artifact> artifacts;
     uint64_t thread_id = 0;
     std::vector<Field> fields; // Those of open scopes first; a later one wins
-    bool finished = false; // ready goes past the sinks
     std::unique_ptr<LogRecord> ready; // Set, and everything else unused, if a sink or patcher needed the whole record
-
-    size_t bytes() const noexcept {
-        size_t sum = sizeof(*this) + message.capacity() + fields.capacity() * sizeof(Field) + artifacts.capacity() * sizeof(Artifact);
-        if (exception) sum += exception->capacity();
-        for (const auto& [name, value] : fields) {
-            sum += heap_bytes(value);
-        }
-        if (ready) {
-            sum += sizeof(LogRecord) + ready->message.capacity() + ready->properties.size() * (sizeof(Field) + 48);
-            if (ready->exception) sum += ready->exception->capacity();
-            for (const auto& [name, value] : ready->properties) {
-                sum += heap_bytes(value);
-            }
-        }
-        return sum;
-    }
 };
+
+// How a record waits in the queue: as plain bytes, one value after the other, in this process's memory only.
+// The same function counts the bytes (out is null) and writes them.
+class Packer {
+public:
+    explicit Packer(char* out = nullptr) noexcept : out_(out) {}
+    size_t size() const noexcept { return size_; }
+
+    void raw(const void* data, size_t size) noexcept {
+        if (out_ && size > 0) std::memcpy(out_ + size_, data, size);
+        size_ += size;
+    }
+    template <typename T>
+    void number(T value) noexcept { raw(&value, sizeof(value)); }
+    void count(size_t value) noexcept { // Seven bits per byte
+        for (; value >= 128; value >>= 7) number(static_cast<uint8_t>(value | 128));
+        number(static_cast<uint8_t>(value));
+    }
+    void text(std::string_view value) noexcept {
+        count(value.size());
+        raw(value.data(), value.size());
+    }
+    void maybe(const std::optional<std::string>& value) noexcept {
+        number(static_cast<uint8_t>(value.has_value()));
+        if (value) text(*value);
+    }
+    void field(const Field& field) noexcept {
+        text(field.first);
+        this->value(field.second);
+    }
+    void value(const Value& value) noexcept {
+        number(static_cast<uint8_t>(value.index()));
+        if (const auto* b = std::get_if<bool>(&value)) number(static_cast<uint8_t>(*b));
+        else if (const auto* i = std::get_if<int64_t>(&value)) number(*i);
+        else if (const auto* d = std::get_if<double>(&value)) number(*d);
+        else if (const auto* s = std::get_if<std::string>(&value)) text(*s);
+        else if (const auto* q = std::get_if<QuantityValue>(&value)) {
+            text(q->kind);
+            number(q->si_value);
+            maybe(q->display_unit);
+            number(static_cast<uint8_t>(q->standard_uncertainty.has_value()));
+            if (q->standard_uncertainty) number(*q->standard_uncertainty);
+        } else if (const auto* list = std::get_if<ListValue>(&value)) {
+            count(list->items.size());
+            for (const auto& item : list->items) this->value(item);
+        } else if (const auto* map = std::get_if<MapValue>(&value)) {
+            count(map->items.size());
+            for (const auto& item : map->items) field(item);
+        }
+    }
+    void record(const PendingRecord& r) noexcept {
+        number(r.time.time_since_epoch().count());
+        number(static_cast<uint8_t>(r.level));
+        number(static_cast<uint8_t>(r.ready != nullptr)); // The object itself waits beside the bytes
+        if (r.ready) return;
+        number(r.thread_id);
+        text(r.message);
+        count(r.template_fields ? *r.template_fields + 1 : 0);
+        maybe(r.exception);
+        maybe(r.logger);
+        maybe(r.stage);
+        number(static_cast<uint8_t>(r.elapsed_ms.has_value()));
+        if (r.elapsed_ms) number(*r.elapsed_ms);
+        count(r.artifacts.size());
+        for (const auto& a : r.artifacts) {
+            text(a.kind);
+            text(a.path);
+            maybe(a.label);
+            maybe(a.mime_type);
+        }
+        count(r.fields.size());
+        for (const auto& f : r.fields) field(f);
+    }
+
+private:
+    char* out_;
+    size_t size_ = 0;
+};
+
+// Reads what Packer wrote.
+class Unpacker {
+public:
+    explicit Unpacker(const char* in) noexcept : in_(in) {}
+
+    template <typename T>
+    T number() noexcept {
+        T value;
+        std::memcpy(&value, in_, sizeof(value));
+        in_ += sizeof(value);
+        return value;
+    }
+    size_t count() noexcept {
+        size_t value = 0;
+        for (int shift = 0;; shift += 7) {
+            const auto part = number<uint8_t>();
+            value |= static_cast<size_t>(part & 127) << shift;
+            if (part < 128) return value;
+        }
+    }
+    std::string text() {
+        const size_t size = count();
+        in_ += size;
+        return std::string(in_ - size, size);
+    }
+    std::optional<std::string> maybe() { return number<uint8_t>() ? std::optional(text()) : std::nullopt; }
+    Field field() {
+        std::string name = text();
+        return {std::move(name), value()};
+    }
+    Value value() {
+        switch (number<uint8_t>()) {
+            case 1: return number<uint8_t>() != 0;
+            case 2: return number<int64_t>();
+            case 3: return number<double>();
+            case 4: return text();
+            case 5: {
+                QuantityValue q;
+                q.kind = text();
+                q.si_value = number<double>();
+                q.display_unit = maybe();
+                if (number<uint8_t>()) q.standard_uncertainty = number<double>();
+                return q;
+            }
+            case 6: {
+                ListValue list;
+                list.items.resize(count());
+                for (auto& item : list.items) item = value();
+                return list;
+            }
+            case 7: {
+                MapValue map;
+                map.items.resize(count());
+                for (auto& item : map.items) item = field();
+                return map;
+            }
+            default: return std::monostate{};
+        }
+    }
+    PendingRecord record() {
+        PendingRecord r;
+        r.time = std::chrono::system_clock::time_point(std::chrono::system_clock::duration(number<std::chrono::system_clock::rep>()));
+        r.level = static_cast<LogLevel>(number<uint8_t>());
+        if (number<uint8_t>()) return r;
+        r.thread_id = number<uint64_t>();
+        r.message = text();
+        if (const size_t n = count()) r.template_fields = n - 1;
+        r.exception = maybe();
+        r.logger = maybe();
+        r.stage = maybe();
+        if (number<uint8_t>()) r.elapsed_ms = number<double>();
+        r.artifacts.resize(count());
+        for (auto& a : r.artifacts) {
+            a.kind = text();
+            a.path = text();
+            a.label = maybe();
+            a.mime_type = maybe();
+        }
+        r.fields.resize(count());
+        for (auto& f : r.fields) f = field();
+        return r;
+    }
+
+private:
+    const char* in_;
+};
+
+// About the memory of a record that waits as an object
+inline size_t object_bytes(const LogRecord& r) noexcept {
+    Packer packer;
+    for (const auto& f : r.properties) packer.value(f.second);
+    return packer.size() + sizeof(LogRecord) + r.message.size() + (r.exception ? r.exception->size() : 0) + r.properties.size() * (sizeof(Field) + 48);
+}
 
 inline std::string lower_ascii(std::string_view s) {
     std::string out;
@@ -1001,9 +1176,66 @@ inline void redact_record_if_enabled(LogRecord& rec, const LogConfig& cfg) {
     for (auto& [name, value] : rec.properties) redact_field(name, value, lower_keys, cfg);
 }
 
+// Puts the values of the fields where the template has their names in braces.
+inline std::string render_template(const std::string& tmpl, const Field* fields, size_t count) {
+    std::string rendered;
+    rendered.reserve(tmpl.size() + 32);
+    auto format_val = [](const Value& v) -> std::string {
+        return std::visit([](const auto& arg) -> std::string {
+            using T = std::decay_t<decltype(arg)>;
+            if constexpr (std::is_same_v<T, std::monostate>) return "null";
+            else if constexpr (std::is_same_v<T, bool>) return arg ? "true" : "false";
+            else if constexpr (std::is_same_v<T, int64_t>) return std::to_string(arg);
+            else if constexpr (std::is_same_v<T, double>) {
+                return number_text(arg);
+            } else if constexpr (std::is_same_v<T, std::string>) return arg;
+            else if constexpr (std::is_same_v<T, QuantityValue>) {
+                return number_text(arg.si_value) + (arg.display_unit ? (" " + *arg.display_unit) : "");
+            } else return format_value_inline(arg);
+        }, v);
+    };
+    for (size_t i = 0; i < tmpl.size(); ++i) {
+        if (tmpl[i] == '{') {
+            if (i + 1 < tmpl.size() && tmpl[i + 1] == '{') {
+                rendered.push_back('{');
+                ++i;
+                continue;
+            }
+            auto close = tmpl.find('}', i + 1);
+            if (close != std::string::npos) {
+                std::string key = tmpl.substr(i + 1, close - i - 1);
+                auto colon = key.find(':');
+                if (colon != std::string::npos) key = key.substr(0, colon);
+                bool found = false;
+                for (const auto& [fk, fv] : std::span(fields, count)) {
+                    if (fk == key) {
+                        rendered += format_val(fv);
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) rendered.append(tmpl, i, close - i + 1);
+                i = close;
+                continue;
+            }
+        } else if (tmpl[i] == '}' && i + 1 < tmpl.size() && tmpl[i + 1] == '}') {
+            rendered.push_back('}');
+            ++i;
+            continue;
+        }
+        rendered.push_back(tmpl[i]);
+    }
+    return rendered;
+}
+
 inline LogRecord complete_record(PendingRecord&& pending, const RecordContext& context) {
     const LogConfig& cfg = context.config;
     auto props = context.global_props;
+    if (pending.template_fields) {
+        const size_t count = *pending.template_fields;
+        std::string rendered = render_template(pending.message, pending.fields.data() + pending.fields.size() - count, count);
+        pending.fields.emplace_back("MessageTemplate", Value(std::exchange(pending.message, std::move(rendered))));
+    }
     for (auto& [k, v] : pending.fields) {
         props[std::move(k)] = std::move(v);
     }
@@ -1356,9 +1588,242 @@ inline void rotate_and_prune_file(
     }
 }
 
+// Takes finished lines to one viewer or server on a thread of its own, so that a slow one holds up neither the file nor
+// the other connections. It has a queue with the same limits as the writer's.
+class Sender {
+public:
+    enum class Kind { Tcp, Http, Udp };
+
+    Sender(Kind kind, const LogConfig& cfg, std::atomic<uint64_t>& dropped) : kind_(kind), cfg_(cfg), dropped_(dropped) {
+        worker_ = std::thread([this] { run(); });
+    }
+
+    ~Sender() { shutdown(); }
+
+    bool on_thread() const noexcept { return std::this_thread::get_id() == worker_.get_id(); }
+
+    // With WhenFull::Wait the writer waits here, and so in the end does the program.
+    void push(const std::vector<std::string>& lines) {
+        std::unique_lock<std::mutex> lk(mu_);
+        for (const auto& line : lines) {
+            if (cfg_.when_full == WhenFull::Wait) {
+                cv_room_.wait(lk, [&] { return !is_full(line.size()); });
+            } else {
+                while (!lines_.empty() && is_full(line.size())) {
+                    bytes_ -= lines_.front().size();
+                    lines_.pop_front();
+                    dropped_.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+            bytes_ += line.size();
+            lines_.push_back(line);
+            if (lines_.size() == 1) cv_.notify_one();
+        }
+    }
+
+    bool flush(std::chrono::steady_clock::time_point until) {
+        std::unique_lock<std::mutex> lk(mu_);
+        return cv_idle_.wait_until(lk, until, [&] { return lines_.empty() && !busy_; });
+    }
+
+    // From now on, a viewer that takes nothing for 5 s is given up. Before, it may take as long as it likes.
+    void end_soon() noexcept { ending_ = true; }
+
+    // Sends what waits.
+    void shutdown() {
+        if (!worker_.joinable()) return;
+        end_soon();
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            closed_ = true;
+            cv_.notify_one();
+        }
+        worker_.join();
+        close_tcp();
+    }
+
+private:
+    using Clock = std::chrono::steady_clock;
+    static constexpr size_t kBatchBytes = 256 * 1024;
+
+    bool is_full(size_t more_bytes) const noexcept {
+        return lines_.size() >= std::max<size_t>(64, cfg_.queue_capacity) || (!lines_.empty() && bytes_ + more_bytes > cfg_.queue_max_bytes);
+    }
+
+    void run() {
+        std::vector<std::string> batch;
+        std::unique_lock<std::mutex> lk(mu_);
+        while (true) {
+            cv_.wait(lk, [&] { return closed_ || !lines_.empty(); });
+            if (lines_.empty()) break;
+            // Over TCP several lines go out together. The others send one by one, so what waits stays in the queue.
+            size_t size = 0;
+            do {
+                size += lines_.front().size();
+                bytes_ -= lines_.front().size();
+                batch.push_back(std::move(lines_.front()));
+                lines_.pop_front();
+            } while (kind_ == Kind::Tcp && !lines_.empty() && size < kBatchBytes);
+            busy_ = true;
+            lk.unlock();
+            cv_room_.notify_all();
+
+            if (kind_ == Kind::Tcp) send_tcp(batch);
+            else if (kind_ == Kind::Http) send_http(batch.front());
+            else send_udp(batch.front());
+            batch.clear();
+
+            lk.lock();
+            busy_ = false;
+            if (lines_.empty()) cv_idle_.notify_all();
+        }
+    }
+
+    void send_tcp(const std::vector<std::string>& lines) {
+        size_t sent = 0;
+        for (int attempt = 0; attempt < 2 && sent < lines.size() && !given_up_; ++attempt) {
+            if (tcp_sock_ == kInvalidSocket && tcp_pause_.is_over()) {
+                const auto started_at = ConnectPause::Clock::now();
+                tcp_sock_ = connect_tcp(*cfg_.tcp_endpoint);
+                if (tcp_sock_ == kInvalidSocket) tcp_pause_.attempt_failed(started_at);
+                else set_nonblocking(tcp_sock_);
+            }
+            if (tcp_sock_ == kInvalidSocket) break;
+            sent += send_lines(lines, sent);
+            if (sent < lines.size()) close_tcp();
+        }
+        if (sent == lines.size()) {
+            drain_spool("tcp", [&](const std::string& kept) { return send_lines({kept}, 0) == 1; });
+        }
+        for (; sent < lines.size(); ++sent) enqueue_spool("tcp", lines[sent]);
+    }
+
+    // How many lines the connection took completely, from the one with the number `first` on.
+    size_t send_lines(const std::vector<std::string>& lines, size_t first) {
+        std::string data;
+        std::vector<size_t> ends;
+        for (size_t i = first; i < lines.size(); ++i) {
+            data.append(lines[i]).push_back('\n');
+            ends.push_back(data.size());
+        }
+        size_t done = 0;
+        auto last_progress = Clock::now();
+        while (done < data.size()) {
+            const auto n = send_some(tcp_sock_, std::string_view(data).substr(done));
+            if (n < 0) break;
+            const auto now = Clock::now();
+            if (n > 0) {
+                done += static_cast<size_t>(n);
+                last_progress = now;
+            } else if (!ending_) {
+                last_progress = now;
+            } else if (now - last_progress >= std::chrono::seconds(5)) {
+                given_up_ = true;
+                break;
+            }
+        }
+        return static_cast<size_t>(std::upper_bound(ends.begin(), ends.end(), done) - ends.begin());
+    }
+
+    void send_http(const std::string& line) {
+        const auto post = [&](const std::string& text) {
+            if (!cfg_.http_output) return post_http(*cfg_.http_endpoint, text, http_pause_);
+            if (!http_pause_.is_over()) return false;
+            const auto started_at = ConnectPause::Clock::now();
+            const bool sent = cfg_.http_output(text + "\n");
+            if (!sent) http_pause_.attempt_failed(started_at);
+            return sent;
+        };
+        if (post(line)) drain_spool("http", post);
+        else enqueue_spool("http", line);
+    }
+
+    void send_udp(const std::string& line) {
+        ensure_wsa();
+        std::string host, port;
+        if (parse_host_port(*cfg_.udp_endpoint, host, port)) {
+            addrinfo hints{};
+            hints.ai_family = AF_INET;
+            hints.ai_socktype = SOCK_DGRAM;
+            addrinfo* res = nullptr;
+            if (getaddrinfo(host.c_str(), port.c_str(), &hints, &res) == 0 && res) {
+                SocketHandle u = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+                if (u != kInvalidSocket) {
+                    std::string payload = line + "\n";
+                    sendto(u, payload.data(), static_cast<int>(payload.size()), 0, res->ai_addr, static_cast<int>(res->ai_addrlen));
+                    close_socket(u);
+                }
+                freeaddrinfo(res);
+            }
+        }
+    }
+
+    void close_tcp() {
+        if (tcp_sock_ != kInvalidSocket) close_socket(tcp_sock_);
+        tcp_sock_ = kInvalidSocket;
+    }
+
+    void enqueue_spool(const std::string& kind, const std::string& line) {
+        if (!cfg_.spool_dir || cfg_.spool_dir->empty()) return;
+        std::error_code ec;
+        std::filesystem::create_directories(path_of(*cfg_.spool_dir), ec);
+        auto sp = path_of(*cfg_.spool_dir) / ("logforge-spool-" + kind + ".ndjson");
+        uint64_t max_b = cfg_.max_spool_bytes > 0 ? cfg_.max_spool_bytes : (16ULL * 1024ULL * 1024ULL);
+        uint64_t existing = std::filesystem::exists(sp, ec) ? std::filesystem::file_size(sp, ec) : 0;
+        if (existing + line.size() + 1 > max_b) return;
+        std::ofstream ofs(sp, std::ios::app | std::ios::binary);
+        if (ofs) {
+            ofs.write(line.data(), static_cast<std::streamsize>(line.size()));
+            ofs.put('\n');
+        }
+    }
+
+    template <typename Send>
+    void drain_spool(const std::string& kind, Send send_line) {
+        if (!cfg_.spool_dir || cfg_.spool_dir->empty()) return;
+        std::error_code ec;
+        auto sp = path_of(*cfg_.spool_dir) / ("logforge-spool-" + kind + ".ndjson");
+        if (!std::filesystem::exists(sp, ec)) return;
+        std::vector<std::string> lines;
+        {
+            std::ifstream ifs(sp);
+            std::string ln;
+            while (std::getline(ifs, ln)) {
+                if (!ln.empty() && ln.back() == '\r') ln.pop_back();
+                if (!ln.empty()) lines.push_back(std::move(ln));
+            }
+        }
+        std::filesystem::remove(sp, ec);
+        size_t sent = 0;
+        while (sent < lines.size() && send_line(lines[sent])) ++sent;
+        for (; sent < lines.size(); ++sent) enqueue_spool(kind, lines[sent]);
+    }
+
+    const Kind kind_;
+    const LogConfig& cfg_;
+    std::atomic<uint64_t>& dropped_;
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::condition_variable cv_room_;
+    std::condition_variable cv_idle_;
+    std::deque<std::string> lines_;
+    size_t bytes_ = 0;
+    bool busy_ = false;
+    bool closed_ = false;
+    std::atomic<bool> ending_{false};
+    bool given_up_ = false;
+    SocketHandle tcp_sock_ = kInvalidSocket;
+    ConnectPause tcp_pause_;
+    ConnectPause http_pause_;
+    std::thread worker_;
+};
+
 class Dispatcher {
 public:
     explicit Dispatcher(LogConfig cfg) : cfg_(std::move(cfg)) {
+        if (cfg_.tcp_endpoint) senders_.push_back(std::make_unique<Sender>(Sender::Kind::Tcp, cfg_, dropped_count_));
+        if (cfg_.http_endpoint) senders_.push_back(std::make_unique<Sender>(Sender::Kind::Http, cfg_, dropped_count_));
+        if (cfg_.udp_endpoint) senders_.push_back(std::make_unique<Sender>(Sender::Kind::Udp, cfg_, dropped_count_));
         worker_ = std::thread([this] { run(); });
     }
 
@@ -1366,43 +1831,57 @@ public:
 
     // The caller's part: it hands over its copies and goes on. Waking the writer costs a system call, so a record
     // waits up to 10 ms for others to join it. An urgent record (Error or Fatal) wakes the writer at once.
+    // Call it with the lock of the global state, and first make sure that must_wait() is false.
     void enqueue(PendingRecord record, const std::shared_ptr<const RecordContext>& context, bool urgent = true) {
-        const size_t bytes = record.bytes();
+        const auto [packed, bytes] = sizes(record);
         std::unique_lock<std::mutex> lk(mu_);
         if (stopping_) return;
-        if (is_full(bytes)) {
-            if (cfg_.when_full == WhenFull::Wait) {
-                // A sink that logs would wait for itself, so its record goes in regardless.
-                if (!on_writer()) {
-                    urgent_ = true;
-                    cv_.notify_one();
-                    const Hurry hurry(*this);
-                    cv_room_.wait(lk, [&] { return stopping_ || !is_full(bytes); });
-                    if (stopping_) return;
-                }
-            } else {
-                while (waiting_ > 0 && is_full(bytes)) drop_oldest();
-            }
+        if (cfg_.when_full == WhenFull::DropOldest) {
+            while (waiting_ > 0 && is_full(bytes)) drop_oldest();
         }
-        if (chunks_.empty() || chunks_.back().records.size() == kChunkRecords || chunks_.back().context != context) {
-            chunks_.push_back(spare_.records.capacity() > 0 ? std::move(spare_) : Chunk{});
-            spare_ = Chunk{};
-            chunks_.back().context = context;
-            chunks_.back().records.reserve(kChunkRecords);
-        }
-        chunks_.back().records.push_back(std::move(record));
-        chunks_.back().bytes += bytes;
+        Slab& slab = slab_with_room(packed);
+        const Head head{static_cast<uint32_t>(packed), bytes};
+        std::memcpy(slab.memory.get() + slab.end, &head, sizeof(head));
+        Packer(slab.memory.get() + slab.end + sizeof(head)).record(record);
+        slab.end += packed;
+        if (slab.contexts.empty() || slab.contexts.back().second != context) slab.contexts.emplace_back(slab.records, context);
+        ++slab.records;
+        slab.bytes += bytes;
+        if (record.ready) slab.objects.push_back(std::move(record.ready));
         ++waiting_;
         waiting_bytes_ += bytes;
         if (urgent) urgent_ = true;
         if (urgent || waiting_ == wake_count()) cv_.notify_one();
     }
 
+    // With WhenFull::Wait, whether the queue has no room for this record. A sink that logs would wait for itself, so its
+    // record goes in regardless.
+    bool must_wait(const PendingRecord& record) {
+        if (cfg_.when_full != WhenFull::Wait || on_writer()) return false;
+        const size_t bytes = sizes(record).bytes;
+        std::lock_guard<std::mutex> lk(mu_);
+        return !stopping_ && is_full(bytes);
+    }
+
+    // Without the lock of the global state, because a sink that logs needs it.
+    void wait_for_room(const PendingRecord& record) {
+        const size_t bytes = sizes(record).bytes;
+        std::unique_lock<std::mutex> lk(mu_);
+        urgent_ = true;
+        cv_.notify_one();
+        const Hurry hurry(*this);
+        cv_room_.wait(lk, [&] { return stopping_ || !is_full(bytes); });
+    }
+
     uint64_t dropped_count() const noexcept {
         return dropped_count_.load(std::memory_order_relaxed);
     }
 
-    bool on_writer() const noexcept { return std::this_thread::get_id() == worker_.get_id(); }
+    // On a thread of this object, which must not wait for itself.
+    bool on_writer() const noexcept {
+        return std::this_thread::get_id() == worker_.get_id() ||
+               std::any_of(senders_.begin(), senders_.end(), [](const auto& sender) { return sender->on_thread(); });
+    }
 
     void stop() {
         std::lock_guard<std::mutex> lk(mu_);
@@ -1419,27 +1898,30 @@ public:
         force_flush_ = true;
         const Hurry hurry(*this);
         cv_.notify_one();
-        return cv_flushed_.wait_for(lk, timeout, [&] {
-            return waiting_ == 0 && !in_flight_ && !force_flush_;
-        });
+        const auto until = std::chrono::steady_clock::now() + timeout;
+        if (!cv_flushed_.wait_until(lk, until, [&] { return waiting_ == 0 && !in_flight_ && !force_flush_; })) return false;
+        lk.unlock();
+        const bool sent = std::all_of(senders_.begin(), senders_.end(), [&](const auto& sender) { return sender->flush(until); });
+        lk.lock(); // For ~Hurry
+        return sent;
     }
 
     void shutdown() {
         if (!worker_.joinable()) return;
         set_worker_priority(WriterPriority::Normal); // Before the lock, which the writer may be holding
         stop();
+        for (const auto& sender : senders_) sender->end_soon(); // The writer may be waiting for one that is full
         set_worker_priority(WriterPriority::Normal);
         worker_.join();
         if (file_stream_.is_open()) {
             file_stream_.flush();
             file_stream_.close();
         }
-        close_socket(tcp_sock_);
-        tcp_sock_ = kInvalidSocket;
+        for (const auto& sender : senders_) sender->shutdown();
     }
 
 private:
-    static constexpr size_t kChunkRecords = 256;
+    static constexpr size_t kWakeRecords = 256;
 
     void set_worker_priority(WriterPriority prio) noexcept {
 #ifdef _WIN32
@@ -1466,13 +1948,111 @@ private:
         Dispatcher& owner_;
     };
 
-    // Records with the same settings. A whole chunk goes to the writer at once.
-    struct Chunk {
-        std::shared_ptr<const RecordContext> context;
-        std::vector<PendingRecord> records;
-        size_t first = 0; // Those before it were dropped
-        size_t bytes = 0;
+    struct Sizes {
+        size_t packed; // In a slab
+        size_t bytes;  // What the record counts for in the queue
     };
+
+    static Sizes sizes(const PendingRecord& record) noexcept {
+        Packer counter;
+        counter.record(record);
+        const size_t packed = sizeof(Head) + counter.size();
+        return {packed, packed + (record.ready ? object_bytes(*record.ready) : 0)};
+    }
+
+    // Stands before each packed record.
+    struct Head {
+        uint32_t packed;  // Its size with this head
+        uint64_t bytes;   // What it counts for in the queue: more, if an object waits beside it
+    };
+
+    // A piece of the queue's memory. It is allocated once and goes back to spare_ when the writer has emptied it, so
+    // once the queue has been at its fullest, it allocates nothing more. A whole slab goes to the writer at once.
+    struct Slab {
+        std::unique_ptr<char[]> memory;
+        size_t size = 0;
+        size_t begin = 0; // Records before it were dropped
+        size_t end = 0;
+        size_t first = 0; // The number of the record at begin
+        size_t records = 0;
+        size_t bytes = 0; // Of the records from begin on
+        std::vector<std::pair<size_t, std::shared_ptr<const RecordContext>>> contexts; // From this record on
+        std::vector<std::unique_ptr<LogRecord>> objects;
+        size_t first_object = 0;
+        std::unique_ptr<Slab> next;
+
+        void clear() noexcept {
+            begin = end = first = records = bytes = first_object = 0;
+            contexts.clear();
+            objects.clear();
+        }
+
+        Head head() const noexcept {
+            Head result;
+            std::memcpy(&result, memory.get() + begin, sizeof(result));
+            return result;
+        }
+
+        PendingRecord take() {
+            PendingRecord record = Unpacker(memory.get() + begin + sizeof(Head)).record();
+            if (is_object()) record.ready = std::move(objects[first_object]);
+            skip();
+            return record;
+        }
+
+        void skip() noexcept {
+            const Head h = head();
+            if (is_object()) objects[first_object++].reset();
+            begin += h.packed;
+            bytes -= static_cast<size_t>(h.bytes);
+            ++first;
+        }
+
+    private:
+        bool is_object() const noexcept { return head().bytes != head().packed; }
+    };
+
+    // Large enough for some hundred records, small enough that a quiet program needs little.
+    static constexpr size_t kSlabBytes = 64 * 1024;
+
+    static std::unique_ptr<Slab> make_slab(size_t size) {
+        auto slab = std::make_unique<Slab>();
+        slab->memory.reset(new char[size]); // Not set to zero: the system gives it only when it is used
+        slab->size = size;
+        return slab;
+    }
+
+    // A record that is larger than a slab gets one of its own, which is freed afterwards.
+    Slab& slab_with_room(size_t packed) {
+        if (last_ && last_->size - last_->end >= packed) return *last_;
+        std::unique_ptr<Slab> slab;
+        if (packed > kSlabBytes) {
+            slab = make_slab(packed);
+        } else if (spare_) {
+            slab = std::move(spare_);
+            spare_ = std::move(slab->next);
+        } else {
+            slab = make_slab(kSlabBytes);
+        }
+        Slab* added = slab.get();
+        (last_ ? last_->next : slabs_) = std::move(slab);
+        last_ = added;
+        return *added;
+    }
+
+    std::unique_ptr<Slab> take_slab() noexcept {
+        std::unique_ptr<Slab> slab = std::move(slabs_);
+        slabs_ = std::move(slab->next);
+        if (!slabs_) last_ = nullptr;
+        return slab;
+    }
+
+    void give_back(std::unique_ptr<Slab> slab) noexcept {
+        if (slab->size != kSlabBytes) return;
+        slab->clear();
+        slab->next = std::move(spare_);
+        spare_ = std::move(slab);
+    }
 
     struct Line {
         std::string json;
@@ -1482,7 +2062,7 @@ private:
     size_t capacity() const noexcept { return std::max<size_t>(64, cfg_.queue_capacity); }
 
     // Half of the smallest queue at most, so that waiting for company never makes a queue drop records.
-    size_t wake_count() const noexcept { return std::min<size_t>(kChunkRecords, capacity() / 2); }
+    size_t wake_count() const noexcept { return std::min<size_t>(kWakeRecords, capacity() / 2); }
 
     // One record always has room, however large it is.
     bool is_full(size_t more_bytes) const noexcept {
@@ -1490,15 +2070,11 @@ private:
     }
 
     void drop_oldest() {
-        Chunk& chunk = chunks_.front();
-        PendingRecord& record = chunk.records[chunk.first++];
-        const size_t bytes = record.bytes();
-        record = PendingRecord{};
-        chunk.bytes -= bytes;
-        waiting_bytes_ -= bytes;
+        waiting_bytes_ -= static_cast<size_t>(slabs_->head().bytes);
         --waiting_;
         dropped_count_.fetch_add(1, std::memory_order_relaxed);
-        if (chunk.first == chunk.records.size()) chunks_.pop_front();
+        slabs_->skip();
+        if (slabs_->first == slabs_->records) give_back(take_slab());
     }
 
     // Completes a record, gives it to the sinks and makes its text.
@@ -1510,9 +2086,7 @@ private:
             record = complete_record(std::move(pending), context);
             redact_record_if_enabled(record, context.config);
         }
-        const bool finished = pending.finished;
         for (const auto& sink : context.sinks) {
-            if (finished) break;
             try {
                 call_sink(sink, record);
             } catch (const std::exception& error) {
@@ -1553,7 +2127,6 @@ private:
         }
         auto flush_iv = std::chrono::milliseconds(std::max<uint32_t>(10, cfg_.flush_interval_ms));
         last_flush_ = std::chrono::steady_clock::now();
-        Chunk chunk;
         std::unique_lock<std::mutex> lk(mu_);
         while (true) {
             cv_.wait_for(lk, std::chrono::milliseconds(10), [&] {
@@ -1570,26 +2143,26 @@ private:
                 continue;
             }
 
-            chunk = std::move(chunks_.front());
-            chunks_.pop_front();
-            const size_t count = chunk.records.size() - chunk.first;
-            waiting_ -= count;
-            waiting_bytes_ -= chunk.bytes;
+            std::unique_ptr<Slab> slab = take_slab();
+            waiting_ -= slab->records - slab->first;
+            waiting_bytes_ -= slab->bytes;
             if (waiting_ == 0) urgent_ = false;
             in_flight_ = true;
             lk.unlock();
             cv_room_.notify_all();
 
-            for (size_t i = chunk.first; i < chunk.records.size(); ++i) {
-                dispatch(format(chunk.records[i], *chunk.context));
+            for (size_t context = 0; slab->first < slab->records;) {
+                while (context + 1 < slab->contexts.size() && slab->contexts[context + 1].first <= slab->first) ++context;
+                PendingRecord record = slab->take();
+                dispatch(format(record, *slab->contexts[context].second));
+                if (outgoing_.size() >= kWakeRecords) send_out();
                 if (std::chrono::steady_clock::now() - last_flush_ >= flush_iv) flush_file_if_dirty();
             }
-            chunk.records.clear();
-            chunk.context.reset();
-            chunk.first = chunk.bytes = 0;
+            send_out();
+            slab->contexts.clear(); // Sinks that were removed go now, not under the lock
 
             lk.lock();
-            if (spare_.records.capacity() == 0) spare_ = std::move(chunk);
+            give_back(std::move(slab));
             if (waiting_ == 0) {
                 lk.unlock();
                 flush_file_if_dirty();
@@ -1604,7 +2177,13 @@ private:
         flush_file_if_dirty();
     }
 
-    void dispatch(const Line& item) {
+    void send_out() {
+        if (outgoing_.empty()) return;
+        for (const auto& sender : senders_) sender->push(outgoing_);
+        outgoing_.clear();
+    }
+
+    void dispatch(Line item) {
         const std::string& line = item.json;
         if (cfg_.console_enabled) {
             console_dirty_ = true;
@@ -1655,94 +2234,7 @@ private:
                 file_dirty_ = true;
             }
         }
-        if (cfg_.tcp_endpoint) {
-            std::string payload = line + "\n";
-            bool delivered = false;
-            for (int attempt = 0; attempt < 2; ++attempt) {
-                if (tcp_sock_ == kInvalidSocket && tcp_pause_.is_over()) {
-                    const auto started_at = ConnectPause::Clock::now();
-                    tcp_sock_ = connect_tcp(*cfg_.tcp_endpoint);
-                    if (tcp_sock_ == kInvalidSocket) tcp_pause_.attempt_failed(started_at);
-                }
-                if (tcp_sock_ != kInvalidSocket) {
-                    if (send_all(tcp_sock_, payload)) {
-                        drain_spool("tcp", [&](const std::string& kept) { return send_all(tcp_sock_, kept + "\n"); });
-                        delivered = true;
-                        break;
-                    }
-                    close_socket(tcp_sock_);
-                    tcp_sock_ = kInvalidSocket;
-                }
-            }
-            if (!delivered) enqueue_spool("tcp", line);
-        }
-        if (cfg_.http_endpoint) {
-            const auto post = [&](const std::string& text) {
-                if (!cfg_.http_output) return post_http(*cfg_.http_endpoint, text, http_pause_);
-                if (!http_pause_.is_over()) return false;
-                const auto started_at = ConnectPause::Clock::now();
-                const bool sent = cfg_.http_output(text + "\n");
-                if (!sent) http_pause_.attempt_failed(started_at);
-                return sent;
-            };
-            if (post(line)) drain_spool("http", post);
-            else enqueue_spool("http", line);
-        }
-        if (cfg_.udp_endpoint) {
-            ensure_wsa();
-            std::string host, port;
-            if (parse_host_port(*cfg_.udp_endpoint, host, port)) {
-                addrinfo hints{};
-                hints.ai_family = AF_INET;
-                hints.ai_socktype = SOCK_DGRAM;
-                addrinfo* res = nullptr;
-                if (getaddrinfo(host.c_str(), port.c_str(), &hints, &res) == 0 && res) {
-                    SocketHandle u = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
-                    if (u != kInvalidSocket) {
-                        std::string payload = line + "\n";
-                        sendto(u, payload.data(), static_cast<int>(payload.size()), 0, res->ai_addr, static_cast<int>(res->ai_addrlen));
-                        close_socket(u);
-                    }
-                    freeaddrinfo(res);
-                }
-            }
-        }
-    }
-
-    void enqueue_spool(const std::string& kind, const std::string& line) {
-        if (!cfg_.spool_dir || cfg_.spool_dir->empty()) return;
-        std::error_code ec;
-        std::filesystem::create_directories(path_of(*cfg_.spool_dir), ec);
-        auto sp = path_of(*cfg_.spool_dir) / ("logforge-spool-" + kind + ".ndjson");
-        uint64_t max_b = cfg_.max_spool_bytes > 0 ? cfg_.max_spool_bytes : (16ULL * 1024ULL * 1024ULL);
-        uint64_t existing = std::filesystem::exists(sp, ec) ? std::filesystem::file_size(sp, ec) : 0;
-        if (existing + line.size() + 1 > max_b) return;
-        std::ofstream ofs(sp, std::ios::app | std::ios::binary);
-        if (ofs) {
-            ofs.write(line.data(), static_cast<std::streamsize>(line.size()));
-            ofs.put('\n');
-        }
-    }
-
-    template <typename Send>
-    void drain_spool(const std::string& kind, Send send_line) {
-        if (!cfg_.spool_dir || cfg_.spool_dir->empty()) return;
-        std::error_code ec;
-        auto sp = path_of(*cfg_.spool_dir) / ("logforge-spool-" + kind + ".ndjson");
-        if (!std::filesystem::exists(sp, ec)) return;
-        std::vector<std::string> lines;
-        {
-            std::ifstream ifs(sp);
-            std::string ln;
-            while (std::getline(ifs, ln)) {
-                if (!ln.empty() && ln.back() == '\r') ln.pop_back();
-                if (!ln.empty()) lines.push_back(std::move(ln));
-            }
-        }
-        std::filesystem::remove(sp, ec);
-        size_t sent = 0;
-        while (sent < lines.size() && send_line(lines[sent])) ++sent;
-        for (; sent < lines.size(); ++sent) enqueue_spool(kind, lines[sent]);
+        if (!senders_.empty()) outgoing_.push_back(std::move(item.json));
     }
 
     LogConfig cfg_;
@@ -1750,8 +2242,9 @@ private:
     std::condition_variable cv_;
     std::condition_variable cv_flushed_;
     std::condition_variable cv_room_;
-    std::deque<Chunk> chunks_;
-    Chunk spare_; // An empty one with its memory, so that a steady stream of records allocates none
+    std::unique_ptr<Slab> slabs_; // The oldest first
+    Slab* last_ = nullptr;
+    std::unique_ptr<Slab> spare_;
     size_t waiting_ = 0;
     size_t waiting_bytes_ = 0;
     int hurries_ = 0; // Threads that wait for the writer
@@ -1759,9 +2252,6 @@ private:
     bool urgent_ = false;
     bool in_flight_ = false;
     std::thread worker_;
-    SocketHandle tcp_sock_ = kInvalidSocket;
-    ConnectPause tcp_pause_;
-    ConnectPause http_pause_;
     std::ofstream file_stream_;
     std::vector<char> file_buf_;
     bool file_dirty_ = false;
@@ -1770,6 +2260,8 @@ private:
     bool force_flush_ = false;
     std::chrono::steady_clock::time_point last_flush_{};
     std::atomic<uint64_t> dropped_count_{0};
+    std::vector<std::unique_ptr<Sender>> senders_;
+    std::vector<std::string> outgoing_; // Lines on their way to the senders
     uint64_t current_file_bytes_ = 0;
     uint64_t last_bucket_ = 0;
 };
@@ -1856,7 +2348,7 @@ inline std::atomic<int>& effective_min_level() {
 }
 
 inline void recompute_effective_min_level(const GlobalState& st) noexcept {
-    if (!st.config.enabled || (st.sinks.empty() && !st.dispatcher && !st.backtrace_enabled)) {
+    if (!st.config.enabled || (st.sinks.empty() && !(st.dispatcher && st.needs_dispatcher()) && !st.backtrace_enabled)) {
         effective_min_level().store(static_cast<int>(LogLevel::Off), std::memory_order_relaxed);
     } else if (st.backtrace_enabled) {
         effective_min_level().store(static_cast<int>(LogLevel::Trace), std::memory_order_relaxed);
@@ -2317,55 +2809,7 @@ public:
     static void log_template(LogLevel level, const std::string& tmpl, std::vector<Field> fields = {},
                              std::source_location loc = std::source_location::current()) {
         if (!is_enabled(level)) return;
-        std::string rendered;
-        rendered.reserve(tmpl.size() + 32);
-        auto format_val = [](const Value& v) -> std::string {
-            return std::visit([](const auto& arg) -> std::string {
-                using T = std::decay_t<decltype(arg)>;
-                if constexpr (std::is_same_v<T, std::monostate>) return "null";
-                else if constexpr (std::is_same_v<T, bool>) return arg ? "true" : "false";
-                else if constexpr (std::is_same_v<T, int64_t>) return std::to_string(arg);
-                else if constexpr (std::is_same_v<T, double>) {
-                    return detail::number_text(arg);
-                } else if constexpr (std::is_same_v<T, std::string>) return arg;
-                else if constexpr (std::is_same_v<T, QuantityValue>) {
-                    return detail::number_text(arg.si_value) + (arg.display_unit ? (" " + *arg.display_unit) : "");
-                } else return detail::format_value_inline(arg);
-            }, v);
-        };
-        for (size_t i = 0; i < tmpl.size(); ++i) {
-            if (tmpl[i] == '{') {
-                if (i + 1 < tmpl.size() && tmpl[i + 1] == '{') {
-                    rendered.push_back('{');
-                    ++i;
-                    continue;
-                }
-                auto close = tmpl.find('}', i + 1);
-                if (close != std::string::npos) {
-                    std::string key = tmpl.substr(i + 1, close - i - 1);
-                    auto colon = key.find(':');
-                    if (colon != std::string::npos) key = key.substr(0, colon);
-                    bool found = false;
-                    for (const auto& [fk, fv] : fields) {
-                        if (fk == key) {
-                            rendered += format_val(fv);
-                            found = true;
-                            break;
-                        }
-                    }
-                    if (!found) rendered.append(tmpl, i, close - i + 1);
-                    i = close;
-                    continue;
-                }
-            } else if (tmpl[i] == '}' && i + 1 < tmpl.size() && tmpl[i + 1] == '}') {
-                rendered.push_back('}');
-                ++i;
-                continue;
-            }
-            rendered.push_back(tmpl[i]);
-        }
-        fields.emplace_back("MessageTemplate", Value(tmpl));
-        emit_with_caller(level, rendered, std::nullopt, std::nullopt, std::move(fields), loc);
+        emit_with_caller(level, tmpl, std::nullopt, std::nullopt, std::move(fields), loc, true);
     }
 
     static bool apply_remote_filter_json(const std::string& json_body) {
@@ -2495,8 +2939,12 @@ public:
                      std::optional<double> elapsed_ms,
                      std::vector<Artifact> artifacts,
                      std::vector<Field> fields,
-                     uint64_t thread_id = 0) { // 0: this thread's
+                     uint64_t thread_id = 0,   // 0: this thread's
+                     bool is_template = false, // The message has the names of fields in braces
+                     std::optional<std::chrono::system_clock::time_point> time = std::nullopt) { // None: now
         if (!is_enabled(level)) return;
+        // Before anything that may take time, such as waiting for a lock
+        if (!time) time = std::chrono::system_clock::now();
         auto& st = detail::global_state();
         detail::PendingRecord pending;
         std::shared_ptr<const detail::RecordContext> context;
@@ -2509,7 +2957,7 @@ public:
         size_t bt_capacity = 0;
 
         {
-            std::lock_guard<std::mutex> lk(st.mu);
+            std::unique_lock<std::mutex> lk(st.mu);
             if (!st.config.enabled) return;
             if (st.sinks.empty() && !st.dispatcher && !st.backtrace_enabled) return;
 
@@ -2526,7 +2974,7 @@ public:
             }
 
             // Only what the caller alone can give: the time, copies of the arguments, and the fields of its open scopes
-            pending.time = std::chrono::system_clock::now();
+            pending.time = *time;
             pending.level = level;
             pending.thread_id = thread_id != 0 ? thread_id : detail::current_thread_id();
             pending.message = std::move(message);
@@ -2535,6 +2983,7 @@ public:
             pending.stage = std::move(stage);
             pending.elapsed_ms = elapsed_ms;
             pending.artifacts = std::move(artifacts);
+            if (is_template) pending.template_fields = fields.size();
             for (const auto& frame : detail::thread_scope_stack()) {
                 pending.fields.insert(pending.fields.end(), frame.begin(), frame.end());
             }
@@ -2548,7 +2997,7 @@ public:
                 return level >= sink.min_level && (sink.thread == SinkThread::Caller || !st.dispatcher);
             });
             if (!needed_here && st.patchers.empty() && !bt_enabled) {
-                if (st.dispatcher) st.dispatcher->enqueue(std::move(pending), st.context(), level >= LogLevel::Error);
+                hand_over(lk, std::move(pending), level >= LogLevel::Error);
                 return;
             }
             context = st.context();
@@ -2597,16 +3046,16 @@ public:
         if (!dump_after) deliver_record(std::move(rec), sinks, has_dispatcher);
     }
 
-    // Writes a finished record as it is: no level, sampling, patcher, redaction or sink.
+    // For a program that completes its records itself: hands one to the sinks on LogForge's thread and to the outputs as it
+    // is, without level, sampling, patchers, redaction and the sinks of the caller's thread.
     static void write_record(LogRecord record) {
         auto& st = detail::global_state();
-        std::lock_guard<std::mutex> lk(st.mu);
+        std::unique_lock<std::mutex> lk(st.mu);
         if (!st.dispatcher) return;
         const bool urgent = record.level >= LogLevel::Error;
         detail::PendingRecord pending;
-        pending.finished = true;
         pending.ready = std::make_unique<LogRecord>(std::move(record));
-        st.dispatcher->enqueue(std::move(pending), st.context(), urgent);
+        hand_over(lk, std::move(pending), urgent);
     }
 
     // For the child of a fork(), which has no writer thread: starts a new one. What waited belongs to the parent,
@@ -2648,8 +3097,10 @@ private:
                                  std::optional<std::string> exception,
                                  std::optional<std::string> logger,
                                  std::vector<Field> fields,
-                                 const std::source_location& loc) {
+                                 const std::source_location& loc,
+                                 bool is_template = false) {
         if (!is_enabled(level)) return;
+        const auto time = std::chrono::system_clock::now(); // First, so that nothing here makes it late
         bool want_caller = false;
         {
             auto& st = detail::global_state();
@@ -2661,7 +3112,18 @@ private:
             fields.emplace_back("SourceLine", static_cast<int64_t>(loc.line()));
             fields.emplace_back("SourceFunction", std::string(loc.function_name()));
         }
-        emit(level, message, std::move(exception), std::move(logger), std::nullopt, std::nullopt, {}, std::move(fields));
+        emit(level, message, std::move(exception), std::move(logger), std::nullopt, std::nullopt, {}, std::move(fields), 0, is_template, time);
+    }
+
+    static void hand_over(std::unique_lock<std::mutex>& lk, detail::PendingRecord pending, bool urgent) {
+        auto& st = detail::global_state();
+        while (st.dispatcher && st.dispatcher->must_wait(pending)) {
+            const auto dispatcher = st.dispatcher;
+            lk.unlock();
+            dispatcher->wait_for_room(pending);
+            lk.lock();
+        }
+        if (st.dispatcher) st.dispatcher->enqueue(std::move(pending), st.context(), urgent);
     }
 
     static void deliver_record(LogRecord rec,
@@ -2672,12 +3134,12 @@ private:
         }
         if (has_dispatcher) {
             auto& st = detail::global_state();
-            std::lock_guard<std::mutex> lk(st.mu);
+            std::unique_lock<std::mutex> lk(st.mu);
             if (st.dispatcher) {
                 const bool urgent = rec.level >= LogLevel::Error;
                 detail::PendingRecord pending;
                 pending.ready = std::make_unique<LogRecord>(std::move(rec));
-                st.dispatcher->enqueue(std::move(pending), st.context(), urgent);
+                hand_over(lk, std::move(pending), urgent);
             }
         }
     }

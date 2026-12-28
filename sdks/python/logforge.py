@@ -25,6 +25,7 @@ import math
 import mimetypes
 import os
 import platform
+import re
 import secrets
 import socket
 import struct
@@ -66,7 +67,8 @@ DEFAULT_REDACT_KEYS: tuple[str, ...] = (
 )
 
 _EFFECTIVE_MIN_LEVEL: int = 99
-_output_thread: int = 0  # The library's thread while it prints or posts. What is logged by that would go round in circles.
+_EPOCH = datetime.datetime(1970, 1, 1)
+_output = threading.local()  # .busy while this thread prints or posts for the library. What is logged by that would go round in circles.
 
 
 @dataclasses.dataclass(slots=True)
@@ -95,7 +97,7 @@ class LogConfig:
     queue_capacity: int = 1_048_576
     file_buffer_bytes: int = 64 * 1024
     flush_interval_ms: int = 250
-    writer_priority: str = "low"  # "low" | "lowest" | "below_normal" | "normal"
+    writer_priority: str = "normal"  # "low" | "lowest" | "below_normal" | "normal"
     circular_max_bytes: int = 0
     circular_segments: int = 4
     filter_spec: Optional[str] = None
@@ -107,7 +109,7 @@ class LogConfig:
     redact_keys: tuple[str, ...] = DEFAULT_REDACT_KEYS
     sampling_initial: int = 0
     sampling_thereafter: int = 0
-    queue_max_bytes: int = 1024 * 1024 * 1024
+    queue_max_bytes: int = 4 * 1024 * 1024
     when_full: str = "drop_oldest"  # "drop_oldest" | "wait"
 
 
@@ -285,6 +287,7 @@ class _CEvent(ctypes.Structure):
         ("artifacts", ctypes.POINTER(_CArtifact)),
         ("artifact_count", ctypes.c_size_t),
         ("thread_id", ctypes.c_uint64),
+        ("time_ns", ctypes.c_int64),
     ]
 
 
@@ -311,6 +314,7 @@ class _CRecord(ctypes.Structure):
 
 
 _COutput = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p, _CItems)
+_CSink = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.POINTER(_CRecord))
 
 
 class _CConfig(ctypes.Structure):
@@ -438,7 +442,7 @@ def _c_artifacts(artifacts: Iterable[dict[str, Any]]) -> Any:
 class _Library:
     """LogForge's C library (sdks/c), which owns the queue, the writer thread, the files and the connections."""
 
-    ABI_VERSION = 2
+    ABI_VERSION = 3
     _loaded: Optional["_Library"] = None
     _lock = threading.Lock()
 
@@ -462,6 +466,38 @@ class _Library:
         self.write_record = self._function(quick.lf_write_record, None, ctypes.POINTER(_CRecord))
         self.log_and_wait = self._function(slow.lf_log, None, ctypes.POINTER(_CEvent))
         self.write_record_and_wait = self._function(slow.lf_write_record, None, ctypes.POINTER(_CRecord))
+        self.now = self._function(quick.lf_now, ctypes.c_int64)
+        self._record_to_json = self._function(slow.lf_record_to_json, _CItems, ctypes.POINTER(_CRecord))
+        self._free = self._function(quick.lf_free, None, _CItems)
+        self._add_sink = self._function(
+            slow.lf_add_sink, ctypes.c_uint64, _CSink, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int32, ctypes.c_int32
+        )
+        self._remove_sink = self._function(slow.lf_remove_sink, ctypes.c_int32, ctypes.c_uint64)
+        self._sinks: dict[int, tuple[int, _SinkEntry]] = {}
+        self._sink = _CSink(self._call_sink)  # One for all sinks, because the library's thread may still call it for a removed one
+
+    def add_sink(self, sink: "_SinkEntry") -> None:
+        native_id = self._add_sink(self._sink, sink.sink_id, None, sink.min_level, 0)
+        self._sinks[sink.sink_id] = (native_id, sink)
+
+    def remove_sink(self, sink: "_SinkEntry") -> None:
+        """First gives it what was logged for it before, for up to 5 seconds."""
+        self._remove_sink(self._sinks[sink.sink_id][0])
+        del self._sinks[sink.sink_id]
+
+    def _call_sink(self, sink_id: int, record: Any) -> None:
+        try:
+            _, sink = self._sinks.get(sink_id, (0, None))
+            if sink is None:
+                return
+            text = self._record_to_json(record)
+            try:
+                made = json.loads(ctypes.string_at(text.data, text.size).decode("utf-8", "replace"))
+            finally:
+                self._free(text)
+            sink.call({**_EMPTY_RECORD, **made})
+        except Exception:
+            pass
 
     @staticmethod
     def _function(function: Any, result: Any, *arguments: Any) -> Any:
@@ -501,9 +537,14 @@ class _Library:
                     raise RuntimeError(
                         "LogForge writes files, the console and connections with its C library, and there is none for this "
                         "system. Build it with `python sdks/c/build.py --local` in LogForge's repository and set "
-                        "LOGFORGE_C_LIBRARY to the file. Sinks work without it. Tried: " + "; ".join(problems)
+                        "LOGFORGE_C_LIBRARY to the file. Sinks with thread=\"caller\" work without it. Tried: " + "; ".join(problems)
                     )
             return cls._loaded
+
+    @classmethod
+    def precise_time(cls) -> int:
+        """Nanoseconds since 1970. Python's own clock only moves every 16 ms on Windows before version 3.13."""
+        return cls._loaded.now() if cls._loaded is not None else time.time_ns()
 
 
 def _escape_for_json(problem: UnicodeError) -> tuple[str, int]:
@@ -546,8 +587,8 @@ class _Writer:
             setattr(c, name, max(0, int(getattr(config, name) or 0)))
         c.minimum_level = 0  # Python has already decided
         c.roll_interval = {"hourly": 1, "daily": 2}.get((config.roll_interval or "none").strip().lower(), 0)
-        c.writer_priority = {"normal": 2, "below_normal": 1, "below-normal": 1, "belownormal": 1}.get(
-            (config.writer_priority or "low").strip().lower(), 0
+        c.writer_priority = {"low": 0, "lowest": 0, "below_normal": 1, "below-normal": 1, "belownormal": 1}.get(
+            (config.writer_priority or "normal").strip().lower(), 2
         )
         c.when_full = 1 if waits else 0
         mode = (config.redact_mode or "erase").strip().lower()
@@ -572,8 +613,7 @@ class _Writer:
         self._lib.clear_filters()
 
     def _print(self, _user: Any, text: _CItems) -> int:
-        global _output_thread
-        _output_thread = threading.get_ident()
+        _output.busy = True
         try:
             if sys.stdout is not None:
                 shown = ctypes.string_at(text.data, text.size).decode("utf-8", "replace")
@@ -588,7 +628,7 @@ class _Writer:
             self._report_failed_print(problem)
             return 0
         finally:
-            _output_thread = 0
+            _output.busy = False
 
     def _report_failed_print(self, problem: Exception) -> None:
         """Once for each configuration, on stderr: the lines are lost on the console, not in files and connections."""
@@ -601,8 +641,7 @@ class _Writer:
             pass
 
     def _post(self, _user: Any, text: _CItems) -> int:
-        global _output_thread
-        _output_thread = threading.get_ident()
+        _output.busy = True
         try:
             request = urllib.request.Request(
                 self._config.http_endpoint or "",
@@ -615,7 +654,7 @@ class _Writer:
         except Exception:
             return 0
         finally:
-            _output_thread = 0
+            _output.busy = False
 
     @property
     def dropped_count(self) -> int:
@@ -631,6 +670,7 @@ class _Writer:
         elapsed_ms: Optional[float],
         artifacts: Optional[Iterable[dict[str, Any]]],
         properties: dict[str, Any],
+        time_ns: int,
     ) -> None:
         """A record that nothing in Python has to see. The library completes it and removes the secrets."""
         text, name = _utf8(message), _utf8(logger)
@@ -650,10 +690,11 @@ class _Writer:
             event.artifacts = items
             event.artifact_count = len(items)
         event.thread_id = threading.get_ident()
+        event.time_ns = time_ns
         self._log(event)
 
     def write(self, record: dict[str, Any]) -> None:
-        """A finished record, as sinks got it."""
+        """A finished record, for the sinks on the library's thread and the outputs."""
         fields = _c_properties(record.get("properties") or {})
         artifacts = _c_artifacts(record.get("artifacts") or ())
         elapsed_ms = record.get("elapsedMs")
@@ -1009,6 +1050,23 @@ class _SinkEntry:
     callback: Callable[[dict[str, Any]], None]
     min_level: int = 0
     filter_fn: Optional[Callable[[dict[str, Any]], bool]] = None
+    in_call: bool = False
+
+    def call(self, record: dict[str, Any]) -> None:
+        if LEVEL_ORDER.get(str(record.get("level", "Info")), 2) < self.min_level:
+            return
+        try:
+            if self.filter_fn is None or self.filter_fn(record):
+                self.callback(record)
+        except Exception:
+            pass
+
+
+# What a sink's record has even if it is empty
+_EMPTY_RECORD: dict[str, Any] = {
+    "timestampUtc": "", "level": "Info", "logger": "", "message": "", "runId": None, "machine": "", "application": "",
+    "processId": 0, "threadId": 0, "stage": None, "elapsedMs": None, "exception": None, "properties": {}, "artifacts": [],
+}
 
 
 class Log:
@@ -1031,10 +1089,39 @@ class Log:
     _every_counters: dict[str, int] = {}
     _sample_buckets: dict[tuple[str, str], tuple[int, int]] = {}
 
+    @staticmethod
+    def _has_outputs(cfg: LogConfig) -> bool:
+        return any([cfg.console_enabled, cfg.file_path, cfg.tcp_endpoint, cfg.udp_endpoint, cfg.http_endpoint])
+
+    @classmethod
+    def _anyone_listens_locked(cls) -> bool:
+        return bool(cls._sinks) or (cls._dispatcher is not None and cls._has_outputs(cls._config))
+
+    @classmethod
+    def _start_writer_if_needed_locked(cls) -> None:
+        cfg = cls._config
+        in_writer = any(not sink.in_call for sink in cls._sinks)
+        if not cfg.enabled or cls._dispatcher is not None or not (in_writer or cls._has_outputs(cfg)):
+            return
+        cls._dispatcher = _Writer(cfg)
+        calls_python = in_writer or cfg.console_enabled or cfg.http_endpoint  # Not once Python has ended
+        if (cfg.flush_on_exit or calls_python) and not getattr(cls, "_exit_hook_installed", False):
+            cls._exit_hook_installed = True
+            atexit.register(cls.shutdown)
+
+    @classmethod
+    def _stop_writer(cls) -> None:
+        """Without the lock, because a sink that is still running may be logging."""
+        with cls._lock:
+            disp = cls._dispatcher
+            cls._dispatcher = None
+        if disp is not None:
+            disp.shutdown()
+
     @classmethod
     def _recompute_effective_level(cls) -> None:
         global _EFFECTIVE_MIN_LEVEL
-        if not cls._config.enabled or (not cls._sinks and cls._dispatcher is None and cls._bt_capacity <= 0):
+        if not cls._config.enabled or (not cls._anyone_listens_locked() and cls._bt_capacity <= 0):
             _EFFECTIVE_MIN_LEVEL = 99
         else:
             cfg_ord = LEVEL_ORDER.get(cls._config.minimum_level, 0)
@@ -1090,15 +1177,11 @@ class Log:
 
     @classmethod
     def set_enabled(cls, enabled: bool) -> None:
+        if not enabled:
+            cls._stop_writer()
         with cls._lock:
             cls._config.enabled = enabled
-            if not enabled and cls._dispatcher is not None:
-                cls._dispatcher.shutdown()
-                cls._dispatcher = None
-            elif enabled and cls._dispatcher is None:
-                cfg = cls._config
-                if any([cfg.console_enabled, cfg.file_path, cfg.tcp_endpoint, cfg.udp_endpoint, cfg.http_endpoint]):
-                    cls._dispatcher = _Writer(cfg)
+            cls._start_writer_if_needed_locked()
             cls._recompute_effective_level()
 
     @classmethod
@@ -1154,7 +1237,7 @@ class Log:
         queue_capacity: int = 1_048_576,
         file_buffer_bytes: int = 64 * 1024,
         flush_interval_ms: int = 250,
-        writer_priority: str = "low",
+        writer_priority: str = "normal",
         tcp_endpoint: Optional[str] = None,
         udp_endpoint: Optional[str] = None,
         http_endpoint: Optional[str] = None,
@@ -1167,7 +1250,7 @@ class Log:
         redact_keys: tuple[str, ...] = DEFAULT_REDACT_KEYS,
         sampling_initial: int = 0,
         sampling_thereafter: int = 0,
-        queue_max_bytes: int = 1024 * 1024 * 1024,
+        queue_max_bytes: int = 4 * 1024 * 1024,
         when_full: str = "drop_oldest",
     ) -> None:
         cfg = config or LogConfig(
@@ -1210,21 +1293,13 @@ class Log:
             queue_max_bytes=queue_max_bytes,
             when_full=when_full,
         )
+        cls._stop_writer()
         with cls._lock:
-            if cls._dispatcher is not None:
-                cls._dispatcher.shutdown()
-                cls._dispatcher = None
+            cls._dispatcher = None  # If another thread was faster, the library ends its writer below
             cls._config = cfg
             cls._parse_filter_spec_locked(cfg.filter_spec)
             cls._recompute_effective_level()
-            needs_bg = cfg.enabled and any(
-                [cfg.console_enabled, cfg.file_path, cfg.tcp_endpoint, cfg.udp_endpoint, cfg.http_endpoint]
-            )
-            cls._dispatcher = _Writer(cfg) if needs_bg else None
-            calls_python = cls._dispatcher is not None and (cfg.console_enabled or cfg.http_endpoint)  # Not once Python has ended
-            if cfg.enabled and (cfg.flush_on_exit or calls_python) and not getattr(cls, "_exit_hook_installed", False):
-                cls._exit_hook_installed = True
-                atexit.register(cls.shutdown)
+            cls._start_writer_if_needed_locked()
             cls._recompute_effective_level()
 
     @classmethod
@@ -1234,32 +1309,49 @@ class Log:
         *,
         min_level: str = "Trace",
         filter_fn: Optional[Callable[[dict[str, Any]], bool]] = None,
+        thread: str = "writer",
     ) -> int:
+        """The sink and its filter run on LogForge's thread, shortly after the call, and get the record as a file does.
+        Log.flush() waits for them. With thread="caller" they run in the logging call, which then has to complete the record."""
+        if thread not in ("writer", "caller"):
+            raise ValueError(f'thread must be "writer" or "caller", not {thread!r}')
+        in_call = thread == "caller"
+        library = None if in_call else _Library.load()
         with cls._lock:
             sid = cls._next_sink_id
             cls._next_sink_id += 1
-            cls._sinks.append(_SinkEntry(sid, sink, _parse_level_ord(min_level, 0), filter_fn))
+            entry = _SinkEntry(sid, sink, _parse_level_ord(min_level, 0), filter_fn, in_call)
+            cls._sinks.append(entry)
+            cls._start_writer_if_needed_locked()
+            if library is not None:
+                library.add_sink(entry)
             cls._recompute_effective_level()
             return sid
 
     @classmethod
-    def remove_sink(cls, sink: Callable[[dict[str, Any]], None]) -> None:
+    def _remove_sinks(cls, matches: Callable[[_SinkEntry], bool]) -> bool:
         with cls._lock:
-            cls._sinks = [s for s in cls._sinks if s.callback != sink]
+            removed = [s for s in cls._sinks if matches(s)]
+            cls._sinks = [s for s in cls._sinks if not matches(s)]
             cls._recompute_effective_level()
+        for sink in removed:
+            if not sink.in_call:
+                _Library.load().remove_sink(sink)
+        return bool(removed)
+
+    @classmethod
+    def remove_sink(cls, sink: Callable[[dict[str, Any]], None]) -> None:
+        """First gives the sink what was logged for it before. Don't hold a lock that the sink takes."""
+        cls._remove_sinks(lambda s: s.callback == sink)
 
     @classmethod
     def remove_sink_by_id(cls, sink_id: int) -> bool:
-        with cls._lock:
-            before = len(cls._sinks)
-            cls._sinks = [s for s in cls._sinks if s.sink_id != sink_id]
-            cls._recompute_effective_level()
-            return len(cls._sinks) < before
+        return cls._remove_sinks(lambda s: s.sink_id == sink_id)
 
     @classmethod
     def clear_sinks(cls) -> None:
+        cls._remove_sinks(lambda _: True)
         with cls._lock:
-            cls._sinks.clear()
             cls._patchers.clear()
             cls._disabled_prefixes.clear()
             cls._every_counters.clear()
@@ -1501,9 +1593,7 @@ class Log:
         lvl_ord = _parse_level_ord(level, 2)
         if _EFFECTIVE_MIN_LEVEL > lvl_ord:
             return
-        rendered = template
-        for k, v in fields.items():
-            rendered = rendered.replace(f"{{{k}}}", str(v))
+        rendered = re.sub(r"\{([^{}]*)\}", lambda m: str(fields[m[1]]) if m[1] in fields else m[0], template)
         extra = dict(fields)
         extra["MessageTemplate"] = template
         cls._emit(level, rendered, fields=extra)
@@ -1631,12 +1721,9 @@ class Log:
     @classmethod
     def shutdown(cls) -> None:
         cls.disable_remote_level_control()
+        cls._stop_writer()
         with cls._lock:
-            disp = cls._dispatcher
-            cls._dispatcher = None
             cls._recompute_effective_level()
-        if disp is not None:
-            disp.shutdown()
 
     @classmethod
     def _deliver(
@@ -1645,21 +1732,9 @@ class Log:
         sinks: list[_SinkEntry],
         disp: Optional[_Writer],
     ) -> None:
-        lvl_ord = LEVEL_ORDER.get(str(record.get("level", "Info")), 2)
         for entry in sinks:
-            if lvl_ord < entry.min_level:
-                continue
-            if entry.filter_fn is not None:
-                try:
-                    if not entry.filter_fn(record):
-                        continue
-                except Exception:
-                    continue
-            try:
-                entry.callback(record)
-            except Exception:
-                pass
-
+            if entry.in_call or disp is None:
+                entry.call(record)
         if disp is not None:
             disp.write(record)
 
@@ -1676,7 +1751,8 @@ class Log:
         artifacts: Optional[Iterable[dict[str, Any]]] = None,
         fields: Optional[dict[str, Any]] = None,
     ) -> None:
-        if _output_thread and _output_thread == threading.get_ident():
+        time_ns = _Library.precise_time()  # First, so that nothing here makes it late
+        if getattr(_output, "busy", False):
             return
         msg_str = str(message)
         lvl_ord = LEVEL_ORDER.get(level, 2)
@@ -1684,11 +1760,11 @@ class Log:
 
         with cls._lock:
             cfg = cls._config
-            if not cfg.enabled or (not cls._sinks and cls._dispatcher is None and cls._bt_capacity <= 0):
+            if not cfg.enabled or (not cls._anyone_listens_locked() and cls._bt_capacity <= 0):
                 return
             resolved_logger = logger or cfg.application
             min_ord = cls._resolve_logger_min_level_locked(resolved_logger)
-            should_emit = lvl_ord >= min_ord and (len(cls._sinks) > 0 or cls._dispatcher is not None)
+            should_emit = lvl_ord >= min_ord and cls._anyone_listens_locked()
             should_buffer = not should_emit and cls._bt_capacity > 0 and lvl_ord <= cls._bt_max_level
             if not should_emit and not should_buffer:
                 return
@@ -1727,15 +1803,16 @@ class Log:
             except Exception:
                 pass
 
-        if not sinks and not patchers and disp is not None and not should_buffer and cls._bt_capacity <= 0:
-            disp.log(lvl_ord, msg_str, resolved_logger, exception, stage, elapsed_ms, artifacts, merged)
+        needed_here = any(sink.in_call and lvl_ord >= sink.min_level for sink in sinks)
+        if not needed_here and not patchers and disp is not None and not should_buffer and cls._bt_capacity <= 0:
+            disp.log(lvl_ord, msg_str, resolved_logger, exception, stage, elapsed_ms, artifacts, merged, time_ns)
             return
 
         run_id = _name_of(merged, "RunId", "runId") or cfg.run_id
         resolved_stage = stage or _name_of(merged, "Stage", "stage")
 
         record: dict[str, Any] = {
-            "timestampUtc": datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z"),
+            "timestampUtc": (_EPOCH + datetime.timedelta(microseconds=time_ns // 1000)).isoformat(timespec="microseconds") + "Z",
             "level": level,
             "logger": resolved_logger,
             "message": msg_str,

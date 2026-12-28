@@ -1,5 +1,7 @@
+import datetime
 import asyncio
 import contextlib
+import datetime
 import io
 import json
 import logging
@@ -50,6 +52,7 @@ class PythonLogForgeTests(unittest.TestCase):
                 st.attach_artifact("screenshot", "/tmp/py-shot.png", "Frame 42")
             Log.playwright_trace("Trace saved", "/tmp/py-trace.zip", ClipNumber=42)
 
+        self.assertTrue(Log.flush())
         self.assertEqual(len(captured), 2)
         stage_ev, trace_ev = captured[0], captured[1]
         self.assertEqual(stage_ev["runId"], "run-py-1")
@@ -72,6 +75,7 @@ class PythonLogForgeTests(unittest.TestCase):
         with Log.correlation():
             self.assertEqual(work(21), 42)
 
+        self.assertTrue(Log.flush())
         self.assertEqual(len(captured), 2)
         metric_ev, stage_ev = captured[0], captured[1]
         self.assertIn("TraceId", metric_ev["properties"])
@@ -113,6 +117,7 @@ class PythonLogForgeTests(unittest.TestCase):
         self.assertEqual(evals, 0)
         Log.warn(expensive)
         self.assertEqual(evals, 1)
+        self.assertTrue(Log.flush())
         self.assertEqual(len(captured), 1)
 
     def test_quantity_and_measurement_envelope(self) -> None:
@@ -121,6 +126,7 @@ class PythonLogForgeTests(unittest.TestCase):
         Log.add_sink(captured.append)
         Log.measurement("SupplyVoltage", 3.31, 0.01, "si.voltage", display_unit="V", ClipNumber=9)
 
+        self.assertTrue(Log.flush())
         self.assertEqual(len(captured), 1)
         q = captured[0]["properties"]["SupplyVoltage"]
         self.assertEqual(q["version"], 1)
@@ -136,6 +142,7 @@ class PythonLogForgeTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             with Log.stage("FailingStage"):
                 raise RuntimeError("boom-py")
+        self.assertTrue(Log.flush())
         self.assertEqual(len(captured), 1)
         self.assertEqual(captured[0]["level"], "Error")
         self.assertIn("boom-py", captured[0]["exception"])
@@ -154,6 +161,7 @@ class PythonLogForgeTests(unittest.TestCase):
             await asyncio.gather(worker("A"), worker("B"))
 
         asyncio.run(run_both())
+        self.assertTrue(Log.flush())
         self.assertEqual(len(captured), 2)
         by_msg = {e["message"]: e["properties"]["Worker"] for e in captured}
         self.assertEqual(by_msg["hello-A"], "A")
@@ -264,6 +272,7 @@ class PythonLogForgeTests(unittest.TestCase):
         wrapper_call("caller-ok")
         self.assertTrue(asyncio.run(Log.complete(2.0)))
 
+        self.assertTrue(Log.flush())
         # Verify captured events: success, bad_math, context-caught, async-boom, caller-ok
         self.assertEqual(len(captured), 5)
         self.assertEqual(captured[0]["properties"]["LogSubLevel"], "Success")
@@ -293,6 +302,7 @@ class PythonLogForgeTests(unittest.TestCase):
             "explicit-reenabled", token="gho_secret_123", Nested={"api_key": "abc", "safe": 7}
         )
 
+        self.assertTrue(Log.flush())
         self.assertEqual(len(captured), 2)
         self.assertEqual(captured[0]["message"], "verbose-allowed")
         self.assertEqual(captured[1]["message"], "explicit-reenabled")
@@ -308,9 +318,11 @@ class PythonLogForgeTests(unittest.TestCase):
 
         for i in range(6):
             Log.debug(f"bt-{i}")  # buffered silently, only last 4 kept (bt-2..bt-5)
+        self.assertTrue(Log.flush())
         self.assertEqual(len(captured), 0)
 
         Log.error("trigger-dump")  # should emit error + dump bt-2..bt-5
+        self.assertTrue(Log.flush())
         self.assertEqual(len(captured), 5)
         self.assertEqual(captured[0]["message"], "trigger-dump")
         self.assertEqual([e["message"] for e in captured[1:]], ["bt-2", "bt-3", "bt-4", "bt-5"])
@@ -321,6 +333,7 @@ class PythonLogForgeTests(unittest.TestCase):
         for i in range(10):
             Log.every_n("k1", 4, "Warn", f"every-{i}")
             Log.first_n("k2", 2, "Warn", f"first-{i}")
+        self.assertTrue(Log.flush())
         msgs = [e["message"] for e in captured]
         self.assertEqual([m for m in msgs if m.startswith("every-")], ["every-0", "every-4", "every-8"])
         self.assertEqual([m for m in msgs if m.startswith("first-")], ["first-0", "first-1"])
@@ -328,6 +341,7 @@ class PythonLogForgeTests(unittest.TestCase):
         captured.clear()
         for i in range(8):
             Log.warn("burst-same")
+        self.assertTrue(Log.flush())
         self.assertEqual(len(captured), 4)  # 1, 2, then every 3rd after (5, 8) -> 4 emitted
 
     def test_file_retention_and_gzip_compression(self) -> None:
@@ -377,6 +391,7 @@ class PythonLogForgeTests(unittest.TestCase):
         Log.configure(LogConfig(application="PyV2Mask", redact_enabled=True, redact_mode="mask"))
         Log.add_sink(captured.append)
         Log.info("mask-check", api_key="secret-xyz-9999")
+        self.assertTrue(Log.flush())
         masked_api = captured[-1]["properties"]["api_key"]
         self.assertIn("***", masked_api)
         self.assertTrue(masked_api.endswith("9999"))
@@ -395,6 +410,7 @@ class PythonLogForgeTests(unittest.TestCase):
         Log.add_sink(captured.append)
         Log.log_template("Info", "Order {OrderId} for {User}", OrderId=55, User="bob", password="pw1")
         Log.log_template("Info", "Order {OrderId} for {User}", OrderId=56, User="alice", password="pw1")
+        self.assertTrue(Log.flush())
         self.assertEqual(captured[0]["message"], "Order 55 for bob")
         self.assertEqual(captured[0]["properties"]["MessageTemplate"], "Order {OrderId} for {User}")
         h1 = captured[0]["properties"]["password"]
@@ -459,6 +475,7 @@ class PythonLogForgeTests(unittest.TestCase):
         Log.opt(logger="auth", record_caller=False).error("auth-blocked")
         Log.opt(logger="auth.login", record_caller=False).error("auth-login-blocked")
         Log.opt(logger="author", record_caller=False).info("author-allowed")
+        self.assertTrue(Log.flush())
         self.assertEqual([e["message"] for e in captured], ["author-allowed"])
         self.assertEqual(captured[0]["properties"]["token"], "[REDACTED]")
 
@@ -466,6 +483,7 @@ class PythonLogForgeTests(unittest.TestCase):
         captured.clear()
         for _ in range(5):
             Log.info("cap2-same")
+        self.assertTrue(Log.flush())
         self.assertEqual(len(captured), 2)
 
         # NaN / Infinity JSON strictness
@@ -680,7 +698,7 @@ class PythonLogForgeTests(unittest.TestCase):
 import logforge
 seen = []
 logforge.Log.configure(application="NoLibrary")
-logforge.Log.add_sink(seen.append)
+logforge.Log.add_sink(seen.append, thread="caller")
 logforge.Log.info("works")
 assert seen[0]["message"] == "works"
 try:
@@ -692,6 +710,50 @@ else:
 """
         env = {**os.environ, "LOGFORGE_C_LIBRARY": "missing-library", "PYTHONPATH": os.path.dirname(os.path.abspath(__file__))}
         self.assertEqual(0, subprocess.run([sys.executable, "-c", code], env=env, timeout=60).returncode)
+
+    def test_sinks_run_on_logforges_thread_and_get_the_time_of_the_call(self) -> None:
+        held, seen, in_call, threads = threading.Event(), [], [], set()
+
+        def sink(record: dict) -> None:
+            held.wait(20)
+            threads.add(threading.get_ident())
+            seen.append(record)
+            if record["message"] == "call 0":
+                Log.info("from the sink")
+
+        def broken(_record: dict) -> None:
+            raise ValueError("costs nothing else")
+
+        Log.configure(application="PyTimes")
+        Log.add_sink(broken)
+        Log.add_sink(sink)
+        spans, values = [], [1]
+        for i in range(3):
+            before = datetime.datetime.now(datetime.timezone.utc)
+            Log.info(f"call {i}", Values=values)
+            spans.append((before, datetime.datetime.now(datetime.timezone.utc)))
+            values.append(i)
+            time.sleep(0.05)
+        self.assertFalse(Log.flush(0.05))
+        self.assertEqual([], seen)
+        held.set()
+        self.assertTrue(Log.flush() and Log.flush())
+        self.assertEqual(["call 0", "call 1", "call 2", "from the sink"], [r["message"] for r in seen])
+        self.assertEqual([1], seen[0]["properties"]["Values"])
+        coarse = datetime.timedelta(milliseconds=16 if sys.platform == "win32" else 0)  # Python's own clock there
+        for record, (before, after) in zip(seen, spans):
+            at = datetime.datetime.fromisoformat(record["timestampUtc"].replace("Z", "+00:00"))
+            self.assertTrue(before - coarse <= at <= after + coarse, (before, at, after))
+        self.assertNotIn(threading.get_ident(), threads)
+
+        Log.add_sink(lambda _: in_call.append(threading.get_ident()), thread="caller")
+        Log.info("both")
+        self.assertEqual([threading.get_ident()], in_call)
+        Log.remove_sink(sink)
+        self.assertEqual("both", seen[-1]["message"])  # Removing it first gives it what waits
+        Log.info("only for the others")
+        self.assertTrue(Log.flush())
+        self.assertEqual(5, len(seen))
 
     def test_console_goes_through_sys_stdout(self) -> None:
         class Loud(io.StringIO):
