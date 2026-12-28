@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fmt::Debug;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Write};
-use std::net::{TcpStream, UdpSocket};
+use std::net::{TcpStream, ToSocketAddrs, UdpSocket};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
@@ -428,7 +428,7 @@ impl Dispatcher {
                 if waiting_bg.load(Ordering::SeqCst) > 0 {
                     set_current_thread_priority(WriterPriority::Normal);
                 }
-                let mut tcp_stream: Option<TcpStream> = None;
+                let mut network = Network::default();
                 let mut file_writer: Option<BufWriter<File>> = None;
                 let mut file_dirty = false;
                 let mut last_flush = Instant::now();
@@ -445,7 +445,7 @@ impl Dispatcher {
                     .and_then(|_| UdpSocket::bind("0.0.0.0:0").ok());
 
                 let handle_one = |msg: WorkerMsg,
-                                  tcp_stream: &mut Option<TcpStream>,
+                                  network: &mut Network,
                                   file_writer: &mut Option<BufWriter<File>>,
                                   file_dirty: &mut bool,
                                   last_flush: &mut Instant,
@@ -471,7 +471,7 @@ impl Dispatcher {
                                 &cfg,
                                 &json,
                                 pretty.as_deref(),
-                                tcp_stream,
+                                network,
                                 file_writer,
                                 current_file_bytes,
                                 last_bucket,
@@ -487,7 +487,7 @@ impl Dispatcher {
                             }
                             *file_dirty = false;
                             *last_flush = Instant::now();
-                            if let Some(ref mut s) = tcp_stream {
+                            if let Some(ref mut s) = network.tcp_stream {
                                 let _ = s.flush();
                             }
                             let _ = ack.send(());
@@ -511,7 +511,7 @@ impl Dispatcher {
                         Ok(msg) => {
                             if !handle_one(
                                 msg,
-                                &mut tcp_stream,
+                                &mut network,
                                 &mut file_writer,
                                 &mut file_dirty,
                                 &mut last_flush,
@@ -527,7 +527,7 @@ impl Dispatcher {
                                     Ok(next) => {
                                         if !handle_one(
                                             next,
-                                            &mut tcp_stream,
+                                            &mut network,
                                             &mut file_writer,
                                             &mut file_dirty,
                                             &mut last_flush,
@@ -575,7 +575,7 @@ impl Dispatcher {
                 while let Ok(rem) = rx.try_recv() {
                     if !handle_one(
                         rem,
-                        &mut tcp_stream,
+                        &mut network,
                         &mut file_writer,
                         &mut file_dirty,
                         &mut last_flush,
@@ -590,10 +590,10 @@ impl Dispatcher {
                     let _ = w.flush();
                 }
                 drop(file_writer);
-                if let Some(ref mut s) = tcp_stream {
+                if let Some(ref mut s) = network.tcp_stream {
                     let _ = s.flush();
                 }
-                drop(tcp_stream);
+                drop(network);
             })
             .ok();
 
@@ -846,7 +846,7 @@ fn drain_spool_tcp(cfg: &LogConfig, stream: &mut TcpStream) {
     }
 }
 
-fn drain_spool_http(cfg: &LogConfig, http_url: &str) {
+fn drain_spool_http(connector: &mut Connector, cfg: &LogConfig, http_url: &str) {
     let Some(ref dir) = cfg.spool_dir else { return };
     let sp = Path::new(dir).join("logforge-spool-http.ndjson");
     let Ok(raw) = fs::read_to_string(&sp) else { return };
@@ -854,7 +854,7 @@ fn drain_spool_http(cfg: &LogConfig, http_url: &str) {
     let lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
     let mut sent = 0usize;
     for ln in &lines {
-        if send_http_post(http_url, ln).is_err() {
+        if send_http_post(connector, http_url, ln).is_err() {
             break;
         }
         sent += 1;
@@ -864,12 +864,43 @@ fn drain_spool_http(cfg: &LogConfig, http_url: &str) {
     }
 }
 
+/// Connects to a viewer, and leaves it alone for a while after a failed attempt that took long. Windows needs two seconds to
+/// report a refused connection, and one attempt per record would hold up the file and the shutdown.
+#[derive(Default)]
+struct Connector {
+    paused_until: Option<Instant>,
+}
+
+impl Connector {
+    fn connect(&mut self, endpoint: &str) -> Option<TcpStream> {
+        let started = Instant::now();
+        if self.paused_until.is_some_and(|until| started < until) {
+            return None;
+        }
+        let stream = endpoint
+            .to_socket_addrs()
+            .ok()
+            .and_then(|mut all| all.find_map(|a| TcpStream::connect_timeout(&a, Duration::from_secs(3)).ok()));
+        if stream.is_none() && started.elapsed() >= Duration::from_millis(100) {
+            self.paused_until = Some(Instant::now() + Duration::from_secs(5));
+        }
+        stream
+    }
+}
+
+#[derive(Default)]
+struct Network {
+    tcp_stream: Option<TcpStream>,
+    tcp: Connector,
+    http: Connector,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn dispatch_line(
     cfg: &LogConfig,
     line: &str,
     pretty: Option<&str>,
-    tcp_stream: &mut Option<TcpStream>,
+    network: &mut Network,
     file_writer: &mut Option<BufWriter<File>>,
     current_file_bytes: &mut u64,
     last_bucket: &mut u64,
@@ -938,17 +969,17 @@ fn dispatch_line(
         let payload = format!("{line}\n");
         let mut sent = false;
         for _ in 0..2 {
-            if tcp_stream.is_none() {
-                *tcp_stream = TcpStream::connect(endpoint).ok();
+            if network.tcp_stream.is_none() {
+                network.tcp_stream = network.tcp.connect(endpoint);
             }
-            if let Some(ref mut s) = tcp_stream {
+            if let Some(ref mut s) = network.tcp_stream {
                 if s.write_all(payload.as_bytes()).is_ok() && s.flush().is_ok() {
                     drain_spool_tcp(cfg, s);
                     sent = true;
                     break;
                 }
             }
-            *tcp_stream = None;
+            network.tcp_stream = None;
         }
         if !sent {
             enqueue_spool(cfg, "tcp", line);
@@ -961,21 +992,21 @@ fn dispatch_line(
     }
 
     if let Some(ref http_url) = cfg.http_endpoint {
-        if send_http_post(http_url, line).is_ok() {
-            drain_spool_http(cfg, http_url);
+        if send_http_post(&mut network.http, http_url, line).is_ok() {
+            drain_spool_http(&mut network.http, cfg, http_url);
         } else {
             enqueue_spool(cfg, "http", line);
         }
     }
 }
 
-fn send_http_post(url: &str, body_line: &str) -> Result<(), ()> {
+fn send_http_post(connector: &mut Connector, url: &str, body_line: &str) -> Result<(), ()> {
     let stripped = url.strip_prefix("http://").ok_or(())?;
     let (host_port, path) = match stripped.find('/') {
         Some(idx) => (&stripped[..idx], &stripped[idx..]),
         None => (stripped, "/api/ingest"),
     };
-    let mut stream = TcpStream::connect(host_port).map_err(|_| ())?;
+    let mut stream = connector.connect(host_port).ok_or(())?;
     let body = format!("{body_line}\n");
     let req = format!(
         "POST {path} HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/x-ndjson\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -3248,6 +3279,43 @@ mod tests {
         assert!(total <= 4096 + 1024, "circular log exceeded budget: {total}");
         let active = fs::read_to_string(&log_path).unwrap();
         assert!(active.contains("rs-circ-059"), "newest circular event missing");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shutdown_is_quick_when_the_viewer_is_missing() {
+        let _g = test_lock();
+        Log::clear_sinks();
+        let dir = std::env::temp_dir().join(format!("lf-rs-missing-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        // With its queue full, connecting takes long: two seconds on Windows, no end on Linux.
+        let viewer = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = viewer.local_addr().unwrap();
+        let mut waiting = Vec::new();
+        while let Ok(client) = TcpStream::connect_timeout(&address, Duration::from_millis(200)) {
+            waiting.push(client);
+        }
+
+        let path = dir.join("app.ndjson");
+        let spool = dir.join("spool");
+        Log::configure(LogConfig {
+            file_path: Some(path.to_string_lossy().into_owned()),
+            tcp_endpoint: Some(address.to_string()),
+            spool_dir: Some(spool.to_string_lossy().into_owned()),
+            ..LogConfig::default()
+        });
+        for i in 0..50 {
+            let text = format!("many-{i}");
+            lf_info!(&text);
+        }
+        let started = Instant::now();
+        Log::shutdown();
+        assert!(started.elapsed() < Duration::from_secs(8), "the shutdown took {:?}", started.elapsed());
+        for file in [path, spool.join("logforge-spool-tcp.ndjson")] {
+            let text = fs::read_to_string(&file).unwrap();
+            assert_eq!(text.lines().count(), 50, "{file:?}");
+            assert!(text.lines().enumerate().all(|(i, line)| line.contains(&format!("\"many-{i}\""))), "{file:?}");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

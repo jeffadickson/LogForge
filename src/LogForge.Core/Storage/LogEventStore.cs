@@ -319,6 +319,7 @@ public sealed class LogEventStore : IDisposable
 
     public async IAsyncEnumerable<LogEvent> Subscribe(
         int subscriberCapacity = 4096,
+        long? afterSequenceId = null,
         [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
         var channel = Channel.CreateBounded<LogEvent>(new BoundedChannelOptions(subscriberCapacity)
@@ -328,13 +329,18 @@ public sealed class LogEventStore : IDisposable
             SingleWriter = false
         });
 
+        IReadOnlyList<LogEvent> backlog;
         lock (_gate)
         {
             _subscribers.Add(channel);
+            // In the same step, so that no event falls between what is there and what comes.
+            backlog = afterSequenceId is { } after ? GetEventsAfter(after) : [];
         }
 
         try
         {
+            foreach (var item in backlog)
+                yield return item;
             await foreach (var item in channel.Reader.ReadAllAsync(cancellationToken).ConfigureAwait(false))
             {
                 yield return item;

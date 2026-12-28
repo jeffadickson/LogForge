@@ -37,13 +37,35 @@ internal sealed record PendingRecord(
 
 internal readonly record struct DispatcherItem(PendingRecord? Record, ManualResetEventSlim? FlushSignal = null);
 
+/// <summary>
+/// Leaves a viewer alone for a while after a failed attempt that took long. Windows needs two seconds to report a refused connection,
+/// and one attempt per record would hold up the file and the shutdown.
+/// </summary>
+internal struct ConnectPause
+{
+    private const long SlowMs = 100;
+    private const long PauseMs = 5_000;
+    private long _until;
+
+    public readonly bool IsOver => Environment.TickCount64 >= _until;
+
+    public void AttemptFailed(long startedAt)
+    {
+        long now = Environment.TickCount64;
+        if (now - startedAt >= SlowMs) _until = now + PauseMs;
+    }
+}
+
 internal sealed class BackgroundDispatcher : IDisposable
 {
+    private static readonly TimeSpan ConnectLimit = TimeSpan.FromSeconds(3);
+
     private const int CollectMs = 10;
 
     private readonly LogConfig _config;
     private readonly Channel<DispatcherItem> _channel;
-    private readonly CancellationTokenSource _cts = new();
+    // Ends waiting for the network, never the writing to the file.
+    private readonly CancellationTokenSource _leaveNetwork = new();
     private readonly Thread _worker;
     private readonly HttpClient? _httpClient;
     private readonly object _fileGate = new();
@@ -63,6 +85,8 @@ internal sealed class BackgroundDispatcher : IDisposable
 
     private TcpClient? _tcpClient;
     private StreamWriter? _tcpWriter;
+    private ConnectPause _tcpPause;
+    private ConnectPause _httpPause;
     private UdpClient? _udpClient;
     private IPEndPoint? _udpEndPoint;
 
@@ -162,32 +186,34 @@ internal sealed class BackgroundDispatcher : IDisposable
     {
         try
         {
-            Process(_cts.Token);
-        }
-        catch (OperationCanceledException)
-        {
+            Process(_leaveNetwork.Token);
         }
         finally
         {
+            // Only this thread closes what it writes to: Dispose may give up waiting while it is still busy.
             FlushFileWriterLocked();
             CloseFileWriterLocked();
+            ResetTcp();
+            _udpClient?.Dispose();
+            _httpClient?.Dispose();
         }
     }
 
     // Blocks instead of awaiting: a continuation would leave this thread, and its priority, for the thread pool.
+    // Ends when Dispose has closed the channel and it is empty.
     private void Process(CancellationToken ct)
     {
         int flushIntervalMs = Math.Max(10, _config.FlushIntervalMs);
-        while (!ct.IsCancellationRequested)
+        while (true)
         {
             if (!_channel.Reader.TryRead(out var item))
             {
                 // Flush buffered writes when idle before blocking.
                 FlushFileWriterIfNeeded(force: true);
-                if (!_channel.Reader.WaitToReadAsync(ct).AsTask().GetAwaiter().GetResult())
+                if (!_channel.Reader.WaitToReadAsync().AsTask().GetAwaiter().GetResult())
                     break;
                 // Collect what follows, so that a burst doesn't wake this thread for every record.
-                _hurry.Wait(CollectMs, ct);
+                _hurry.Wait(CollectMs);
                 _hurry.Reset();
                 continue;
             }
@@ -282,7 +308,8 @@ internal sealed class BackgroundDispatcher : IDisposable
         if (_httpClient is not null && !string.IsNullOrWhiteSpace(_config.HttpEndpoint))
         {
             bool sent = false;
-            try
+            long startedAt = Environment.TickCount64;
+            if (_httpPause.IsOver) try
             {
                 using var content = new StringContent(ndjson + "\n", Encoding.UTF8, "application/x-ndjson");
                 using var resp = await _httpClient.PostAsync(_config.HttpEndpoint, content, ct).ConfigureAwait(false);
@@ -290,6 +317,7 @@ internal sealed class BackgroundDispatcher : IDisposable
             }
             catch
             {
+                _httpPause.AttemptFailed(startedAt);
             }
 
             if (sent)
@@ -547,7 +575,7 @@ internal sealed class BackgroundDispatcher : IDisposable
             for (; sent < lines.Length; sent++)
             {
                 if (string.IsNullOrWhiteSpace(lines[sent])) continue;
-                await _tcpWriter.WriteLineAsync(lines[sent]).ConfigureAwait(false);
+                await _tcpWriter.WriteLineAsync(lines[sent].AsMemory(), ct).ConfigureAwait(false);
             }
         }
         catch
@@ -595,30 +623,38 @@ internal sealed class BackgroundDispatcher : IDisposable
 
     private async Task WriteToTcpAsync(string line, CancellationToken ct)
     {
-        for (int attempt = 0; attempt < 2; attempt++)
+        for (int attempt = 0; attempt < 2 && !ct.IsCancellationRequested; attempt++)
         {
             try
             {
                 if (_tcpClient is null || !_tcpClient.Connected || _tcpWriter is null)
                 {
                     ResetTcp();
+                    if (!_tcpPause.IsOver) break;
                     if (!TryParseHostPort(_config.TcpEndpoint!, out var host, out var port))
                         return;
                     _tcpClient = new TcpClient();
-                    await _tcpClient.ConnectAsync(host, port, ct).ConfigureAwait(false);
+                    long startedAt = Environment.TickCount64;
+                    try
+                    {
+                        using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                        limit.CancelAfter(ConnectLimit);
+                        await _tcpClient.ConnectAsync(host, port, limit.Token).ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                        _tcpPause.AttemptFailed(startedAt);
+                        throw;
+                    }
                     _tcpWriter = new StreamWriter(_tcpClient.GetStream(), new UTF8Encoding(false), 4096, leaveOpen: true)
                     {
                         AutoFlush = true
                     };
                 }
 
-                await _tcpWriter.WriteLineAsync(line).ConfigureAwait(false);
+                await _tcpWriter.WriteLineAsync(line.AsMemory(), ct).ConfigureAwait(false);
                 await DrainSpoolToTcpAsync(ct).ConfigureAwait(false);
                 return;
-            }
-            catch (OperationCanceledException)
-            {
-                throw;
             }
             catch
             {
@@ -667,26 +703,26 @@ internal sealed class BackgroundDispatcher : IDisposable
         try
         {
             // The buffer can hold more than three seconds of work: go on while it shrinks, up to 30 seconds.
-            long giveUpAt = Environment.TickCount64 + 30_000;
-            int left = int.MaxValue;
-            while (!_worker.Join(TimeSpan.FromSeconds(3)))
-            {
-                int now = _channel.Reader.Count;
-                if (now >= left || Environment.TickCount64 >= giveUpAt)
-                {
-                    _cts.Cancel();
-                    _worker.Join(TimeSpan.FromSeconds(1));
-                    break;
-                }
-                left = now;
-            }
+            if (JoinWorker(whileItShrinks: true)) return;
+
+            // The network may be what holds it up. What waits still goes to the file, and to the spool if there is one.
+            _leaveNetwork.Cancel();
+            JoinWorker(whileItShrinks: false);
         }
         catch { }
+    }
 
-        _cts.Cancel();
-        ResetTcp();
-        _udpClient?.Dispose();
-        _httpClient?.Dispose();
-        _cts.Dispose();
+    private bool JoinWorker(bool whileItShrinks)
+    {
+        long giveUpAt = Environment.TickCount64 + 30_000;
+        int left = int.MaxValue;
+        while (!_worker.Join(TimeSpan.FromSeconds(3)))
+        {
+            int now = _channel.Reader.Count;
+            if ((whileItShrinks && now >= left) || Environment.TickCount64 >= giveUpAt)
+                return false;
+            left = now;
+        }
+        return true;
     }
 }

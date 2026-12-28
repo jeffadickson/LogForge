@@ -404,15 +404,6 @@ public sealed class LogForgeWebServer : IAsyncDisposable
                 await ctx.Response.Body.FlushAsync(ctx.RequestAborted).ConfigureAwait(false);
 
                 long lastSeq = long.TryParse(ctx.Request.Query["afterSeq"], out var a) ? a : 0;
-                if (lastSeq > 0)
-                {
-                    var backlog = _store.GetEventsAfter(lastSeq);
-                    foreach (var evt in backlog)
-                    {
-                        await WriteSseEventAsync(ctx.Response, evt, ctx.RequestAborted).ConfigureAwait(false);
-                        lastSeq = Math.Max(lastSeq, evt.SequenceId);
-                    }
-                }
 
                 var alertTask = Task.Run(async () =>
                 {
@@ -429,7 +420,7 @@ public sealed class LogForgeWebServer : IAsyncDisposable
                     }
                 }, ctx.RequestAborted);
 
-                await using var enumerator = _store.Subscribe(cancellationToken: ctx.RequestAborted).GetAsyncEnumerator(ctx.RequestAborted);
+                await using var enumerator = _store.Subscribe(afterSequenceId: lastSeq > 0 ? lastSeq : null, cancellationToken: ctx.RequestAborted).GetAsyncEnumerator(ctx.RequestAborted);
                 while (!ctx.RequestAborted.IsCancellationRequested)
                 {
                     bool moved;

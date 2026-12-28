@@ -44,6 +44,8 @@ redacts, makes the JSON (and the console text) and writes it. The text is the sa
 - **C#**: `PendingRecord` (`Internal/BackgroundDispatcher.cs`) goes through the queue, `Log.Complete` finishes it. `Log.FreezeValue` copies what the caller could change after the
   call: arrays of simple values are cloned, other objects are turned into a `JsonElement` in the call, which is the one place where JSON is still made there. The writer's loop now blocks
   instead of awaiting. Before, the first wait moved the work to the thread pool, so it never ran at the low priority. `Dispose` waits up to 30 s while the queue shrinks (3 s before).
+  If it doesn't shrink, the network is given up, not the writing: what waits goes to the file and to the spool. Before, a viewer that took the connection but didn't read made the
+  shutdown throw away what waited (460 of 500 records in the new test). Only the writer closes its file and sockets.
 - **Rust**: `PendingRecord::complete`, called in the worker or in the caller. The bounded channel became an unbounded one with a counter, because a bounded one takes the memory for all
   its slots at once. When full, the newest record is dropped, as before.
 - **Python**: `_freeze` copies dicts, lists and tuples, and turns other objects into their `str()`; `_to_text` runs on the writer. `shutdown` waits up to 30 s while the queue shrinks (2 s
@@ -60,6 +62,27 @@ Cost of a call and of the complete file per record, in microseconds, before and 
 
 Checked on Linux: LogForge.Tests, the Rust and Python tests, each with a new test for values and settings that change after the call and for order at shutdown; 20 s of the .NET fuzz run.
 The Rust SDK compiles for Windows and Mac. `tests/cross_language_e2e.py` passes: all four languages, the .NET and the
-Rust viewer. Not run on Windows: the priority calls of Rust and Python there are untested.
+Rust viewer.
 
-Next: run these three on Windows on a busy PC (LogForge.Tests, `cargo test`, the Python tests), then merge.
+The .NET viewer: `LogEventStore.Subscribe` can return the backlog too and joins it with the live events under one lock. The live stream (`/api/stream`) used to read the backlog first and
+subscribe afterwards, and an event in between never reached the browser. `WebServer_Api_Otlp_ArtifactSecurity_Sse` failed once on Linux in a way that fits this.
+
+## All four SDKs: a viewer that isn't running (December 27, 2026)
+
+Windows needs about 2 s to report a refused connection, and every record made two attempts. So the file grew by one record every 4 s, and a shutdown took 12 s with 5 records waiting in C#
+(4.2 s with one) and as long as it needed in C++ and Rust, which wait without a limit. Now a connection is tried twice only if one was open and broke. After a failed attempt that took 0.1 s or more, records go
+straight to the spool for 5 s (`ConnectPause`; `Connector` in Rust); without a spool folder the viewer doesn't get them, as before. A fast refusal, as on Linux, causes no pause. The same holds for the
+HTTP output of C#, Rust and Python. Connecting has a limit of 3 s in all four; only Python had one.
+
+Each SDK has a test with a listener whose queue is full, which makes connecting slow on Linux too: 50 records, shutdown under 8 s, all in the file and in the spool, in order.
+On the old code it fails in C# and Python; it wasn't tried on the old C++ and Rust.
+
+## State of the tests
+
+Linux: all tests of the four SDKs (C++ also with thread, address and undefined behavior sanitizers), LogForge.Tests 47 of 47, `tests/cross_language_e2e.py`. The C++ test also passes under Wine.
+
+Native Windows, commit 32d558d on a busy PC, against main in brackets: C# 7 of 9 runs (8 of 9), Rust 9 of 9 (3 of 3), Python 0 of 9 (3 of 3, without the new test) and 8 of 8 with only the folder
+check corrected. The C# failures were network tests, once each: V2_ExtendedTransports ("TLS-TCP event missing"), which fails on main too and is still open, and
+WebServer_Api_Otlp_ArtifactSecurity_Sse, see the .NET viewer above. The priority calls of Python and C# work there, and no flush failed. The commits after 32d558d haven't run on Windows.
+
+Next: run all four on Windows on a busy PC, then merge.

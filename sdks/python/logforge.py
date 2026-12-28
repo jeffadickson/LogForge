@@ -31,6 +31,7 @@ import sys
 import threading
 import time
 import traceback
+import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
@@ -320,6 +321,24 @@ def _set_thread_priority(priority: str, native_id: Optional[int] = None) -> None
         pass
 
 
+class _ConnectPause:
+    """Leaves a viewer alone for a while after a failed attempt that took long.
+
+    Windows needs two seconds to report a refused connection, and one attempt per record would hold up the file and the shutdown.
+    """
+
+    def __init__(self) -> None:
+        self._until = 0.0
+
+    def is_over(self) -> bool:
+        return time.monotonic() >= self._until
+
+    def attempt_failed(self, started_at: float) -> None:
+        now = time.monotonic()
+        if now - started_at >= 0.1:
+            self._until = now + 5.0
+
+
 class _BackgroundDispatcher:
     _SHUTDOWN_STEP = 2.0  # Seconds without progress after which shutdown() stops waiting
 
@@ -328,6 +347,8 @@ class _BackgroundDispatcher:
         self._queue: queue.Queue[Any] = queue.Queue(maxsize=max(64, config.queue_capacity))
         self._stop_event = threading.Event()
         self._tcp_sock: Optional[socket.socket] = None
+        self._tcp_pause = _ConnectPause()
+        self._http_pause = _ConnectPause()
         self._udp_sock: Optional[socket.socket] = (
             socket.socket(socket.AF_INET, socket.SOCK_DGRAM) if config.udp_endpoint else None
         )
@@ -535,8 +556,11 @@ class _BackgroundDispatcher:
             except Exception:
                 pass
 
-        if self._config.http_endpoint:
+        if self._config.http_endpoint and not self._http_pause.is_over():
+            self._enqueue_spool("http", line)
+        elif self._config.http_endpoint:
             sent = False
+            started_at = time.monotonic()
             try:
                 req = urllib.request.Request(
                     self._config.http_endpoint,
@@ -546,8 +570,10 @@ class _BackgroundDispatcher:
                 )
                 with urllib.request.urlopen(req, timeout=5.0) as resp:
                     sent = 200 <= getattr(resp, "status", 200) < 300
-            except Exception:
+            except urllib.error.HTTPError:
                 pass
+            except Exception:
+                self._http_pause.attempt_failed(started_at)
             if sent:
                 self._drain_spool_http()
             else:
@@ -733,7 +759,14 @@ class _BackgroundDispatcher:
         for _ in range(2):
             try:
                 if self._tcp_sock is None:
-                    self._tcp_sock = socket.create_connection(target, timeout=3.0)
+                    if not self._tcp_pause.is_over():
+                        break
+                    started_at = time.monotonic()
+                    try:
+                        self._tcp_sock = socket.create_connection(target, timeout=3.0)
+                    except Exception:
+                        self._tcp_pause.attempt_failed(started_at)
+                        raise
                 self._tcp_sock.sendall(payload)
                 self._drain_spool_tcp()
                 return

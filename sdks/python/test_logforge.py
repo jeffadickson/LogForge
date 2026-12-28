@@ -602,6 +602,30 @@ class PythonLogForgeTests(unittest.TestCase):
             with open(path, "r", encoding="utf-8") as fh:
                 self.assertEqual(["first"] + ["late"] * 10, [json.loads(line)["message"] for line in fh])
 
+    def test_shutdown_is_quick_when_the_viewer_is_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, socket.socket() as viewer:
+            # With its short queue full, connecting takes long: two seconds on Windows, no end on Linux.
+            viewer.bind(("127.0.0.1", 0))
+            viewer.listen(1)
+            waiting = [socket.socket() for _ in range(4)]
+            for client in waiting:
+                client.setblocking(False)
+                client.connect_ex(viewer.getsockname())
+            time.sleep(0.2)
+            path = os.path.join(tmp, "app.ndjson")
+            Log.clear_sinks()
+            Log.configure(file_path=path, tcp_endpoint=f"127.0.0.1:{viewer.getsockname()[1]}", spool_dir=os.path.join(tmp, "spool"))
+            for i in range(50):
+                Log.info("many", I=i)
+            started = time.monotonic()
+            Log.shutdown()
+            self.assertLess(time.monotonic() - started, 8.0)
+            for client in waiting:
+                client.close()
+            for file in (path, os.path.join(tmp, "spool", "logforge-spool-tcp.ndjson")):
+                with open(file, "r", encoding="utf-8") as fh:
+                    self.assertEqual(list(range(50)), [json.loads(line)["properties"]["I"] for line in fh])
+
 
 if __name__ == "__main__":
     unittest.main()
