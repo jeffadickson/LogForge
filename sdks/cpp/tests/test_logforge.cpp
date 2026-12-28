@@ -15,6 +15,52 @@
 #include <sys/select.h>
 #endif
 
+static void test_missing_viewer() {
+    using namespace logforge;
+    namespace fs = std::filesystem;
+    const auto folder = fs::temp_directory_path() / "lf_cpp_missing_viewer";
+    fs::remove_all(folder);
+
+    // With its short queue full, connecting takes long: two seconds on Windows, no end on Linux.
+    detail::ensure_wsa();
+    const auto viewer = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t size = sizeof(address);
+    bool ready = bind(viewer, reinterpret_cast<sockaddr*>(&address), size) == 0 && listen(viewer, 1) == 0 &&
+                 getsockname(viewer, reinterpret_cast<sockaddr*>(&address), &size) == 0;
+    assert(ready);
+    const std::string endpoint = "127.0.0.1:" + std::to_string(ntohs(address.sin_port));
+    std::vector<detail::SocketHandle> waiting;
+    for (auto client = detail::connect_tcp(endpoint); client != detail::kInvalidSocket; client = detail::connect_tcp(endpoint))
+        waiting.push_back(client);
+
+    LogConfig cfg;
+    cfg.file_path = (folder / "app.ndjson").string();
+    cfg.spool_dir = (folder / "spool").string();
+    cfg.tcp_endpoint = endpoint;
+    Log::clear_sinks();
+    Log::configure(cfg);
+    for (int i = 0; i < 50; ++i) Log::info("many", {{"I", int64_t(i)}});
+    const auto started = std::chrono::steady_clock::now();
+    Log::shutdown();
+    assert(std::chrono::steady_clock::now() - started < std::chrono::seconds(8));
+    for (const auto& file : {folder / "app.ndjson", folder / "spool" / "logforge-spool-tcp.ndjson"}) {
+        std::ifstream in(file);
+        std::string line;
+        int next = 0;
+        while (std::getline(in, line)) {
+            ready = line.find("\"I\":" + std::to_string(next++) + "}") != std::string::npos;
+            assert(ready);
+        }
+        assert(next == 50);
+    }
+    for (auto client : waiting) detail::close_socket(client);
+    detail::close_socket(viewer);
+    fs::remove_all(folder);
+}
+
 static void run_unit_tests() {
     logforge::detail::ensure_wsa();
 
@@ -720,6 +766,7 @@ static void run_unit_tests() {
         std::filesystem::remove_all(circ_dir, ec);
     }
 
+    test_missing_viewer();
     std::cout << "PASS: All C++20 LogForge static logger tests passed.\n";
 }
 

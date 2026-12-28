@@ -31,6 +31,7 @@ import sys
 import threading
 import time
 import traceback
+import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
@@ -101,7 +102,7 @@ class LogConfig:
     tcp_endpoint: Optional[str] = None
     udp_endpoint: Optional[str] = None
     http_endpoint: Optional[str] = None
-    queue_capacity: int = 65536
+    queue_capacity: int = 1_048_576
     file_buffer_bytes: int = 64 * 1024
     flush_interval_ms: int = 250
     writer_priority: str = "low"  # "low" | "lowest" | "below_normal" | "normal"
@@ -226,6 +227,17 @@ def _redact_obj(val: Any, redact_set: set[str], mode: str = "erase", hmac_key: O
     return val
 
 
+def _redact_record(record: dict[str, Any], cfg: LogConfig) -> None:
+    if cfg.redact_enabled and cfg.redact_keys:
+        rset = {k.lower() for k in cfg.redact_keys}
+        record["properties"] = _redact_obj(
+            record.get("properties") or {},
+            rset,
+            mode=cfg.redact_mode,
+            hmac_key=cfg.redact_hmac_key,
+        )
+
+
 def _format_pretty_line(record: dict[str, Any], colorize: bool) -> str:
     ts = str(record.get("timestampUtc", ""))[11:23]
     props = record.get("properties") or {}
@@ -264,6 +276,20 @@ def _dumps_strict_ndjson(record: dict[str, Any]) -> str:
         return json.dumps(_sanitize_json_value(record), default=str, separators=(",", ":"), allow_nan=False)
 
 
+def _freeze(val: Any, parents: tuple[int, ...] = ()) -> Any:
+    """Copies what the caller could still change after the call. Other objects become the text they have now."""
+    if val is None or isinstance(val, (str, int, float)):
+        return val
+    if isinstance(val, (dict, list, tuple)):
+        if id(val) in parents:
+            raise ValueError("circular reference")
+        parents += (id(val),)
+        if isinstance(val, dict):
+            return {k: _freeze(v, parents) for k, v in val.items()}
+        return [_freeze(x, parents) for x in val]
+    return str(val)
+
+
 def _roll_bucket(interval: str) -> int:
     iv = (interval or "none").strip().lower()
     now = int(time.time())
@@ -274,27 +300,55 @@ def _roll_bucket(interval: str) -> int:
     return 0
 
 
-def _set_current_thread_priority(priority: str) -> None:
-    """Best-effort OS-level background thread priority (Windows only; zero deps)."""
+def _set_thread_priority(priority: str, native_id: Optional[int] = None) -> None:
+    """Best-effort OS-level priority of this or another thread (Windows only; zero deps)."""
     if sys.platform != "win32":
         return
     try:
         import ctypes
         p = (priority or "low").strip().lower()
         win_prio = -2 if p in ("low", "lowest") else (0 if p == "normal" else -1)
-        kernel32 = ctypes.windll.kernel32
-        handle = kernel32.GetCurrentThread()
-        kernel32.SetThreadPriority(handle, win_prio)
+        kernel32 = ctypes.WinDLL("kernel32")
+        kernel32.OpenThread.restype = ctypes.c_void_p
+        thread_set_information = 0x0020
+        handle = ctypes.c_void_p(
+            kernel32.OpenThread(thread_set_information, False, native_id or threading.get_native_id())
+        )
+        if handle:
+            kernel32.SetThreadPriority(handle, win_prio)
+            kernel32.CloseHandle(handle)
     except Exception:
         pass
 
 
+class _ConnectPause:
+    """Leaves a viewer alone for a while after a failed attempt that took long.
+
+    Windows needs two seconds to report a refused connection, and one attempt per record would hold up the file and the shutdown.
+    """
+
+    def __init__(self) -> None:
+        self._until = 0.0
+
+    def is_over(self) -> bool:
+        return time.monotonic() >= self._until
+
+    def attempt_failed(self, started_at: float) -> None:
+        now = time.monotonic()
+        if now - started_at >= 0.1:
+            self._until = now + 5.0
+
+
 class _BackgroundDispatcher:
+    _SHUTDOWN_STEP = 2.0  # Seconds without progress after which shutdown() stops waiting
+
     def __init__(self, config: LogConfig) -> None:
         self._config = config
         self._queue: queue.Queue[Any] = queue.Queue(maxsize=max(64, config.queue_capacity))
         self._stop_event = threading.Event()
         self._tcp_sock: Optional[socket.socket] = None
+        self._tcp_pause = _ConnectPause()
+        self._http_pause = _ConnectPause()
         self._udp_sock: Optional[socket.socket] = (
             socket.socket(socket.AF_INET, socket.SOCK_DGRAM) if config.udp_endpoint else None
         )
@@ -304,12 +358,14 @@ class _BackgroundDispatcher:
         self._spool_lock = threading.Lock()
         self._dropped_count = 0
         self._dropped_lock = threading.Lock()
+        self._waiting = 0
+        self._priority_lock = threading.Lock()
         self._file_fh: Any = None
         self._file_bytes = 0
         self._file_dirty = False
         self._last_flush = time.monotonic()
         self._flush_interval = max(0.01, (config.flush_interval_ms or 250) / 1000.0)
-        self._thread = threading.Thread(target=self._run, name="logforge-dispatcher", daemon=True)
+        self._thread = threading.Thread(target=self._run_and_close, name="logforge-dispatcher", daemon=True)
         self._thread.start()
 
     @property
@@ -320,8 +376,16 @@ class _BackgroundDispatcher:
         with self._dropped_lock:
             self._dropped_count += 1
 
-    def enqueue(self, ndjson_line: str, pretty_line: str = "") -> None:
-        item = (ndjson_line, pretty_line or ndjson_line)
+    def _change_waiting(self, delta: int) -> None:
+        # While a call waits for the writer, a busy system must not starve it.
+        with self._priority_lock:
+            self._waiting += delta
+            if self._thread.native_id is not None:
+                _set_thread_priority("normal" if self._waiting else self._config.writer_priority, self._thread.native_id)
+
+    def enqueue(self, record: dict[str, Any], redact: bool) -> None:
+        """Hands a record to the writer thread. Nothing in it may change afterwards."""
+        item = (record, redact)
         try:
             self._queue.put_nowait(item)
         except queue.Full:
@@ -334,6 +398,13 @@ class _BackgroundDispatcher:
                 self._inc_dropped()
 
     def flush(self, timeout: float = 5.0) -> bool:
+        self._change_waiting(1)
+        try:
+            return self._flush(timeout)
+        finally:
+            self._change_waiting(-1)
+
+    def _flush(self, timeout: float) -> bool:
         done = threading.Event()
         sentinel = ("__FLUSH__", done)
         deadline = time.monotonic() + timeout
@@ -349,20 +420,20 @@ class _BackgroundDispatcher:
         return done.wait(timeout=remaining)
 
     def shutdown(self) -> None:
+        self._change_waiting(1)
         self._stop_event.set()
         try:
             self._queue.put_nowait(None)
         except queue.Full:
             pass
-        self._thread.join(timeout=2.0)
-        self._close_file()
-        self._close_tcp()
-        if self._udp_sock is not None:
-            try:
-                self._udp_sock.close()
-            except Exception:
-                pass
-            self._udp_sock = None
+        # The buffer can hold more than two seconds of work: go on while it shrinks, up to 30 seconds.
+        give_up_at = time.monotonic() + 30.0
+        left = self._queue.qsize() + 1
+        self._thread.join(timeout=self._SHUTDOWN_STEP)
+        while self._thread.is_alive() and self._queue.qsize() < left and time.monotonic() < give_up_at:
+            left = self._queue.qsize()
+            self._thread.join(timeout=self._SHUTDOWN_STEP)
+        # A writer that is still busy keeps its file and sockets. It closes them itself when it is done.
 
     def _flush_file(self) -> None:
         if self._file_fh is not None and self._file_dirty:
@@ -392,11 +463,35 @@ class _BackgroundDispatcher:
             self._flush_file()
             item[1].set()
             return True
-        self._dispatch_item(item[0], item[1])
+        try:
+            line, pretty = self._to_text(item[0], item[1])
+        except Exception:
+            # A value that can't be written costs its own record, not the writer thread.
+            self._inc_dropped()
+            return True
+        self._dispatch_item(line, pretty)
         return True
 
+    def _to_text(self, record: dict[str, Any], redact: bool) -> tuple[str, str]:
+        if redact:
+            _redact_record(record, self._config)
+        pretty = _format_pretty_line(record, self._config.console_colorize) if self._config.console_pretty else ""
+        return _dumps_strict_ndjson(record), pretty
+
+    def _run_and_close(self) -> None:
+        try:
+            self._run()
+        finally:
+            self._close_file()
+            self._close_tcp()
+            if self._udp_sock is not None:
+                self._udp_sock.close()
+                self._udp_sock = None
+
     def _run(self) -> None:
-        _set_current_thread_priority(self._config.writer_priority)
+        with self._priority_lock:
+            if not self._waiting:
+                _set_thread_priority(self._config.writer_priority)
         while True:
             try:
                 item = self._queue.get(timeout=self._flush_interval)
@@ -433,7 +528,7 @@ class _BackgroundDispatcher:
                 self._flush_file()
         self._flush_file()
         # Boost priority temporarily on exit so final drain & close are never starved.
-        _set_current_thread_priority("normal")
+        _set_thread_priority("normal")
         while True:
             try:
                 rem = self._queue.get_nowait()
@@ -444,11 +539,10 @@ class _BackgroundDispatcher:
                     self._handle_item(rem)
             finally:
                 self._queue.task_done()
-        self._close_file()
 
     def _dispatch_item(self, line: str, pretty: str) -> None:
         if self._config.console_enabled:
-            print(pretty if self._config.console_pretty else line, flush=True)
+            print(pretty or line, flush=True)
 
         if self._config.file_path:
             self._write_file(line)
@@ -462,8 +556,11 @@ class _BackgroundDispatcher:
             except Exception:
                 pass
 
-        if self._config.http_endpoint:
+        if self._config.http_endpoint and not self._http_pause.is_over():
+            self._enqueue_spool("http", line)
+        elif self._config.http_endpoint:
             sent = False
+            started_at = time.monotonic()
             try:
                 req = urllib.request.Request(
                     self._config.http_endpoint,
@@ -473,8 +570,10 @@ class _BackgroundDispatcher:
                 )
                 with urllib.request.urlopen(req, timeout=5.0) as resp:
                     sent = 200 <= getattr(resp, "status", 200) < 300
-            except Exception:
+            except urllib.error.HTTPError:
                 pass
+            except Exception:
+                self._http_pause.attempt_failed(started_at)
             if sent:
                 self._drain_spool_http()
             else:
@@ -493,10 +592,10 @@ class _BackgroundDispatcher:
             return
         try:
             eff_max_file, eff_retention, eff_max_total = self._effective_file_limits()
-            parent = os.path.dirname(path)
-            if parent:
-                os.makedirs(parent, exist_ok=True)
             if self._file_fh is None:
+                parent = os.path.dirname(path)
+                if parent:
+                    os.makedirs(parent, exist_ok=True)
                 buf_size = max(4096, min(4 * 1024 * 1024, int(self._config.file_buffer_bytes or 65536)))
                 self._file_bytes = os.path.getsize(path) if os.path.exists(path) else 0
                 self._file_fh = open(path, "a", encoding="utf-8", buffering=buf_size)
@@ -660,7 +759,14 @@ class _BackgroundDispatcher:
         for _ in range(2):
             try:
                 if self._tcp_sock is None:
-                    self._tcp_sock = socket.create_connection(target, timeout=3.0)
+                    if not self._tcp_pause.is_over():
+                        break
+                    started_at = time.monotonic()
+                    try:
+                        self._tcp_sock = socket.create_connection(target, timeout=3.0)
+                    except Exception:
+                        self._tcp_pause.attempt_failed(started_at)
+                        raise
                 self._tcp_sock.sendall(payload)
                 self._drain_spool_tcp()
                 return
@@ -1144,7 +1250,7 @@ class Log:
         spool_dir: Optional[str] = None,
         max_spool_bytes: int = 16 * 1024 * 1024,
         flush_on_exit: bool = True,
-        queue_capacity: int = 65536,
+        queue_capacity: int = 1_048_576,
         file_buffer_bytes: int = 64 * 1024,
         flush_interval_ms: int = 250,
         writer_priority: str = "low",
@@ -1289,12 +1395,11 @@ class Log:
             cls._bt_buffer.clear()
             sinks = list(cls._sinks)
             disp = cls._dispatcher
-            cfg = cls._config
         if not buffered:
             return 0
         for rec in buffered:
             rec.setdefault("properties", {})["Backtrace"] = True
-            cls._deliver(rec, sinks, disp, cfg)
+            cls._deliver(rec, sinks, disp)
         return len(buffered)
 
     @classmethod
@@ -1629,7 +1734,7 @@ class Log:
         record: dict[str, Any],
         sinks: list[_SinkEntry],
         disp: Optional[_BackgroundDispatcher],
-        cfg: LogConfig,
+        redact: bool = False,
     ) -> None:
         lvl_ord = LEVEL_ORDER.get(str(record.get("level", "Info")), 2)
         for entry in sinks:
@@ -1647,8 +1752,12 @@ class Log:
                 pass
 
         if disp is not None:
-            pretty = _format_pretty_line(record, cfg.console_colorize) if cfg.console_pretty else ""
-            disp.enqueue(_dumps_strict_ndjson(record), pretty)
+            # The writer thread makes the text, so nothing the caller can still change may reach it.
+            try:
+                frozen = _freeze(record)
+            except (ValueError, RecursionError):
+                frozen = _sanitize_json_value(record)
+            disp.enqueue(frozen, redact)
 
     @classmethod
     def _emit(
@@ -1738,14 +1847,10 @@ class Log:
             except Exception:
                 pass
 
-        if cfg.redact_enabled and cfg.redact_keys:
-            rset = {k.lower() for k in cfg.redact_keys}
-            record["properties"] = _redact_obj(
-                record.get("properties") or {},
-                rset,
-                mode=cfg.redact_mode,
-                hmac_key=cfg.redact_hmac_key,
-            )
+        # Sinks and the backtrace buffer get the finished record in this thread; else the writer redacts too.
+        in_caller = bool(sinks) or cls._bt_capacity > 0
+        if in_caller:
+            _redact_record(record, cfg)
 
         if should_buffer:
             with cls._lock:
@@ -1758,10 +1863,10 @@ class Log:
                 bt_dump_records = list(cls._bt_buffer)
                 cls._bt_buffer.clear()
 
-        cls._deliver(record, sinks, disp, cfg)
+        cls._deliver(record, sinks, disp, redact=not in_caller)
         for bt in bt_dump_records:
             bt.setdefault("properties", {})["Backtrace"] = True
-            cls._deliver(bt, sinks, disp, cfg)
+            cls._deliver(bt, sinks, disp)
 
 
 class LogForgeHandler(logging.Handler):

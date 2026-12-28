@@ -548,6 +548,84 @@ class PythonLogForgeTests(unittest.TestCase):
                 content = fh.read()
             self.assertIn("py-circ-059", content)
 
+    def test_writer_thread_makes_the_text_from_the_values_of_the_call(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "writer.ndjson")
+            Log.clear_sinks()
+            Log.configure(file_path=path, max_file_bytes=1 << 30, run_id="first")
+            nested = {"list": [1, 2], "password": "abc"}
+            cyclic: list = [1]
+            cyclic.append(cyclic)
+            Log.info("before", Nested=nested, token="abc", Nan=float("nan"), Where=self)
+            Log.info("cyclic", Cyclic=cyclic)
+            nested["list"].append(3)
+            Log.set_run_id("second")
+            Log.info("after")
+            self.assertTrue(Log.flush(5.0))
+            with open(path, "r", encoding="utf-8") as fh:
+                rows = [json.loads(line) for line in fh]
+            self.assertEqual(["before", "cyclic", "after"], [r["message"] for r in rows])
+            self.assertEqual({"list": [1, 2], "password": "[REDACTED]"}, rows[0]["properties"]["Nested"])
+            self.assertEqual("[REDACTED]", rows[0]["properties"]["token"])
+            self.assertIsNone(rows[0]["properties"]["Nan"])
+            self.assertEqual(str(self), rows[0]["properties"]["Where"])
+            self.assertEqual(["first", "first", "second"], [r["runId"] for r in rows])
+
+            # Shutdown writes everything that waits, in order, also when it takes longer than two seconds.
+            for i in range(100_000):
+                Log.info("many", I=i)
+            Log.shutdown()
+            with open(path, "r", encoding="utf-8") as fh:
+                numbers = [json.loads(line)["properties"]["I"] for line in list(fh)[3:]]
+            self.assertEqual(list(range(100_000)), numbers)
+
+    def test_shutdown_leaves_the_file_to_a_writer_that_is_still_busy(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "busy.ndjson")
+            Log.clear_sinks()
+            Log.configure(file_path=path)
+            Log.info("first")
+            self.assertTrue(Log.flush(5.0))
+            writer = Log._dispatcher
+            file, to_text, go_on = writer._file_fh, writer._to_text, threading.Event()
+            writer._to_text = lambda *item: (go_on.wait(30), to_text(*item))[1]
+            writer._SHUTDOWN_STEP = 0.05
+            for i in range(10):
+                Log.info("late", I=i)
+            Log.shutdown()
+            self.assertTrue(writer._thread.is_alive())
+            self.assertIs(file, writer._file_fh)
+            self.assertFalse(file.closed)
+            go_on.set()
+            writer._thread.join(30)
+            self.assertTrue(file.closed)
+            with open(path, "r", encoding="utf-8") as fh:
+                self.assertEqual(["first"] + ["late"] * 10, [json.loads(line)["message"] for line in fh])
+
+    def test_shutdown_is_quick_when_the_viewer_is_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, socket.socket() as viewer:
+            # With its short queue full, connecting takes long: two seconds on Windows, no end on Linux.
+            viewer.bind(("127.0.0.1", 0))
+            viewer.listen(1)
+            waiting = [socket.socket() for _ in range(4)]
+            for client in waiting:
+                client.setblocking(False)
+                client.connect_ex(viewer.getsockname())
+            time.sleep(0.2)
+            path = os.path.join(tmp, "app.ndjson")
+            Log.clear_sinks()
+            Log.configure(file_path=path, tcp_endpoint=f"127.0.0.1:{viewer.getsockname()[1]}", spool_dir=os.path.join(tmp, "spool"))
+            for i in range(50):
+                Log.info("many", I=i)
+            started = time.monotonic()
+            Log.shutdown()
+            self.assertLess(time.monotonic() - started, 8.0)
+            for client in waiting:
+                client.close()
+            for file in (path, os.path.join(tmp, "spool", "logforge-spool-tcp.ndjson")):
+                with open(file, "r", encoding="utf-8") as fh:
+                    self.assertEqual(list(range(50)), [json.loads(line)["properties"]["I"] for line in fh])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -89,7 +89,10 @@ public static class Program
             ("V2_ExtendedTransports_LanDiscovery_Ipc_TlsTcp_Serial", TestV2ExtendedTransportsAsync),
             ("V3_FlightRecorder_Columnar_AnomalySimilarity_Shm_Replay_Mcp", TestV3EnginesAsync),
             ("SliceB_RawLfcol_WalHashChain_GlobTailer_ArchiveImport_SpoolZip", TestSliceBRollingHashChainArchiveAndSpoolAsync),
-            ("CircularLogs_LowPriorityBufferedWriter_And_AsyncWal", TestCircularAndLowPriorityWriterAsync)
+            ("CircularLogs_LowPriorityBufferedWriter_And_AsyncWal", TestCircularAndLowPriorityWriterAsync),
+            ("StaticLogger_WriterThreadMakesTheText_FromTheValuesOfTheCall", TestWriterThreadMakesTheTextAsync),
+            ("StaticLogger_ShutdownWritesTheFile_WhenTheViewerDoesNotAnswer", TestShutdownWithSilentViewerAsync),
+            ("StaticLogger_ShutdownIsQuick_WhenTheViewerIsMissing", TestShutdownWithMissingViewerAsync)
         };
 
         int failed = 0;
@@ -691,6 +694,17 @@ public static class Program
                 }
             }
             Assert(foundLine is not null, "SSE did not push live event.");
+
+            // What is there and what comes must join without a gap, even if it comes while the first is being read.
+            long start = forge.Store.LatestSequenceId;
+            for (int i = 0; i < 3; i++) forge.Store.Append(new LogEvent { Message = $"join-{i}" });
+            using var joinCts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+            await using var joined = forge.Store.Subscribe(afterSequenceId: start + 1, cancellationToken: joinCts.Token).GetAsyncEnumerator();
+            for (int i = 1; i < 5; i++)
+            {
+                Assert(await joined.MoveNextAsync() && joined.Current.Message == $"join-{i}", $"Event {i} is missing from the subscription.");
+                if (i < 3) forge.Store.Append(new LogEvent { Message = $"join-{i + 2}" });
+            }
         }
         finally
         {
@@ -2083,6 +2097,164 @@ public static class Program
             Log.ClearSinks();
             Log.Shutdown();
             try { Directory.Delete(tempDir, true); } catch { }
+        }
+    }
+
+    private static Task TestWriterThreadMakesTheTextAsync()
+    {
+        var path = Path.Combine(Path.GetTempPath(), $"lf-writer-{Guid.NewGuid():N}.ndjson");
+        try
+        {
+            Log.ClearSinks();
+            Log.Configure(c => { c.FilePath = path; c.MaxFileBytes = 1L << 30; c.RunId = "first"; });
+
+            var list = new List<int> { 1, 2 };
+            var array = new[] { 1.5, 2.5 };
+            var scoped = new List<string> { "a" };
+            var probe = new ThreadProbe();
+            Log.SetGlobalProperty("Build", 7);
+            Log.Info("before", ("List", (object)list), ("Array", (object)array), ("token", "abc"), ("Nan", double.NaN), ("Probe", (object)probe));
+            using (Log.Scope(("Scoped", (object)scoped)))
+                Log.Info("scoped", ("Scoped2", 1));
+
+            // None of this may reach the records above.
+            list.Add(3);
+            array[0] = 9;
+            scoped[0] = "b";
+            Log.SetGlobalProperty("Build", 8);
+            Log.SetRunId("second");
+            Log.Info("after");
+            Log.SetGlobalProperty("Build", null);
+            Log.Flush(TimeSpan.FromSeconds(5));
+
+            var lines = ReadShared(path).Select(x => JsonDocument.Parse(x).RootElement).ToArray();
+            Assert(lines.Length == 3, $"Expected 3 records, got {lines.Length}.");
+            var p = lines[0].GetProperty("properties");
+            Assert(p.GetProperty("List").GetRawText() == "[1,2]", "A list changed after the call reached the log.");
+            Assert(p.GetProperty("Array").GetRawText() == "[1.5,2.5]", "An array changed after the call reached the log.");
+            Assert(p.GetProperty("token").GetString() == "[REDACTED]", "The writer thread must redact.");
+            Assert(p.GetProperty("Nan").ValueKind == JsonValueKind.Null, "NaN must become null.");
+            Assert(p.GetProperty("Build").GetInt32() == 7 && lines[0].GetProperty("runId").GetString() == "first",
+                "A record must keep the settings of the moment it was logged.");
+            Assert(lines[1].GetProperty("properties").GetProperty("Scoped").GetRawText() == "[\"a\"]", "A scope value changed after the call.");
+            Assert(lines[2].GetProperty("properties").GetProperty("Build").GetInt32() == 8 && lines[2].GetProperty("runId").GetString() == "second",
+                "New settings must apply to the next record.");
+            Assert(lines.All(x => x.GetProperty("threadId").GetInt32() == Environment.CurrentManagedThreadId), "Records must name the caller's thread.");
+            Assert(probe.FormattedOn == Log.GetWriterThreadInfo().ThreadId, "Text must be made on the writer thread itself.");
+
+            // Shutdown writes everything that waits, in order.
+            const int Many = 200_000;
+            for (int i = 0; i < Many; i++) Log.Info("many", ("I", i));
+            Log.Shutdown();
+            int next = 0;
+            foreach (var line in File.ReadLines(path).Skip(3))
+                Assert(line.Contains($"\"I\":{next++}}}"), $"Record {next - 1} is missing or out of order.");
+            Assert(next == Many, $"Expected {Many} records, got {next}.");
+        }
+        finally
+        {
+            Log.SetGlobalProperty("Build", null);
+            Log.Shutdown();
+            foreach (var f in Directory.GetFiles(Path.GetTempPath(), Path.GetFileName(path) + "*"))
+                File.Delete(f);
+        }
+        return Task.CompletedTask;
+    }
+
+    private static Task TestShutdownWithSilentViewerAsync()
+    {
+        var folder = Directory.CreateTempSubdirectory("lf-silent-").FullName;
+        // Accepts connections and never reads from them.
+        var viewer = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        viewer.Start();
+        try
+        {
+            const int Many = 500;
+            var path = Path.Combine(folder, "app.ndjson");
+            Log.ClearSinks();
+            Log.Configure(c =>
+            {
+                c.FilePath = path;
+                c.TcpEndpoint = $"127.0.0.1:{((System.Net.IPEndPoint)viewer.LocalEndpoint).Port}";
+                c.SpoolDirectory = Path.Combine(folder, "spool");
+                c.MaxFileBytes = c.MaxSpoolBytes = 1L << 30;
+            });
+            string filler = new('x', 100_000);
+            for (int i = 0; i < Many; i++) Log.Info("many", ("I", i), ("Filler", filler));
+            Log.Shutdown();
+
+            int next = 0;
+            foreach (var line in File.ReadLines(path))
+                Assert(line.Contains($"\"I\":{next++},"), $"Record {next - 1} is missing or out of order.");
+            Assert(next == Many, $"Expected {Many} records, got {next}.");
+            Assert(File.ReadLines(Path.Combine(folder, "spool", "logforge-spool-tcp.ndjson")).Last().Contains($"\"I\":{Many - 1},"),
+                "What the viewer didn't take belongs into the spool.");
+        }
+        finally
+        {
+            Log.Shutdown();
+            viewer.Stop();
+            Directory.Delete(folder, true);
+        }
+        return Task.CompletedTask;
+    }
+
+    private static Task TestShutdownWithMissingViewerAsync()
+    {
+        var folder = Directory.CreateTempSubdirectory("lf-missing-").FullName;
+        // With its short queue full, connecting takes long: two seconds on Windows, no end on Linux.
+        using var viewer = new System.Net.Sockets.Socket(System.Net.Sockets.SocketType.Stream, System.Net.Sockets.ProtocolType.Tcp);
+        viewer.Bind(new System.Net.IPEndPoint(System.Net.IPAddress.Loopback, 0));
+        viewer.Listen(1);
+        var waiting = Enumerable.Range(0, 4).Select(_ => new System.Net.Sockets.TcpClient()).ToArray();
+        try
+        {
+            int port = ((System.Net.IPEndPoint)viewer.LocalEndPoint!).Port;
+            foreach (var client in waiting)
+                _ = client.ConnectAsync("127.0.0.1", port).ContinueWith(t => t.Exception, TaskScheduler.Default);
+            Thread.Sleep(200);
+
+            var path = Path.Combine(folder, "app.ndjson");
+            Log.ClearSinks();
+            Log.Configure(c =>
+            {
+                c.FilePath = path;
+                c.TcpEndpoint = $"127.0.0.1:{port}";
+                c.SpoolDirectory = Path.Combine(folder, "spool");
+            });
+            for (int i = 0; i < 50; i++) Log.Info("many", ("I", i));
+            var watch = Stopwatch.StartNew();
+            Log.Shutdown();
+            Assert(watch.Elapsed < TimeSpan.FromSeconds(8), $"The shutdown took {watch.Elapsed.TotalSeconds:F1} s.");
+            foreach (var file in new[] { path, Path.Combine(folder, "spool", "logforge-spool-tcp.ndjson") })
+                Assert(File.ReadLines(file).Select((line, i) => line.Contains($"\"I\":{i}}}")).Count(x => x) == 50, $"{file} must have all 50 records in order.");
+        }
+        finally
+        {
+            Log.Shutdown();
+            foreach (var client in waiting) client.Dispose();
+            Directory.Delete(folder, true);
+        }
+        return Task.CompletedTask;
+    }
+
+    private static string[] ReadShared(string path)
+    {
+        using var reader = new StreamReader(new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete));
+        return reader.ReadToEnd().Split('\n', StringSplitOptions.RemoveEmptyEntries);
+    }
+
+    /// <summary>A value that remembers which thread turned it into text.</summary>
+    private sealed class ThreadProbe : IUtf8SpanFormattable
+    {
+        public int FormattedOn;
+
+        public bool TryFormat(Span<byte> destination, out int written, ReadOnlySpan<char> format, IFormatProvider? provider)
+        {
+            FormattedOn = Environment.CurrentManagedThreadId;
+            written = 1;
+            destination[0] = (byte)'x';
+            return true;
         }
     }
 
