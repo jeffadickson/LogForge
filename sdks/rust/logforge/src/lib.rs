@@ -1,18 +1,20 @@
-//! Zero-dependency static-only structured logger SDK for LogForge.
+//! Static-only structured logger for LogForge: a safe Rust layer over LogForge's C++ library.
 //! Emits canonical NDJSON over Console, rotating File, TCP, UDP, or HTTP POST /api/ingest.
+//!
+//! A logging call hands its data to the library's queue. The library's own low-priority thread does the rest:
+//! redaction, JSON, files and connections. build.rs explains where the library comes from.
 
-use std::cell::RefCell;
-use std::collections::{BTreeMap, HashSet, VecDeque};
+mod ffi;
+
+use std::any::Any;
+use std::cell::Cell;
+use std::collections::BTreeMap;
+use std::ffi::c_void;
 use std::fmt::Debug;
-use std::fs::{self, File, OpenOptions};
-use std::io::{BufWriter, Write};
-use std::net::{TcpStream, ToSocketAddrs, UdpSocket};
-use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, SyncSender};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::thread::{self, JoinHandle};
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicI32, AtomicPtr, AtomicU64, Ordering};
+use std::sync::{Arc, Once};
+use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -28,6 +30,18 @@ pub enum LogLevel {
 }
 
 impl LogLevel {
+    fn from_number(level: i32) -> Self {
+        match level {
+            0 => LogLevel::Trace,
+            1 => LogLevel::Debug,
+            2 => LogLevel::Info,
+            3 => LogLevel::Warn,
+            4 => LogLevel::Error,
+            5 => LogLevel::Fatal,
+            _ => LogLevel::Off,
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             LogLevel::Trace => "Trace",
@@ -168,75 +182,21 @@ impl WriterPriority {
     }
 }
 
-#[cfg(windows)]
-extern "system" {
-    fn GetCurrentThread() -> *mut std::ffi::c_void;
-    fn SetThreadPriority(h_thread: *mut std::ffi::c_void, n_priority: i32) -> i32;
+/// What happens to a record when the queue is full because the writer can't keep up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WhenFull {
+    /// The oldest waiting record is lost and counted in `Log::dropped_count()`; logging never waits.
+    #[default]
+    DropOldest,
+    /// The call waits until the writer has made room; nothing is lost.
+    Wait,
 }
-
-#[cfg(windows)]
-fn windows_priority(priority: WriterPriority) -> i32 {
-    match priority {
-        WriterPriority::Lowest => -2,      // THREAD_PRIORITY_LOWEST
-        WriterPriority::BelowNormal => -1, // THREAD_PRIORITY_BELOW_NORMAL
-        WriterPriority::Normal => 0,       // THREAD_PRIORITY_NORMAL
-    }
-}
-
-/// Changes the priority of another thread. Only Windows lets an ordinary user raise it again.
-#[cfg(windows)]
-fn set_thread_priority(handle: Option<&JoinHandle<()>>, priority: WriterPriority) {
-    use std::os::windows::io::AsRawHandle;
-    if let Some(h) = handle {
-        unsafe {
-            let _ = SetThreadPriority(h.as_raw_handle() as *mut std::ffi::c_void, windows_priority(priority));
-        }
-    }
-}
-
-#[cfg(not(windows))]
-fn set_thread_priority(_handle: Option<&JoinHandle<()>>, _priority: WriterPriority) {}
-
-#[cfg(windows)]
-fn set_current_thread_priority(priority: WriterPriority) {
-    unsafe {
-        let _ = SetThreadPriority(GetCurrentThread(), windows_priority(priority));
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn set_current_thread_priority(priority: WriterPriority) {
-    let nice = match priority {
-        WriterPriority::Lowest => 15,
-        WriterPriority::BelowNormal => 10,
-        WriterPriority::Normal => 0,
-    };
-    extern "C" {
-        fn syscall(number: std::ffi::c_long, ...) -> std::ffi::c_long;
-        fn setpriority(which: i32, who: u32, prio: i32) -> i32;
-    }
-    #[cfg(target_arch = "x86_64")]
-    const SYS_GETTID: std::ffi::c_long = 186;
-    #[cfg(target_arch = "aarch64")]
-    const SYS_GETTID: std::ffi::c_long = 178;
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    unsafe {
-        let tid = syscall(SYS_GETTID);
-        if tid > 0 {
-            let _ = setpriority(0 /* PRIO_PROCESS */, tid as u32, nice);
-        }
-    }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    let _ = nice;
-}
-
-#[cfg(all(unix, not(target_os = "linux")))]
-fn set_current_thread_priority(_priority: WriterPriority) {}
 
 #[derive(Debug, Clone)]
 pub struct LogConfig {
     pub enabled: bool,
     pub application: String,
+    /// Empty: this computer's name.
     pub machine: String,
     pub run_id: Option<String>,
     pub minimum_level: LogLevel,
@@ -258,6 +218,9 @@ pub struct LogConfig {
     pub udp_endpoint: Option<String>,
     pub http_endpoint: Option<String>,
     pub queue_capacity: usize,
+    /// A second limit for the queue, in bytes. By default only `queue_capacity` counts.
+    pub queue_max_bytes: u64,
+    pub when_full: WhenFull,
     pub file_buffer_bytes: usize,
     pub flush_interval_ms: u64,
     pub writer_priority: WriterPriority,
@@ -275,7 +238,7 @@ impl Default for LogConfig {
         Self {
             enabled: true,
             application: "rust-app".to_string(),
-            machine: default_hostname(),
+            machine: String::new(),
             run_id: None,
             minimum_level: LogLevel::Trace,
             console_enabled: false,
@@ -296,6 +259,8 @@ impl Default for LogConfig {
             udp_endpoint: None,
             http_endpoint: None,
             queue_capacity: 1_048_576,
+            queue_max_bytes: u64::MAX,
+            when_full: WhenFull::DropOldest,
             file_buffer_bytes: 64 * 1024,
             flush_interval_ms: 250,
             writer_priority: WriterPriority::Lowest,
@@ -316,809 +281,222 @@ impl Default for LogConfig {
     }
 }
 
-type SinkFn = Arc<dyn Fn(&LogRecord) + Send + Sync>;
 type SinkFilterFn = Arc<dyn Fn(&LogRecord) -> bool + Send + Sync>;
-type PatcherFn = Arc<dyn Fn(&mut LogRecord) + Send + Sync>;
 
-#[derive(Clone)]
-struct SinkEntry {
-    id: u64,
-    min_level: LogLevel,
+struct Sink {
     filter: Option<SinkFilterFn>,
-    callback: SinkFn,
+    callback: Box<dyn Fn(&LogRecord) + Send + Sync>,
 }
 
-/// How long the worker collects records after the first one.
-const COLLECT: Duration = Duration::from_millis(10);
+struct Patcher(Box<dyn Fn(&mut LogRecord) + Send + Sync>);
 
-struct PendingRecord {
-    logged_at: SystemTime,
-    level: LogLevel,
-    logger: Option<String>,
-    message: String,
-    exception: Option<String>,
-    run_id: Option<String>,
-    stage: Option<String>,
-    elapsed_ms: Option<f64>,
-    artifacts: Vec<LogArtifact>,
-    globals: Arc<BTreeMap<String, LogValue>>,
-    fields: Vec<(String, LogValue)>,
+/// Fields as C takes them. They point into the Rust ones.
+struct CFields<'a> {
+    fields: Vec<ffi::Field<'a>>,
+    // Boxed, because the fields point to them
+    _quantities: Vec<Box<ffi::Quantity<'a>>>,
 }
 
-impl PendingRecord {
-    /// Joins the properties and resolves run and stage. Runs in the worker or in the caller.
-    fn complete(self, cfg: &LogConfig) -> LogRecord {
-        let mut props = (*self.globals).clone();
-        props.extend(self.fields);
-        let run_id = match props.get("RunId").or_else(|| props.get("runId")) {
-            Some(LogValue::Text(s)) => Some(s.clone()),
-            _ => self.run_id,
-        };
-        let stage = self.stage.or_else(|| match props.get("Stage").or_else(|| props.get("stage")) {
-            Some(LogValue::Text(s)) => Some(s.clone()),
-            _ => None,
-        });
-        LogRecord {
-            timestamp_utc: iso_utc(self.logged_at),
-            level: self.level,
-            logger: self.logger.unwrap_or_else(|| cfg.application.clone()),
-            message: self.message,
-            exception: self.exception,
-            run_id,
-            machine: cfg.machine.clone(),
-            application: cfg.application.clone(),
-            process_id: std::process::id(),
-            thread_id: String::new(),
-            stage,
-            elapsed_ms: self.elapsed_ms,
-            properties: props,
-            artifacts: self.artifacts,
+impl<'a> CFields<'a> {
+    fn new<K: AsRef<str> + 'a>(source: impl ExactSizeIterator<Item = (&'a K, &'a LogValue)>) -> Self {
+        let mut fields = Vec::with_capacity(source.len());
+        let mut quantities = Vec::new();
+        for (key, value) in source {
+            let (kind, value) = match value {
+                LogValue::Null => (ffi::NULL, ffi::Value { i: 0 }),
+                LogValue::Bool(b) => (ffi::BOOL, ffi::Value { i: *b as i64 }),
+                LogValue::Int(i) => (ffi::INT, ffi::Value { i: *i }),
+                LogValue::Float(f) => (ffi::FLOAT, ffi::Value { f: *f }),
+                LogValue::Text(s) => (ffi::TEXT, ffi::Value { text: ffi::Text::new(s) }),
+                LogValue::Quantity { kind, si_value, display_unit, standard_uncertainty } => {
+                    let quantity = Box::new(ffi::Quantity {
+                        kind: ffi::Text::new(kind),
+                        display_unit: ffi::Text::optional(display_unit.as_deref()),
+                        si_value: *si_value,
+                        standard_uncertainty: standard_uncertainty.unwrap_or(0.0),
+                        has_uncertainty: standard_uncertainty.is_some() as i32,
+                    });
+                    let value = ffi::Value { quantity: &*quantity };
+                    quantities.push(quantity);
+                    (ffi::QUANTITY, value)
+                }
+            };
+            fields.push(ffi::Field { key: ffi::Text::new(key.as_ref()), kind, value });
         }
+        Self { fields, _quantities: quantities }
     }
 }
 
-enum WorkerMsg {
-    /// What a call leaves for the worker, which completes it and turns it into text.
-    Pending(Box<PendingRecord>),
-    /// A record that a sink, a patcher or the backtrace buffer needed complete in the caller.
-    Record(Box<LogRecord>),
-    Flush(SyncSender<()>),
-    Shutdown,
+fn c_artifacts(artifacts: &[LogArtifact]) -> Vec<ffi::Artifact<'_>> {
+    artifacts
+        .iter()
+        .map(|a| ffi::Artifact {
+            kind: ffi::Text::new(&a.kind),
+            path: ffi::Text::new(&a.path),
+            label: ffi::Text::optional(a.label.as_deref()),
+            mime_type: ffi::Text::optional(a.mime_type.as_deref()),
+        })
+        .collect()
 }
 
-impl WorkerMsg {
-    fn level(&self) -> Option<LogLevel> {
-        match self {
-            WorkerMsg::Pending(p) => Some(p.level),
-            WorkerMsg::Record(r) => Some(r.level),
-            _ => None,
-        }
+fn with_c_record<R>(r: &LogRecord, f: impl FnOnce(&ffi::Record) -> R) -> R {
+    let fields = CFields::new(r.properties.iter());
+    let artifacts = c_artifacts(&r.artifacts);
+    f(&ffi::Record {
+        level: r.level as i32,
+        has_elapsed: r.elapsed_ms.is_some() as i32,
+        process_id: r.process_id as i64,
+        elapsed_ms: r.elapsed_ms.unwrap_or(0.0),
+        timestamp_utc: ffi::Text::new(&r.timestamp_utc),
+        logger: ffi::Text::new(&r.logger),
+        message: ffi::Text::new(&r.message),
+        exception: ffi::Text::optional(r.exception.as_deref()),
+        run_id: ffi::Text::optional(r.run_id.as_deref()),
+        machine: ffi::Text::new(&r.machine),
+        application: ffi::Text::new(&r.application),
+        stage: ffi::Text::optional(r.stage.as_deref()),
+        fields: fields.fields.as_ptr(),
+        field_count: fields.fields.len(),
+        artifacts: artifacts.as_ptr(),
+        artifact_count: artifacts.len(),
+    })
+}
+
+unsafe fn c_slice<'a, T>(data: *const T, count: usize) -> &'a [T] {
+    if count == 0 {
+        &[]
+    } else {
+        std::slice::from_raw_parts(data, count)
     }
 }
 
-struct Dispatcher {
-    tx: mpsc::Sender<WorkerMsg>,
-    handle: Option<JoinHandle<()>>,
-    capacity: usize,
-    queued: Arc<AtomicUsize>,
-    waiting: Arc<AtomicUsize>,
-    priority: WriterPriority,
-    dropped_count: Arc<AtomicU64>,
-    shutdown_flag: Arc<AtomicBool>,
+unsafe fn value_from_c(field: &ffi::Field) -> LogValue {
+    match field.kind {
+        ffi::BOOL => LogValue::Bool(field.value.i != 0),
+        ffi::INT => LogValue::Int(field.value.i),
+        ffi::FLOAT => LogValue::Float(field.value.f),
+        ffi::TEXT => LogValue::Text(field.value.text.to_owned().unwrap_or_default()),
+        ffi::QUANTITY => {
+            let q = &*field.value.quantity;
+            LogValue::Quantity {
+                kind: q.kind.to_owned().unwrap_or_default(),
+                si_value: q.si_value,
+                display_unit: q.display_unit.to_owned(),
+                standard_uncertainty: (q.has_uncertainty != 0).then_some(q.standard_uncertainty),
+            }
+        }
+        _ => LogValue::Null,
+    }
 }
 
-impl Dispatcher {
-    fn start(cfg: LogConfig) -> Self {
-        // Counts its records itself, because a bounded channel takes the memory for all of them at once.
-        let (tx, rx) = mpsc::channel::<WorkerMsg>();
-        let capacity = cfg.queue_capacity.max(64);
-        let priority = cfg.writer_priority;
-        let queued = Arc::new(AtomicUsize::new(0));
-        let queued_bg = Arc::clone(&queued);
-        let waiting = Arc::new(AtomicUsize::new(0));
-        let waiting_bg = Arc::clone(&waiting);
-        let dropped_count = Arc::new(AtomicU64::new(0));
-        let shutdown_flag = Arc::new(AtomicBool::new(false));
-        let stop_bg = Arc::clone(&shutdown_flag);
-        let flush_interval = Duration::from_millis(cfg.flush_interval_ms.max(10));
-        let handle = thread::Builder::new()
-            .name("logforge-rust-dispatcher".to_string())
-            .spawn(move || {
-                set_current_thread_priority(cfg.writer_priority);
-                if waiting_bg.load(Ordering::SeqCst) > 0 {
-                    set_current_thread_priority(WriterPriority::Normal);
-                }
-                let mut network = Network::default();
-                let mut file_writer: Option<BufWriter<File>> = None;
-                let mut file_dirty = false;
-                let mut last_flush = Instant::now();
-                let mut current_file_bytes: u64 = cfg
-                    .file_path
-                    .as_deref()
-                    .and_then(|p| fs::metadata(p).ok().map(|m| m.len()))
-                    .unwrap_or(0);
-                let mut last_bucket: u64 = roll_bucket(unix_epoch_secs(), cfg.roll_interval);
-                let mut rotate_seq: u64 = 0;
-                let udp_socket = cfg
-                    .udp_endpoint
-                    .as_ref()
-                    .and_then(|_| UdpSocket::bind("0.0.0.0:0").ok());
-
-                let handle_one = |msg: WorkerMsg,
-                                  network: &mut Network,
-                                  file_writer: &mut Option<BufWriter<File>>,
-                                  file_dirty: &mut bool,
-                                  last_flush: &mut Instant,
-                                  current_file_bytes: &mut u64,
-                                  last_bucket: &mut u64,
-                                  rotate_seq: &mut u64|
-                 -> bool {
-                    match msg {
-                        msg @ (WorkerMsg::Pending(_) | WorkerMsg::Record(_)) => {
-                            queued_bg.fetch_sub(1, Ordering::Relaxed);
-                            let record = match msg {
-                                WorkerMsg::Pending(p) => {
-                                    let mut record = p.complete(&cfg);
-                                    redact_record(&mut record, &cfg);
-                                    record
-                                }
-                                WorkerMsg::Record(record) => *record,
-                                _ => unreachable!(),
-                            };
-                            let json = serialize_record(&record);
-                            let pretty = cfg.console_pretty.then(|| format_pretty_record(&record, cfg.console_colorize));
-                            dispatch_line(
-                                &cfg,
-                                &json,
-                                pretty.as_deref(),
-                                network,
-                                file_writer,
-                                current_file_bytes,
-                                last_bucket,
-                                udp_socket.as_ref(),
-                                rotate_seq,
-                            );
-                            *file_dirty = true;
-                            true
-                        }
-                        WorkerMsg::Flush(ack) => {
-                            if let Some(ref mut w) = file_writer {
-                                let _ = w.flush();
-                            }
-                            *file_dirty = false;
-                            *last_flush = Instant::now();
-                            if let Some(ref mut s) = network.tcp_stream {
-                                let _ = s.flush();
-                            }
-                            let _ = ack.send(());
-                            true
-                        }
-                        WorkerMsg::Shutdown => false,
-                    }
-                };
-
-                'outer: loop {
-                    // Collect what follows a first record, so that a burst doesn't wake this thread for each one.
-                    let next = match rx.try_recv() {
-                        Ok(msg) => Ok(msg),
-                        Err(_) => rx.recv_timeout(flush_interval).inspect(|msg| {
-                            if msg.level().is_some_and(|level| level < LogLevel::Error) {
-                                thread::park_timeout(COLLECT);
-                            }
-                        }),
-                    };
-                    match next {
-                        Ok(msg) => {
-                            if !handle_one(
-                                msg,
-                                &mut network,
-                                &mut file_writer,
-                                &mut file_dirty,
-                                &mut last_flush,
-                                &mut current_file_bytes,
-                                &mut last_bucket,
-                                &mut rotate_seq,
-                            ) {
-                                break 'outer;
-                            }
-                            // Batch-drain queued messages before flushing buffered I/O
-                            for _ in 0..1024 {
-                                match rx.try_recv() {
-                                    Ok(next) => {
-                                        if !handle_one(
-                                            next,
-                                            &mut network,
-                                            &mut file_writer,
-                                            &mut file_dirty,
-                                            &mut last_flush,
-                                            &mut current_file_bytes,
-                                            &mut last_bucket,
-                                            &mut rotate_seq,
-                                        ) {
-                                            break 'outer;
-                                        }
-                                        if last_flush.elapsed() >= flush_interval {
-                                            break;
-                                        }
-                                    }
-                                    Err(_) => break,
-                                }
-                            }
-                            if file_dirty && (last_flush.elapsed() >= flush_interval) {
-                                if let Some(ref mut w) = file_writer {
-                                    let _ = w.flush();
-                                }
-                                file_dirty = false;
-                                last_flush = Instant::now();
-                            }
-                        }
-                        Err(mpsc::RecvTimeoutError::Timeout) => {
-                            if stop_bg.load(Ordering::Acquire) {
-                                break 'outer;
-                            }
-                            if file_dirty {
-                                if let Some(ref mut w) = file_writer {
-                                    let _ = w.flush();
-                                }
-                                file_dirty = false;
-                                last_flush = Instant::now();
-                            }
-                        }
-                        Err(mpsc::RecvTimeoutError::Disconnected) => break 'outer,
-                    }
-                    if stop_bg.load(Ordering::Acquire) {
-                        break 'outer;
-                    }
-                }
-                // Boost priority temporarily on shutdown so final drain & close are never starved.
-                set_current_thread_priority(WriterPriority::Normal);
-                while let Ok(rem) = rx.try_recv() {
-                    if !handle_one(
-                        rem,
-                        &mut network,
-                        &mut file_writer,
-                        &mut file_dirty,
-                        &mut last_flush,
-                        &mut current_file_bytes,
-                        &mut last_bucket,
-                        &mut rotate_seq,
-                    ) {
-                        continue;
-                    }
-                }
-                if let Some(ref mut w) = file_writer {
-                    let _ = w.flush();
-                }
-                drop(file_writer);
-                if let Some(ref mut s) = network.tcp_stream {
-                    let _ = s.flush();
-                }
-                drop(network);
+unsafe fn record_from_c(r: &ffi::Record) -> LogRecord {
+    LogRecord {
+        timestamp_utc: r.timestamp_utc.to_owned().unwrap_or_default(),
+        level: LogLevel::from_number(r.level),
+        logger: r.logger.to_owned().unwrap_or_default(),
+        message: r.message.to_owned().unwrap_or_default(),
+        exception: r.exception.to_owned(),
+        run_id: r.run_id.to_owned(),
+        machine: r.machine.to_owned().unwrap_or_default(),
+        application: r.application.to_owned().unwrap_or_default(),
+        process_id: r.process_id as u32,
+        thread_id: format!("{:?}", thread::current().id()),
+        stage: r.stage.to_owned(),
+        elapsed_ms: (r.has_elapsed != 0).then_some(r.elapsed_ms),
+        properties: c_slice(r.fields, r.field_count)
+            .iter()
+            .map(|f| (f.key.to_owned().unwrap_or_default(), value_from_c(f)))
+            .collect(),
+        artifacts: c_slice(r.artifacts, r.artifact_count)
+            .iter()
+            .map(|a| LogArtifact {
+                kind: a.kind.to_owned().unwrap_or_default(),
+                path: a.path.to_owned().unwrap_or_default(),
+                label: a.label.to_owned(),
+                mime_type: a.mime_type.to_owned(),
             })
-            .ok();
-
-        Self { tx, handle, capacity, queued, waiting, priority, dropped_count, shutdown_flag }
+            .collect(),
     }
-
-    fn enqueue(&self, msg: WorkerMsg) {
-        if self.queued.load(Ordering::Relaxed) >= self.capacity {
-            self.dropped_count.fetch_add(1, Ordering::Relaxed);
-            return;
-        }
-        let urgent = msg.level() >= Some(LogLevel::Error);
-        self.queued.fetch_add(1, Ordering::Relaxed);
-        if self.tx.send(msg).is_err() {
-            self.queued.fetch_sub(1, Ordering::Relaxed);
-        }
-        if urgent {
-            self.wake();
-        }
-    }
-
-    fn wake(&self) {
-        if let Some(ref h) = self.handle {
-            h.thread().unpark();
-        }
-    }
-
-    fn dropped_count(&self) -> u64 {
-        self.dropped_count.load(Ordering::Relaxed)
-    }
-
-    fn flush(&self, timeout: Duration) -> bool {
-        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
-        // While a call waits for the writer, a busy system must not starve it.
-        self.waiting.fetch_add(1, Ordering::SeqCst);
-        set_thread_priority(self.handle.as_ref(), WriterPriority::Normal);
-        let done = self.tx.send(WorkerMsg::Flush(ack_tx)).is_ok() && {
-            self.wake();
-            ack_rx.recv_timeout(timeout).is_ok()
-        };
-        if self.waiting.fetch_sub(1, Ordering::SeqCst) == 1 {
-            set_thread_priority(self.handle.as_ref(), self.priority);
-        }
-        done
-    }
-
-    fn shutdown(mut self) {
-        self.shutdown_flag.store(true, Ordering::Release);
-        set_thread_priority(self.handle.as_ref(), WriterPriority::Normal);
-        let _ = self.tx.send(WorkerMsg::Shutdown);
-        self.wake();
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
-        }
-    }
-}
-
-fn roll_bucket(unix_secs: u64, interval: RollInterval) -> u64 {
-    match interval {
-        RollInterval::Hourly => unix_secs / 3600,
-        RollInterval::Daily => unix_secs / 86400,
-        RollInterval::None => 0,
-    }
-}
-
-pub fn crc32(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &b in data {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
-    }
-    !crc
-}
-
-struct GzBitWriter {
-    out: Vec<u8>,
-    buf: u64,
-    bits: u32,
-}
-
-impl GzBitWriter {
-    fn with_capacity(cap: usize) -> Self {
-        Self { out: Vec::with_capacity(cap), buf: 0, bits: 0 }
-    }
-    #[inline]
-    fn write_bits_lsb(&mut self, val: u32, count: u32) {
-        self.buf |= (val as u64) << self.bits;
-        self.bits += count;
-        while self.bits >= 8 {
-            self.out.push((self.buf & 0xFF) as u8);
-            self.buf >>= 8;
-            self.bits -= 8;
-        }
-    }
-    #[inline]
-    fn write_bits_msb(&mut self, val: u32, count: u32) {
-        let mut rev = 0u32;
-        let mut v = val;
-        for _ in 0..count {
-            rev = (rev << 1) | (v & 1);
-            v >>= 1;
-        }
-        self.write_bits_lsb(rev, count);
-    }
-    fn finish(mut self) -> Vec<u8> {
-        if self.bits > 0 {
-            self.out.push((self.buf & 0xFF) as u8);
-        }
-        self.out
-    }
-}
-
-pub fn gzip_compress(data: &[u8]) -> Vec<u8> {
-    const LENGTH_BASE: [u16; 29] = [
-        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
-        131, 163, 195, 227, 258,
-    ];
-    const LENGTH_EXTRA: [u8; 29] = [
-        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
-    ];
-    const DIST_BASE: [u16; 30] = [
-        1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
-        2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
-    ];
-    const DIST_EXTRA: [u8; 30] = [
-        0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12,
-        13, 13,
-    ];
-    #[inline]
-    fn write_litlen(bw: &mut GzBitWriter, sym: u16) {
-        if sym <= 143 {
-            bw.write_bits_msb(0x30 + sym as u32, 8);
-        } else if sym <= 255 {
-            bw.write_bits_msb(0x190 + (sym as u32 - 144), 9);
-        } else if sym <= 279 {
-            bw.write_bits_msb(sym as u32 - 256, 7);
-        } else {
-            bw.write_bits_msb(0xC0 + (sym as u32 - 280), 8);
-        }
-    }
-    #[inline]
-    fn hash3(b: &[u8], i: usize) -> usize {
-        let v = ((b[i] as usize) << 16) | ((b[i + 1] as usize) << 8) | (b[i + 2] as usize);
-        ((v.wrapping_mul(2654435761)) >> 19) & 0x1FFF
-    }
-
-    let mut bw = GzBitWriter::with_capacity(data.len() / 2 + 16);
-    bw.write_bits_lsb(1, 1);
-    bw.write_bits_lsb(1, 2);
-    const WIN_SIZE: usize = 32768;
-    const WIN_MASK: usize = WIN_SIZE - 1;
-    let mut head = vec![usize::MAX; 8192];
-    let mut prev = vec![usize::MAX; WIN_SIZE];
-    let n = data.len();
-    let mut i = 0usize;
-    while i < n {
-        let mut best_len = 0usize;
-        let mut best_dist = 0usize;
-        if i + 3 <= n {
-            let h = hash3(data, i);
-            let mut cand = head[h];
-            let mut steps = 0usize;
-            let max_len = (n - i).min(258);
-            while cand != usize::MAX && i > cand && (i - cand) <= WIN_SIZE && steps < 16 {
-                let mut m = 0usize;
-                while m < max_len && data[cand + m] == data[i + m] {
-                    m += 1;
-                }
-                if m >= 3 && m > best_len {
-                    best_len = m;
-                    best_dist = i - cand;
-                    if best_len >= 64 { break; }
-                }
-                let next_c = prev[cand & WIN_MASK];
-                if next_c >= cand { break; }
-                cand = next_c;
-                steps += 1;
-            }
-            prev[i & WIN_MASK] = head[h];
-            head[h] = i;
-        }
-        if best_len >= 3 {
-            let l_idx = LENGTH_BASE.iter().rposition(|&b| best_len >= b as usize).unwrap_or(0);
-            write_litlen(&mut bw, (257 + l_idx) as u16);
-            if LENGTH_EXTRA[l_idx] > 0 {
-                bw.write_bits_lsb((best_len - LENGTH_BASE[l_idx] as usize) as u32, LENGTH_EXTRA[l_idx] as u32);
-            }
-            let d_idx = DIST_BASE.iter().rposition(|&b| best_dist >= b as usize).unwrap_or(0);
-            bw.write_bits_msb(d_idx as u32, 5);
-            if DIST_EXTRA[d_idx] > 0 {
-                bw.write_bits_lsb((best_dist - DIST_BASE[d_idx] as usize) as u32, DIST_EXTRA[d_idx] as u32);
-            }
-            let end = (i + best_len).min(n);
-            for k in (i + 1)..end {
-                if k + 3 <= n {
-                    let h = hash3(data, k);
-                    prev[k & WIN_MASK] = head[h];
-                    head[h] = k;
-                }
-            }
-            i += best_len;
-        } else {
-            write_litlen(&mut bw, data[i] as u16);
-            i += 1;
-        }
-    }
-    write_litlen(&mut bw, 256);
-    let deflated = bw.finish();
-    let mut out = Vec::with_capacity(10 + deflated.len() + 8);
-    out.extend_from_slice(&[0x1F, 0x8B, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF]);
-    out.extend_from_slice(&deflated);
-    out.extend_from_slice(&crc32(data).to_le_bytes());
-    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
-    out
-}
-
-fn enqueue_spool(cfg: &LogConfig, kind: &str, line: &str) {
-    let Some(ref dir) = cfg.spool_dir else { return };
-    if fs::create_dir_all(dir).is_err() { return; }
-    let sp = Path::new(dir).join(format!("logforge-spool-{kind}.ndjson"));
-    let payload = format!("{line}\n");
-    let max_b = if cfg.max_spool_bytes > 0 { cfg.max_spool_bytes } else { 16 * 1024 * 1024 };
-    let existing = fs::metadata(&sp).map(|m| m.len()).unwrap_or(0);
-    if existing + payload.len() as u64 > max_b {
-        return;
-    }
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&sp) {
-        let _ = f.write_all(payload.as_bytes());
-    }
-}
-
-fn drain_spool_tcp(cfg: &LogConfig, stream: &mut TcpStream) {
-    let Some(ref dir) = cfg.spool_dir else { return };
-    let sp = Path::new(dir).join("logforge-spool-tcp.ndjson");
-    let Ok(raw) = fs::read_to_string(&sp) else { return };
-    let _ = fs::remove_file(&sp);
-    let lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
-    let mut sent = 0usize;
-    for ln in &lines {
-        if stream.write_all(format!("{ln}\n").as_bytes()).is_err() || stream.flush().is_err() {
-            break;
-        }
-        sent += 1;
-    }
-    for ln in &lines[sent..] {
-        enqueue_spool(cfg, "tcp", ln);
-    }
-}
-
-fn drain_spool_http(connector: &mut Connector, cfg: &LogConfig, http_url: &str) {
-    let Some(ref dir) = cfg.spool_dir else { return };
-    let sp = Path::new(dir).join("logforge-spool-http.ndjson");
-    let Ok(raw) = fs::read_to_string(&sp) else { return };
-    let _ = fs::remove_file(&sp);
-    let lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
-    let mut sent = 0usize;
-    for ln in &lines {
-        if send_http_post(connector, http_url, ln).is_err() {
-            break;
-        }
-        sent += 1;
-    }
-    for ln in &lines[sent..] {
-        enqueue_spool(cfg, "http", ln);
-    }
-}
-
-/// Connects to a viewer, and leaves it alone for a while after a failed attempt that took long. Windows needs two seconds to
-/// report a refused connection, and one attempt per record would hold up the file and the shutdown.
-#[derive(Default)]
-struct Connector {
-    paused_until: Option<Instant>,
-}
-
-impl Connector {
-    fn connect(&mut self, endpoint: &str) -> Option<TcpStream> {
-        let started = Instant::now();
-        if self.paused_until.is_some_and(|until| started < until) {
-            return None;
-        }
-        let stream = endpoint
-            .to_socket_addrs()
-            .ok()
-            .and_then(|mut all| all.find_map(|a| TcpStream::connect_timeout(&a, Duration::from_secs(3)).ok()));
-        if stream.is_none() && started.elapsed() >= Duration::from_millis(100) {
-            self.paused_until = Some(Instant::now() + Duration::from_secs(5));
-        }
-        stream
-    }
-}
-
-#[derive(Default)]
-struct Network {
-    tcp_stream: Option<TcpStream>,
-    tcp: Connector,
-    http: Connector,
-}
-
-#[allow(clippy::too_many_arguments)]
-fn dispatch_line(
-    cfg: &LogConfig,
-    line: &str,
-    pretty: Option<&str>,
-    network: &mut Network,
-    file_writer: &mut Option<BufWriter<File>>,
-    current_file_bytes: &mut u64,
-    last_bucket: &mut u64,
-    udp_socket: Option<&UdpSocket>,
-    rotate_seq: &mut u64,
-) {
-    if cfg.console_enabled {
-        if let Some(p) = pretty {
-            println!("{p}");
-        } else {
-            println!("{line}");
-        }
-    }
-
-    if let Some(ref path) = cfg.file_path {
-        let (eff_max_file, eff_retention, eff_max_total) = if cfg.circular_max_bytes > 0 {
-            let segs = cfg.circular_segments.max(2);
-            ((cfg.circular_max_bytes / segs as u64).max(256), segs - 1, cfg.circular_max_bytes)
-        } else {
-            (cfg.max_file_bytes.max(256), cfg.file_retention, cfg.max_total_bytes)
-        };
-        let now_secs = unix_epoch_secs();
-        let bucket = roll_bucket(now_secs, cfg.roll_interval);
-        let time_roll = cfg.roll_interval != RollInterval::None && bucket != *last_bucket && *current_file_bytes > 0;
-        let size_roll = *current_file_bytes >= eff_max_file && *current_file_bytes > 0;
-        if time_roll || size_roll {
-            if let Some(mut w) = file_writer.take() {
-                let _ = w.flush();
-            }
-            *last_bucket = bucket;
-            *rotate_seq += 1;
-            let rotated = format!("{path}.{now_secs}.{:04}.bak", *rotate_seq);
-            let _ = fs::rename(path, &rotated);
-            if cfg.compress_rotated_files {
-                if let Ok(raw) = fs::read(&rotated) {
-                    let gz = gzip_compress(&raw);
-                    let gz_path = format!("{rotated}.gz");
-                    if fs::write(&gz_path, gz).is_ok() {
-                        let _ = fs::remove_file(&rotated);
-                    }
-                }
-            }
-            *current_file_bytes = 0;
-            prune_rotated_files(path, eff_retention, cfg.max_age_days, eff_max_total, 0);
-        }
-        if file_writer.is_none() {
-            if let Some(parent) = Path::new(path).parent() {
-                if !parent.as_os_str().is_empty() {
-                    let _ = fs::create_dir_all(parent);
-                }
-            }
-            if let Ok(f) = OpenOptions::new().create(true).append(true).open(path) {
-                *current_file_bytes = f.metadata().map(|m| m.len()).unwrap_or(0);
-                let buf_bytes = cfg.file_buffer_bytes.clamp(4096, 4 * 1024 * 1024);
-                *file_writer = Some(BufWriter::with_capacity(buf_bytes, f));
-            }
-        }
-        if let Some(ref mut w) = file_writer {
-            if writeln!(w, "{line}").is_ok() {
-                *current_file_bytes += (line.len() + 1) as u64;
-            }
-        }
-    }
-
-    if let Some(ref endpoint) = cfg.tcp_endpoint {
-        let payload = format!("{line}\n");
-        let mut sent = false;
-        for _ in 0..2 {
-            if network.tcp_stream.is_none() {
-                network.tcp_stream = network.tcp.connect(endpoint);
-            }
-            if let Some(ref mut s) = network.tcp_stream {
-                if s.write_all(payload.as_bytes()).is_ok() && s.flush().is_ok() {
-                    drain_spool_tcp(cfg, s);
-                    sent = true;
-                    break;
-                }
-            }
-            network.tcp_stream = None;
-        }
-        if !sent {
-            enqueue_spool(cfg, "tcp", line);
-        }
-    }
-
-    if let (Some(sock), Some(ref endpoint)) = (udp_socket, &cfg.udp_endpoint) {
-        let payload = format!("{line}\n");
-        let _ = sock.send_to(payload.as_bytes(), endpoint);
-    }
-
-    if let Some(ref http_url) = cfg.http_endpoint {
-        if send_http_post(&mut network.http, http_url, line).is_ok() {
-            drain_spool_http(&mut network.http, cfg, http_url);
-        } else {
-            enqueue_spool(cfg, "http", line);
-        }
-    }
-}
-
-fn send_http_post(connector: &mut Connector, url: &str, body_line: &str) -> Result<(), ()> {
-    let stripped = url.strip_prefix("http://").ok_or(())?;
-    let (host_port, path) = match stripped.find('/') {
-        Some(idx) => (&stripped[..idx], &stripped[idx..]),
-        None => (stripped, "/api/ingest"),
-    };
-    let mut stream = connector.connect(host_port).ok_or(())?;
-    let body = format!("{body_line}\n");
-    let req = format!(
-        "POST {path} HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/x-ndjson\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-        body.len(),
-        body
-    );
-    stream.write_all(req.as_bytes()).map_err(|_| ())?;
-    stream.flush().map_err(|_| ())
-}
-
-fn prune_rotated_files(base_path: &str, retention: usize, max_age_days: u32, max_total_bytes: u64, active_bytes: u64) {
-    let p = Path::new(base_path);
-    let parent = p.parent().filter(|x| !x.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-    let base_name = match p.file_name().and_then(|s| s.to_str()) {
-        Some(n) => format!("{n}."),
-        None => return,
-    };
-    if let Ok(entries) = fs::read_dir(parent) {
-        let mut rotated: Vec<_> = entries
-            .flatten()
-            .map(|e| e.path())
-            .filter(|fp| {
-                fp.file_name()
-                    .and_then(|s| s.to_str())
-                    .map(|s| s.starts_with(&base_name) && s.contains(".bak"))
-                    .unwrap_or(false)
-            })
-            .collect();
-        rotated.sort();
-        if max_age_days > 0 {
-            let cutoff = SystemTime::now()
-                .checked_sub(Duration::from_secs(max_age_days as u64 * 86400))
-                .unwrap_or(UNIX_EPOCH);
-            rotated.retain(|fp| {
-                let expired = fs::metadata(fp)
-                    .and_then(|m| m.modified())
-                    .map(|mt| mt < cutoff)
-                    .unwrap_or(false);
-                if expired {
-                    let _ = fs::remove_file(fp);
-                    false
-                } else {
-                    true
-                }
-            });
-        }
-        if retention > 0 {
-            while rotated.len() > retention {
-                let old = rotated.remove(0);
-                let _ = fs::remove_file(old);
-            }
-        }
-        if max_total_bytes > 0 {
-            let mut total: u64 = active_bytes + rotated
-                .iter()
-                .filter_map(|fp| fs::metadata(fp).ok().map(|m| m.len()))
-                .sum::<u64>();
-            while !rotated.is_empty() && total > max_total_bytes {
-                let old = rotated.remove(0);
-                let sz = fs::metadata(&old).map(|m| m.len()).unwrap_or(0);
-                let _ = fs::remove_file(old);
-                total = total.saturating_sub(sz);
-            }
-        }
-    }
-}
-
-struct GlobalState {
-    config: LogConfig,
-    global_props: Arc<BTreeMap<String, LogValue>>,
-    sinks: Vec<SinkEntry>,
-    next_sink_id: u64,
-    patchers: Vec<PatcherFn>,
-    disabled_prefixes: HashSet<String>,
-    env_default: Option<LogLevel>,
-    env_rules: BTreeMap<String, LogLevel>,
-    bt_capacity: usize,
-    bt_max_level: LogLevel,
-    bt_auto_dump: bool,
-    bt_buffer: VecDeque<LogRecord>,
-    sample_buckets: BTreeMap<(u8, String), (u64, u64)>,
-    dispatcher: Option<Dispatcher>,
-}
-
-impl GlobalState {
-    fn new() -> Self {
-        Self {
-            config: LogConfig::default(),
-            global_props: Arc::new(BTreeMap::new()),
-            sinks: Vec::new(),
-            next_sink_id: 1,
-            patchers: Vec::new(),
-            disabled_prefixes: HashSet::new(),
-            env_default: None,
-            env_rules: BTreeMap::new(),
-            bt_capacity: 0,
-            bt_max_level: LogLevel::Debug,
-            bt_auto_dump: true,
-            bt_buffer: VecDeque::new(),
-            sample_buckets: BTreeMap::new(),
-            dispatcher: None,
-        }
-    }
-}
-
-fn state() -> &'static Mutex<GlobalState> {
-    static STATE: OnceLock<Mutex<GlobalState>> = OnceLock::new();
-    STATE.get_or_init(|| Mutex::new(GlobalState::new()))
 }
 
 thread_local! {
-    static SCOPE_STACK: RefCell<Vec<Vec<(String, LogValue)>>> = const { RefCell::new(Vec::new()) };
+    /// The first panic of a sink or patcher. It can't unwind through C++, so the logging call goes on with it afterwards.
+    static PANIC: Cell<Option<Box<dyn Any + Send>>> = const { Cell::new(None) };
+}
+
+fn hold_panic(f: impl FnOnce()) {
+    if let Err(payload) = catch_unwind(AssertUnwindSafe(f)) {
+        PANIC.with(|p| {
+            let first = p.take().unwrap_or(payload);
+            p.set(Some(first));
+        });
+    }
+}
+
+fn resume_panic() {
+    if let Some(payload) = PANIC.with(Cell::take) {
+        resume_unwind(payload);
+    }
+}
+
+unsafe extern "C" fn call_sink(user: *mut c_void, record: *const ffi::Record) {
+    hold_panic(|| {
+        let sink = &*(user as *const Sink);
+        let record = record_from_c(&*record);
+        if sink.filter.as_ref().map_or(true, |f| f(&record)) {
+            (sink.callback)(&record);
+        }
+    });
+}
+
+unsafe extern "C" fn call_patcher(user: *mut c_void, record: *const ffi::Record, target: *mut ffi::RecordRef) {
+    hold_panic(|| {
+        let mut record = record_from_c(&*record);
+        ((*(user as *const Patcher)).0)(&mut record);
+        with_c_record(&record, |r| ffi::lf_replace_record(target, r));
+    });
+}
+
+unsafe extern "C" fn drop_user<T>(user: *mut c_void) {
+    hold_panic(|| drop(Box::from_raw(user as *mut T)));
+}
+
+/// Where the library keeps the lowest level that anything takes.
+static LEVEL: AtomicPtr<AtomicI32> = AtomicPtr::new(std::ptr::null_mut());
+
+#[inline(always)]
+fn effective_level() -> i32 {
+    let level = LEVEL.load(Ordering::Relaxed);
+    if level.is_null() {
+        return find_level();
+    }
+    unsafe { (*level).load(Ordering::Relaxed) }
+}
+
+#[cold]
+fn find_level() -> i32 {
+    let (found, level) = unsafe { (ffi::lf_abi_version(), ffi::lf_level_address()) };
+    assert_eq!(found, ffi::ABI_VERSION, "this logforge_c library doesn't fit this version of the logforge crate");
+    LEVEL.store(level as *mut AtomicI32, Ordering::Relaxed);
+    unsafe { (*(level as *const AtomicI32)).load(Ordering::Relaxed) }
+}
+
+/// Writes what is still waiting when the program ends. Done from here, because a Windows DLL can't do it itself.
+fn flush_at_exit() {
+    static ONCE: Once = Once::new();
+    extern "C" {
+        fn atexit(callback: extern "C" fn()) -> i32;
+    }
+    extern "C" fn shutdown() {
+        unsafe { ffi::lf_shutdown() }
+    }
+    ONCE.call_once(|| {
+        unsafe { atexit(shutdown) };
+    });
+}
+
+fn millis(time: Duration) -> u32 {
+    time.as_millis().min(u32::MAX as u128) as u32
 }
 
 pub struct ScopeGuard {
@@ -1128,84 +506,9 @@ pub struct ScopeGuard {
 impl Drop for ScopeGuard {
     fn drop(&mut self) {
         if self.active {
-            self.active = false;
-            SCOPE_STACK.with(|s| {
-                s.borrow_mut().pop();
-            });
+            unsafe { ffi::lf_scope_pop() };
         }
     }
-}
-
-static EFFECTIVE_MIN_LEVEL: AtomicU8 = AtomicU8::new(LogLevel::Off as u8);
-
-fn parse_level_str(s: &str, fallback: LogLevel) -> LogLevel {
-    match s.trim().to_ascii_lowercase().as_str() {
-        "trc" | "trace" => LogLevel::Trace,
-        "dbg" | "debug" => LogLevel::Debug,
-        "inf" | "info" | "success" => LogLevel::Info,
-        "wrn" | "warn" | "warning" => LogLevel::Warn,
-        "err" | "error" => LogLevel::Error,
-        "ftl" | "fatal" | "crit" | "critical" => LogLevel::Fatal,
-        "off" | "none" => LogLevel::Off,
-        _ => fallback,
-    }
-}
-
-fn apply_filter_spec(guard: &mut GlobalState, spec: Option<&str>) {
-    guard.env_default = None;
-    guard.env_rules.clear();
-    let env_val = std::env::var("LOGFORGE_FILTER").ok();
-    let raw = spec.or(env_val.as_deref()).unwrap_or("");
-    if raw.trim().is_empty() {
-        return;
-    }
-    for part in raw.split(',') {
-        let tok = part.trim();
-        if tok.is_empty() {
-            continue;
-        }
-        if let Some((k, v)) = tok.split_once('=') {
-            guard.env_rules.insert(k.trim().to_ascii_lowercase(), parse_level_str(v, LogLevel::Info));
-        } else {
-            guard.env_default = Some(parse_level_str(tok, LogLevel::Info));
-        }
-    }
-}
-
-fn resolve_logger_min_level(guard: &GlobalState, logger_name: &str) -> LogLevel {
-    let lower = logger_name.to_ascii_lowercase();
-    for pref in &guard.disabled_prefixes {
-        if pref.is_empty() || lower == *pref || lower.starts_with(&format!("{pref}.")) || lower.starts_with(&format!("{pref}::")) {
-            return LogLevel::Off;
-        }
-    }
-    let mut best_len = 0usize;
-    let mut best: Option<LogLevel> = None;
-    for (k, &lvl) in &guard.env_rules {
-        if (lower == *k || lower.starts_with(&format!("{k}.")) || lower.starts_with(&format!("{k}::")) || lower.contains(k)) && k.len() > best_len {
-            best_len = k.len();
-            best = Some(lvl);
-        }
-    }
-    best.or(guard.env_default).unwrap_or(guard.config.minimum_level)
-}
-
-fn recompute_effective_min_level(guard: &GlobalState) {
-    let eff = if !guard.config.enabled || (guard.sinks.is_empty() && guard.dispatcher.is_none() && guard.bt_capacity == 0) {
-        LogLevel::Off as u8
-    } else if guard.bt_capacity > 0 {
-        LogLevel::Trace as u8
-    } else {
-        let mut min_v = guard.config.minimum_level as u8;
-        if let Some(d) = guard.env_default {
-            min_v = min_v.min(d as u8);
-        }
-        for &v in guard.env_rules.values() {
-            min_v = min_v.min(v as u8);
-        }
-        min_v
-    };
-    EFFECTIVE_MIN_LEVEL.store(eff, Ordering::Relaxed);
 }
 
 pub struct StageGuard {
@@ -1276,12 +579,12 @@ impl StageGuard {
         Log::emit_internal(
             level,
             &msg,
-            exc,
+            exc.as_deref(),
             None,
-            Some(inner.stage_name.clone()),
+            Some(&inner.stage_name),
             Some(elapsed_ms),
-            arts,
-            fields,
+            &arts,
+            &fields,
         );
     }
 }
@@ -1327,43 +630,43 @@ impl BoundLogger {
 
     pub fn trace(&self, message: &str, fields: Vec<(&str, LogValue)>) {
         if Log::is_enabled(LogLevel::Trace) {
-            Log::emit_internal(LogLevel::Trace, message, None, None, None, None, Vec::new(), self.merge(fields, false));
+            Log::emit_internal(LogLevel::Trace, message, None, None, None, None, &[], &self.merge(fields, false));
         }
     }
 
     pub fn debug(&self, message: &str, fields: Vec<(&str, LogValue)>) {
         if Log::is_enabled(LogLevel::Debug) {
-            Log::emit_internal(LogLevel::Debug, message, None, None, None, None, Vec::new(), self.merge(fields, false));
+            Log::emit_internal(LogLevel::Debug, message, None, None, None, None, &[], &self.merge(fields, false));
         }
     }
 
     pub fn info(&self, message: &str, fields: Vec<(&str, LogValue)>) {
         if Log::is_enabled(LogLevel::Info) {
-            Log::emit_internal(LogLevel::Info, message, None, None, None, None, Vec::new(), self.merge(fields, false));
+            Log::emit_internal(LogLevel::Info, message, None, None, None, None, &[], &self.merge(fields, false));
         }
     }
 
     pub fn success(&self, message: &str, fields: Vec<(&str, LogValue)>) {
         if Log::is_enabled(LogLevel::Info) {
-            Log::emit_internal(LogLevel::Info, message, None, None, None, None, Vec::new(), self.merge(fields, true));
+            Log::emit_internal(LogLevel::Info, message, None, None, None, None, &[], &self.merge(fields, true));
         }
     }
 
     pub fn warn(&self, message: &str, fields: Vec<(&str, LogValue)>) {
         if Log::is_enabled(LogLevel::Warn) {
-            Log::emit_internal(LogLevel::Warn, message, None, None, None, None, Vec::new(), self.merge(fields, false));
+            Log::emit_internal(LogLevel::Warn, message, None, None, None, None, &[], &self.merge(fields, false));
         }
     }
 
     pub fn error(&self, message: &str, exception: Option<&str>, fields: Vec<(&str, LogValue)>) {
         if Log::is_enabled(LogLevel::Error) {
-            Log::emit_internal(LogLevel::Error, message, exception.map(str::to_string), None, None, None, Vec::new(), self.merge(fields, false));
+            Log::emit_internal(LogLevel::Error, message, exception, None, None, None, &[], &self.merge(fields, false));
         }
     }
 
     pub fn fatal(&self, message: &str, exception: Option<&str>, fields: Vec<(&str, LogValue)>) {
         if Log::is_enabled(LogLevel::Fatal) {
-            Log::emit_internal(LogLevel::Fatal, message, exception.map(str::to_string), None, None, None, Vec::new(), self.merge(fields, false));
+            Log::emit_internal(LogLevel::Fatal, message, exception, None, None, None, &[], &self.merge(fields, false));
         }
     }
 
@@ -1410,7 +713,7 @@ impl BoundLogger {
             Some(u) => format!("Quantity {name}={si_value} {unit_lbl} +/- {u} ({kind})"),
             None => format!("Quantity {name}={si_value} {unit_lbl} ({kind})"),
         };
-        Log::emit_internal(LogLevel::Info, &msg, None, None, None, None, Vec::new(), all);
+        Log::emit_internal(LogLevel::Info, &msg, None, None, None, None, &[], &all);
     }
 }
 
@@ -1426,7 +729,7 @@ impl Log {
         }
         #[cfg(not(feature = "disable_all"))]
         {
-            (level as u8) >= EFFECTIVE_MIN_LEVEL.load(Ordering::Relaxed)
+            (level as i32) >= effective_level()
         }
     }
 
@@ -1438,63 +741,85 @@ impl Log {
         }
         #[cfg(not(feature = "disable_all"))]
         {
-            EFFECTIVE_MIN_LEVEL.load(Ordering::Relaxed) < (LogLevel::Off as u8)
+            effective_level() < (LogLevel::Off as i32)
         }
     }
 
     pub fn dropped_count() -> u64 {
-        state()
-            .lock()
-            .unwrap()
-            .dispatcher
-            .as_ref()
-            .map(|d| d.dropped_count())
-            .unwrap_or(0)
+        unsafe { ffi::lf_dropped_count() }
     }
 
     pub fn configure(cfg: LogConfig) {
-        let mut guard = state().lock().unwrap();
-        if let Some(old) = guard.dispatcher.take() {
-            drop(guard);
-            old.shutdown();
-            guard = state().lock().unwrap();
+        effective_level();
+        let keys: Vec<ffi::Text> = cfg.redact_keys.iter().map(|k| ffi::Text::new(k)).collect();
+        fn text(t: &Option<String>) -> ffi::Text<'_> {
+            ffi::Text::optional(t.as_deref())
         }
-        let needs_bg = cfg.enabled
-            && (cfg.console_enabled
-                || cfg.file_path.is_some()
-                || cfg.tcp_endpoint.is_some()
-                || cfg.udp_endpoint.is_some()
-                || cfg.http_endpoint.is_some());
-        guard.dispatcher = if needs_bg {
-            Some(Dispatcher::start(cfg.clone()))
-        } else {
-            None
+        let config = ffi::Config {
+            struct_size: std::mem::size_of::<ffi::Config>(),
+            application: ffi::Text::new(&cfg.application),
+            machine: ffi::Text::new(&cfg.machine),
+            run_id: text(&cfg.run_id),
+            file_path: text(&cfg.file_path),
+            spool_dir: text(&cfg.spool_dir),
+            tcp_endpoint: text(&cfg.tcp_endpoint),
+            udp_endpoint: text(&cfg.udp_endpoint),
+            http_endpoint: text(&cfg.http_endpoint),
+            filter_spec: text(&cfg.filter_spec),
+            redact_hmac_key: ffi::Text::new(&cfg.redact_hmac_key),
+            redact_keys: keys.as_ptr(),
+            redact_key_count: keys.len(),
+            max_file_bytes: cfg.max_file_bytes,
+            file_retention: cfg.file_retention as u64,
+            max_total_bytes: cfg.max_total_bytes,
+            circular_max_bytes: cfg.circular_max_bytes,
+            circular_segments: cfg.circular_segments as u64,
+            max_spool_bytes: cfg.max_spool_bytes,
+            queue_capacity: cfg.queue_capacity as u64,
+            queue_max_bytes: cfg.queue_max_bytes,
+            file_buffer_bytes: cfg.file_buffer_bytes as u64,
+            sampling_initial: cfg.sampling_initial,
+            sampling_thereafter: cfg.sampling_thereafter,
+            max_age_days: cfg.max_age_days,
+            flush_interval_ms: cfg.flush_interval_ms.min(u32::MAX as u64) as u32,
+            minimum_level: cfg.minimum_level as i32,
+            roll_interval: match cfg.roll_interval {
+                RollInterval::None => 0,
+                RollInterval::Hourly => 1,
+                RollInterval::Daily => 2,
+            },
+            writer_priority: match cfg.writer_priority {
+                WriterPriority::Lowest => 0,
+                WriterPriority::BelowNormal => 1,
+                WriterPriority::Normal => 2,
+            },
+            when_full: match cfg.when_full {
+                WhenFull::DropOldest => 0,
+                WhenFull::Wait => 1,
+            },
+            redact_mode: match cfg.redact_mode {
+                RedactionMode::Erase => 0,
+                RedactionMode::Mask => 1,
+                RedactionMode::HmacHash => 2,
+            },
+            enabled: cfg.enabled as i32,
+            console_enabled: cfg.console_enabled as i32,
+            console_pretty: cfg.console_pretty as i32,
+            console_colorize: cfg.console_colorize as i32,
+            compress_rotated_files: cfg.compress_rotated_files as i32,
+            redact_enabled: cfg.redact_enabled as i32,
+            flush_on_exit: 0,
         };
-        let spec = cfg.filter_spec.clone();
-        guard.config = cfg;
-        apply_filter_spec(&mut guard, spec.as_deref());
-        recompute_effective_min_level(&guard);
+        unsafe { ffi::lf_configure(&config) };
+        flush_at_exit();
     }
 
     pub fn set_enabled(enabled: bool) {
-        let mut guard = state().lock().unwrap();
-        guard.config.enabled = enabled;
-        if !enabled {
-            if let Some(old) = guard.dispatcher.take() {
-                drop(guard);
-                old.shutdown();
-                let guard2 = state().lock().unwrap();
-                recompute_effective_min_level(&guard2);
-                return;
-            }
-        }
-        recompute_effective_min_level(&guard);
+        unsafe { ffi::lf_set_enabled(enabled as i32) }
     }
 
     pub fn set_minimum_level(level: LogLevel) {
-        let mut guard = state().lock().unwrap();
-        guard.config.minimum_level = level;
-        recompute_effective_min_level(&guard);
+        unsafe { ffi::lf_set_minimum_level(level as i32) }
     }
 
     pub fn add_sink<F>(sink: F)
@@ -1504,6 +829,7 @@ impl Log {
         Self::add_sink_filtered(LogLevel::Trace, None, sink);
     }
 
+    /// The sink runs in the thread that logs, before the logging call returns.
     pub fn add_sink_filtered<F>(
         min_level: LogLevel,
         filter: Option<SinkFilterFn>,
@@ -1512,99 +838,62 @@ impl Log {
     where
         F: Fn(&LogRecord) + Send + Sync + 'static,
     {
-        let mut guard = state().lock().unwrap();
-        let id = guard.next_sink_id;
-        guard.next_sink_id += 1;
-        guard.sinks.push(SinkEntry {
-            id,
-            min_level,
-            filter,
-            callback: Arc::new(sink),
-        });
-        recompute_effective_min_level(&guard);
-        id
+        let user = Box::into_raw(Box::new(Sink { filter, callback: Box::new(sink) }));
+        unsafe { ffi::lf_add_sink(call_sink, user as *mut c_void, Some(drop_user::<Sink>), min_level as i32, ffi::SINK_IN_CALLER) }
     }
 
     pub fn remove_sink(sink_id: u64) -> bool {
-        let mut guard = state().lock().unwrap();
-        let before = guard.sinks.len();
-        guard.sinks.retain(|s| s.id != sink_id);
-        recompute_effective_min_level(&guard);
-        guard.sinks.len() < before
+        unsafe { ffi::lf_remove_sink(sink_id) != 0 }
     }
 
+    /// Also removes patchers, filters and the backtrace buffer.
     pub fn clear_sinks() {
-        let mut guard = state().lock().unwrap();
-        guard.sinks.clear();
-        guard.patchers.clear();
-        guard.disabled_prefixes.clear();
-        guard.env_default = None;
-        guard.env_rules.clear();
-        guard.bt_capacity = 0;
-        guard.bt_buffer.clear();
-        guard.sample_buckets.clear();
-        recompute_effective_min_level(&guard);
+        unsafe {
+            ffi::lf_clear_sinks();
+            ffi::lf_clear_patchers();
+            ffi::lf_clear_filters();
+            ffi::lf_disable_backtrace();
+        }
     }
 
     pub fn add_patcher<F>(patcher: F)
     where
         F: Fn(&mut LogRecord) + Send + Sync + 'static,
     {
-        let mut guard = state().lock().unwrap();
-        guard.patchers.push(Arc::new(patcher));
+        let user = Box::into_raw(Box::new(Patcher(Box::new(patcher))));
+        unsafe { ffi::lf_add_patcher(call_patcher, user as *mut c_void, Some(drop_user::<Patcher>)) };
     }
 
     pub fn clear_patchers() {
-        state().lock().unwrap().patchers.clear();
+        unsafe { ffi::lf_clear_patchers() }
     }
 
+    /// Turns off a logger and everything below it. `net*` means all that start so, `*net*` all that contain it.
     pub fn disable(prefix: &str) {
-        let mut guard = state().lock().unwrap();
-        guard.disabled_prefixes.insert(prefix.trim().to_ascii_lowercase());
+        unsafe { ffi::lf_disable(ffi::Text::new(prefix.trim())) }
     }
 
     pub fn enable(prefix: &str) {
-        let p = prefix.trim().to_ascii_lowercase();
-        let mut guard = state().lock().unwrap();
-        guard.disabled_prefixes.remove(&p);
-        guard.env_rules.remove(&p);
+        unsafe { ffi::lf_enable(ffi::Text::new(prefix.trim())) }
     }
 
+    /// Rules such as `info,Net=debug,Noisy=off`. `None` takes the environment variable `LOGFORGE_FILTER`.
     pub fn set_filter_spec(spec: Option<&str>) {
-        let mut guard = state().lock().unwrap();
-        guard.config.filter_spec = spec.map(|s| s.to_string());
-        apply_filter_spec(&mut guard, spec);
-        recompute_effective_min_level(&guard);
+        unsafe { ffi::lf_set_filter(ffi::Text::optional(spec)) }
     }
 
     pub fn enable_backtrace(capacity: usize, max_level: LogLevel, auto_dump_on_error: bool) {
-        let mut guard = state().lock().unwrap();
-        guard.bt_capacity = capacity.max(1);
-        guard.bt_max_level = max_level;
-        guard.bt_auto_dump = auto_dump_on_error;
-        guard.bt_buffer.clear();
-        recompute_effective_min_level(&guard);
+        unsafe { ffi::lf_enable_backtrace(capacity, max_level as i32, auto_dump_on_error as i32) }
     }
 
     pub fn disable_backtrace() {
-        let mut guard = state().lock().unwrap();
-        guard.bt_capacity = 0;
-        guard.bt_buffer.clear();
-        recompute_effective_min_level(&guard);
+        unsafe { ffi::lf_disable_backtrace() }
     }
 
     pub fn dump_backtrace() -> usize {
-        let (items, sinks, has_disp) = {
-            let mut guard = state().lock().unwrap();
-            let v: Vec<LogRecord> = guard.bt_buffer.drain(..).collect();
-            (v, guard.sinks.clone(), guard.dispatcher.is_some())
-        };
-        let n = items.len();
-        for mut rec in items {
-            rec.properties.insert("Backtrace".to_string(), LogValue::Bool(true));
-            Self::deliver_record(rec, &sinks, has_disp);
-        }
-        n
+        let count = unsafe { ffi::lf_dump_backtrace() };
+        resume_panic();
+        count
     }
 
     pub fn bind<I, K, V>(fields: I) -> BoundLogger
@@ -1625,9 +914,9 @@ impl Log {
         if !Self::is_enabled(LogLevel::Info) {
             return;
         }
-        let mut owned: Vec<(String, LogValue)> = fields.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
-        owned.push(("LogSubLevel".to_string(), LogValue::Text("Success".to_string())));
-        Self::emit_internal(LogLevel::Info, message, None, None, None, None, Vec::new(), owned);
+        let mut owned = fields;
+        owned.push(("LogSubLevel", LogValue::Text("Success".to_string())));
+        Self::emit_internal(LogLevel::Info, message, None, None, None, None, &[], &owned);
     }
 
     pub fn catch_result<T, E: Debug>(res: Result<T, E>, context: &str) -> Option<T> {
@@ -1639,12 +928,12 @@ impl Log {
                     Self::emit_internal(
                         LogLevel::Error,
                         &msg,
-                        Some(format!("{e:?}")),
+                        Some(&format!("{e:?}")),
                         None,
                         None,
                         None,
-                        Vec::new(),
-                        Vec::new(),
+                        &[],
+                        &NO_FIELDS,
                     );
                 }
                 None
@@ -1671,12 +960,12 @@ impl Log {
                     Self::emit_internal(
                         LogLevel::Error,
                         &msg,
-                        Some(desc),
+                        Some(&desc),
                         None,
                         None,
                         None,
-                        Vec::new(),
-                        Vec::new(),
+                        &[],
+                        &NO_FIELDS,
                     );
                 }
                 None
@@ -1687,7 +976,7 @@ impl Log {
     pub fn install_panic_hook() {
         #[cfg(not(feature = "disable_all"))]
         {
-            static INSTALLED: OnceLock<()> = OnceLock::new();
+            static INSTALLED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
             static IN_PANIC_HOOK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             INSTALLED.get_or_init(|| {
                 let prev = std::panic::take_hook();
@@ -1696,9 +985,7 @@ impl Log {
                         prev(info);
                         return;
                     }
-                    // Skip logging if the global state mutex is currently held or poisoned
-                    // on this thread to prevent re-entrant deadlock during a panic.
-                    if state().try_lock().is_ok() {
+                    if Self::is_any_enabled() {
                         let msg = if let Some(s) = info.payload().downcast_ref::<&str>() {
                             (*s).to_string()
                         } else if let Some(s) = info.payload().downcast_ref::<String>() {
@@ -1714,12 +1001,12 @@ impl Log {
                             Self::emit_internal(
                                 LogLevel::Fatal,
                                 &format!("Unhandled panic at {loc}: {msg}"),
-                                Some(format!("panic at {loc}: {msg}")),
+                                Some(&format!("panic at {loc}: {msg}")),
                                 None,
                                 None,
                                 None,
-                                Vec::new(),
-                                vec![("PanicLocation".to_string(), LogValue::Text(loc))],
+                                &[],
+                                &[("PanicLocation", LogValue::Text(loc))],
                             );
                         }
                         let _ = Self::dump_backtrace();
@@ -1733,13 +1020,13 @@ impl Log {
     }
 
     pub fn set_global_property(key: impl Into<String>, value: impl Into<LogValue>) {
-        let mut guard = state().lock().unwrap();
-        Arc::make_mut(&mut guard.global_props).insert(key.into(), value.into());
+        let field = [(key.into(), value.into())];
+        let fields = CFields::new(field.iter().map(|(k, v)| (k, v)));
+        unsafe { ffi::lf_set_global_property(&fields.fields[0]) }
     }
 
     pub fn set_run_id(run_id: Option<&str>) {
-        let mut guard = state().lock().unwrap();
-        guard.config.run_id = run_id.map(|s| s.to_string());
+        unsafe { ffi::lf_set_run_id(ffi::Text::optional(run_id)) }
     }
 
     pub fn scope<I, K, V>(fields: I) -> ScopeGuard
@@ -1755,7 +1042,8 @@ impl Log {
             .into_iter()
             .map(|(k, v)| (k.into(), v.into()))
             .collect();
-        SCOPE_STACK.with(|s| s.borrow_mut().push(vec));
+        let fields = CFields::new(vec.iter().map(|(k, v)| (k, v)));
+        unsafe { ffi::lf_scope_push(fields.fields.as_ptr(), fields.fields.len()) };
         ScopeGuard { active: true }
     }
 
@@ -1797,20 +1085,17 @@ impl Log {
         if !Self::is_enabled(LogLevel::Info) {
             return;
         }
-        let mut all: Vec<(String, LogValue)> = fields
-            .into_iter()
-            .map(|(k, v)| (k.to_string(), v))
-            .collect();
-        all.push(("MetricName".to_string(), LogValue::Text(name.to_string())));
-        all.push(("MetricValue".to_string(), LogValue::Float(value)));
+        let mut all = fields;
+        all.push(("MetricName", LogValue::Text(name.to_string())));
+        all.push(("MetricValue", LogValue::Float(value)));
         if let Some(u) = unit {
-            all.push(("MetricUnit".to_string(), LogValue::Text(u.to_string())));
+            all.push(("MetricUnit", LogValue::Text(u.to_string())));
         }
         let msg = match unit {
             Some(u) => format!("Metric {name}={value} {u}"),
             None => format!("Metric {name}={value}"),
         };
-        Self::emit_internal(LogLevel::Info, &msg, None, None, None, None, Vec::new(), all);
+        Self::emit_internal(LogLevel::Info, &msg, None, None, None, None, &[], &all);
     }
 
     pub fn quantity(
@@ -1824,12 +1109,9 @@ impl Log {
         if !Self::is_enabled(LogLevel::Info) {
             return;
         }
-        let mut all: Vec<(String, LogValue)> = fields
-            .into_iter()
-            .map(|(k, v)| (k.to_string(), v))
-            .collect();
+        let mut all = fields;
         all.push((
-            name.to_string(),
+            name,
             LogValue::Quantity {
                 kind: kind.to_string(),
                 si_value,
@@ -1842,7 +1124,7 @@ impl Log {
             Some(u) => format!("Quantity {name}={si_value} {unit_lbl} +/- {u} ({kind})"),
             None => format!("Quantity {name}={si_value} {unit_lbl} ({kind})"),
         };
-        Self::emit_internal(LogLevel::Info, &msg, None, None, None, None, Vec::new(), all);
+        Self::emit_internal(LogLevel::Info, &msg, None, None, None, None, &[], &all);
     }
 
     pub fn measurement(
@@ -1873,9 +1155,8 @@ impl Log {
             return;
         }
         let mut rendered = template.to_string();
-        let mut owned: Vec<(String, LogValue)> = Vec::with_capacity(fields.len() + 1);
-        for (k, v) in fields {
-            let disp = match &v {
+        for (k, v) in &fields {
+            let disp = match v {
                 LogValue::Text(s) => s.clone(),
                 LogValue::Int(i) => i.to_string(),
                 LogValue::Float(f) => f.to_string(),
@@ -1886,10 +1167,10 @@ impl Log {
                 }
             };
             rendered = rendered.replace(&format!("{{{k}}}"), &disp);
-            owned.push((k.to_string(), v));
         }
-        owned.push(("MessageTemplate".to_string(), LogValue::Text(template.to_string())));
-        Self::emit_internal(level, &rendered, None, None, None, None, Vec::new(), owned);
+        let mut owned = fields;
+        owned.push(("MessageTemplate", LogValue::Text(template.to_string())));
+        Self::emit_internal(level, &rendered, None, None, None, None, &[], &owned);
     }
 
     pub fn apply_remote_level_spec(spec: Option<&str>) {
@@ -1901,11 +1182,11 @@ impl Log {
     }
 
     pub fn error(message: &str, exception: Option<&str>, fields: Vec<(&str, LogValue)>) {
-        Self::emit_fields(LogLevel::Error, message, exception.map(|s| s.to_string()), fields);
+        Self::emit_fields(LogLevel::Error, message, exception, fields);
     }
 
     pub fn fatal(message: &str, exception: Option<&str>, fields: Vec<(&str, LogValue)>) {
-        Self::emit_fields(LogLevel::Fatal, message, exception.map(|s| s.to_string()), fields);
+        Self::emit_fields(LogLevel::Fatal, message, exception, fields);
     }
 
     pub fn screenshot(
@@ -1920,8 +1201,7 @@ impl Log {
             label: Some(label.unwrap_or("Screenshot").to_string()),
             mime_type: Some(infer_mime("screenshot", image_path).to_string()),
         };
-        let owned = fields.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
-        Self::emit_internal(LogLevel::Info, message, None, None, None, None, vec![art], owned);
+        Self::emit_internal(LogLevel::Info, message, None, None, None, None, &[art], &fields);
     }
 
     pub fn playwright_trace(
@@ -1936,8 +1216,7 @@ impl Log {
             label: Some(label.unwrap_or("Playwright Trace").to_string()),
             mime_type: Some("application/zip".to_string()),
         };
-        let owned = fields.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
-        Self::emit_internal(LogLevel::Info, message, None, None, None, None, vec![art], owned);
+        Self::emit_internal(LogLevel::Info, message, None, None, None, None, &[art], &fields);
     }
 
     pub fn artifact(
@@ -1953,41 +1232,27 @@ impl Log {
             label: label.map(|s| s.to_string()),
             mime_type: Some(infer_mime(kind, path).to_string()),
         };
-        let owned = fields.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
-        Self::emit_internal(LogLevel::Info, message, None, None, None, None, vec![art], owned);
+        Self::emit_internal(LogLevel::Info, message, None, None, None, None, &[art], &fields);
     }
 
     pub fn flush(timeout: Duration) -> bool {
-        let guard = state().lock().unwrap();
-        if let Some(ref d) = guard.dispatcher {
-            return d.flush(timeout);
-        }
-        true
+        unsafe { ffi::lf_flush(millis(timeout)) != 0 }
     }
 
     pub fn shutdown() {
-        let old = {
-            let mut guard = state().lock().unwrap();
-            let d = guard.dispatcher.take();
-            recompute_effective_min_level(&guard);
-            d
-        };
-        if let Some(d) = old {
-            d.shutdown();
-        }
+        unsafe { ffi::lf_shutdown() }
     }
 
     fn emit_fields(
         level: LogLevel,
         message: &str,
-        exception: Option<String>,
+        exception: Option<&str>,
         fields: Vec<(&str, LogValue)>,
     ) {
         if !Self::is_enabled(level) {
             return;
         }
-        let owned = fields.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
-        Self::emit_internal(level, message, exception, None, None, None, Vec::new(), owned);
+        Self::emit_internal(level, message, exception, None, None, None, &[], &fields);
     }
 
     pub fn emit_with_logger(
@@ -2000,337 +1265,71 @@ impl Log {
         if !Self::is_enabled(level) {
             return;
         }
-        let owned = fields.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
         Self::emit_internal(
             level,
             message,
-            exception.map(|s| s.to_string()),
-            logger.map(|s| s.to_string()),
+            exception,
+            logger,
             None,
             None,
-            Vec::new(),
-            owned,
+            &[],
+            &fields,
         );
     }
 
-    fn deliver_record(record: LogRecord, sinks: &[SinkEntry], has_dispatcher: bool) {
-        let r = &record;
-        for entry in sinks {
-            if r.level < entry.min_level {
-                continue;
-            }
-            if let Some(ref flt) = entry.filter {
-                if !flt(r) {
-                    continue;
-                }
-            }
-            (entry.callback)(r);
-        }
-
-        if has_dispatcher {
-            let guard = state().lock().unwrap();
-            if let Some(ref d) = guard.dispatcher {
-                d.enqueue(WorkerMsg::Record(Box::new(record)));
-            }
-        }
-    }
-
-    fn emit_internal(
+    #[allow(clippy::too_many_arguments)]
+    fn emit_internal<K: AsRef<str>>(
         level: LogLevel,
         message: &str,
-        exception: Option<String>,
-        logger: Option<String>,
-        stage: Option<String>,
+        exception: Option<&str>,
+        logger: Option<&str>,
+        stage: Option<&str>,
         elapsed_ms: Option<f64>,
-        artifacts: Vec<LogArtifact>,
-        fields: Vec<(String, LogValue)>,
+        artifacts: &[LogArtifact],
+        fields: &[(K, LogValue)],
     ) {
         if !Self::is_enabled(level) {
             return;
         }
-        let now = SystemTime::now();
-        let (caller_cfg, run_id, globals, sinks, patchers, has_dispatcher, should_buffer) = {
-            let mut guard = state().lock().unwrap();
-            if !guard.config.enabled {
-                return;
-            }
-            if guard.sinks.is_empty() && guard.dispatcher.is_none() && guard.bt_capacity == 0 {
-                return;
-            }
-            let min_lvl = resolve_logger_min_level(&guard, logger.as_deref().unwrap_or(&guard.config.application));
-            let should_emit = level >= min_lvl && (!guard.sinks.is_empty() || guard.dispatcher.is_some());
-            let should_buf = !should_emit && guard.bt_capacity > 0 && level <= guard.bt_max_level;
-            if !should_emit && !should_buf {
-                return;
-            }
-
-            if should_emit && guard.config.sampling_initial > 0 {
-                let sec = unix_epoch_secs();
-                let key = (level as u8, message.to_string());
-                let entry = guard.sample_buckets.entry(key).or_insert((sec, 0));
-                if entry.0 != sec {
-                    *entry = (sec, 1);
-                } else {
-                    entry.1 += 1;
-                }
-                let cnt = entry.1;
-                let init = guard.config.sampling_initial;
-                let thereafter = guard.config.sampling_thereafter;
-                if guard.sample_buckets.len() > 4096 {
-                    guard.sample_buckets.clear();
-                }
-                if cnt > init && (thereafter == 0 || (cnt - init) % thereafter != 0) {
-                    return;
-                }
-            }
-
-            // Usually the worker does everything it can. What has to see the finished record in this thread
-            // (sinks, patchers, the backtrace buffer) completes it here.
-            let in_caller = !guard.sinks.is_empty() || !guard.patchers.is_empty() || guard.bt_capacity > 0;
-            (
-                in_caller.then(|| guard.config.clone()),
-                guard.config.run_id.clone(),
-                guard.global_props.clone(),
-                guard.sinks.clone(),
-                guard.patchers.clone(),
-                guard.dispatcher.is_some(),
-                should_buf,
-            )
+        let fields = CFields::new(fields.iter().map(|(k, v)| (k, v)));
+        let artifacts = c_artifacts(artifacts);
+        let event = ffi::Event {
+            level: level as i32,
+            has_elapsed: elapsed_ms.is_some() as i32,
+            elapsed_ms: elapsed_ms.unwrap_or(0.0),
+            message: ffi::Text::new(message),
+            exception: ffi::Text::optional(exception),
+            logger: ffi::Text::optional(logger),
+            stage: ffi::Text::optional(stage),
+            fields: fields.fields.as_ptr(),
+            field_count: fields.fields.len(),
+            artifacts: artifacts.as_ptr(),
+            artifact_count: artifacts.len(),
         };
-
-        // Outer scopes first, then inner ones, then the fields of the call: the last value of a key counts.
-        let fields = SCOPE_STACK.with(|s| {
-            let stack = s.borrow();
-            if stack.is_empty() {
-                return fields;
-            }
-            stack.iter().flatten().cloned().chain(fields).collect()
-        });
-        let pending = PendingRecord {
-            logged_at: now,
-            level,
-            logger,
-            message: message.to_string(),
-            exception,
-            run_id,
-            stage,
-            elapsed_ms,
-            artifacts,
-            globals,
-            fields,
-        };
-
-        let Some(cfg) = caller_cfg else {
-            let guard = state().lock().unwrap();
-            if let Some(ref d) = guard.dispatcher {
-                d.enqueue(WorkerMsg::Pending(Box::new(pending)));
-            }
-            return;
-        };
-        let mut record = pending.complete(&cfg);
-        record.thread_id = format!("{:?}", thread::current().id());
-
-        for p in patchers {
-            p(&mut record);
-        }
-        redact_record(&mut record, &cfg);
-
-        if should_buffer {
-            let mut guard = state().lock().unwrap();
-            if guard.bt_capacity > 0 {
-                while guard.bt_buffer.len() >= guard.bt_capacity {
-                    guard.bt_buffer.pop_front();
-                }
-                guard.bt_buffer.push_back(record);
-            }
-            return;
-        }
-
-        let bt_dump = if level >= LogLevel::Error {
-            let mut guard = state().lock().unwrap();
-            if guard.bt_capacity > 0 && guard.bt_auto_dump && !guard.bt_buffer.is_empty() {
-                Some(guard.bt_buffer.drain(..).collect::<Vec<_>>())
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        Self::deliver_record(record, &sinks, has_dispatcher);
-        if let Some(dumped) = bt_dump {
-            for mut bt in dumped {
-                bt.properties.insert("Backtrace".to_string(), LogValue::Bool(true));
-                Self::deliver_record(bt, &sinks, has_dispatcher);
-            }
-        }
+        unsafe { ffi::lf_log(&event) };
+        resume_panic();
     }
 }
 
-fn redact_record(record: &mut LogRecord, cfg: &LogConfig) {
-    if !cfg.redact_enabled || cfg.redact_keys.is_empty() {
-        return;
-    }
-    for (k, v) in record.properties.iter_mut() {
-        if cfg.redact_keys.iter().any(|rk| rk.eq_ignore_ascii_case(k)) {
-            let raw = match v {
-                LogValue::Text(s) => s.clone(),
-                LogValue::Int(i) => i.to_string(),
-                LogValue::Float(f) => f.to_string(),
-                LogValue::Bool(b) => b.to_string(),
-                LogValue::Null => String::new(),
-                LogValue::Quantity { si_value, .. } => si_value.to_string(),
-            };
-            *v = LogValue::Text(format_redacted_value(&raw, cfg.redact_mode, &cfg.redact_hmac_key));
-        }
-    }
-}
+const NO_FIELDS: [(&str, LogValue); 0] = [];
 
-fn format_pretty_record(r: &LogRecord, colorize: bool) -> String {
-    let ts = r.timestamp_utc.get(11..23).unwrap_or(&r.timestamp_utc);
-    let is_success = matches!(r.properties.get("LogSubLevel"), Some(LogValue::Text(s)) if s == "Success");
-    let label = if is_success { "SUCCESS" } else { r.level.as_str() };
-    if colorize {
-        let code = if is_success {
-            "\x1b[92;1m"
-        } else {
-            match r.level {
-                LogLevel::Trace => "\x1b[90m",
-                LogLevel::Debug => "\x1b[36m",
-                LogLevel::Info => "\x1b[32m",
-                LogLevel::Warn => "\x1b[33m",
-                LogLevel::Error => "\x1b[31m",
-                LogLevel::Fatal => "\x1b[35;1m",
-                LogLevel::Off => "",
-            }
-        };
-        format!("{code}{ts} | {label:<7}\x1b[0m | {} - {}", r.logger, r.message)
-    } else {
-        format!("{ts} | {label:<7} | {} - {}", r.logger, r.message)
-    }
+unsafe fn take_c_bytes(text: ffi::Text<'static>) -> Vec<u8> {
+    let bytes = text.bytes().map(<[u8]>::to_vec).unwrap_or_default();
+    ffi::lf_free(text);
+    bytes
 }
 
 pub fn serialize_record(r: &LogRecord) -> String {
-    let mut out = String::with_capacity(256);
-    out.push('{');
-    push_kv_str(&mut out, "timestampUtc", &r.timestamp_utc, false);
-    push_kv_str(&mut out, "level", r.level.as_str(), true);
-    push_kv_str(&mut out, "logger", &r.logger, true);
-    push_kv_str(&mut out, "message", &r.message, true);
-    if let Some(ref run) = r.run_id {
-        push_kv_str(&mut out, "runId", run, true);
-    }
-    push_kv_str(&mut out, "machine", &r.machine, true);
-    push_kv_str(&mut out, "application", &r.application, true);
-    out.push_str(",\"processId\":");
-    out.push_str(&r.process_id.to_string());
-    if let Some(ref st) = r.stage {
-        push_kv_str(&mut out, "stage", st, true);
-    }
-    if let Some(ms) = r.elapsed_ms {
-        if ms.is_finite() {
-            out.push_str(&format!(",\"elapsedMs\":{ms:.3}"));
-        } else {
-            out.push_str(",\"elapsedMs\":null");
-        }
-    }
-    if let Some(ref ex) = r.exception {
-        push_kv_str(&mut out, "exception", ex, true);
-    }
-
-    out.push_str(",\"properties\":{");
-    let mut first = true;
-    for (k, v) in &r.properties {
-        if !first {
-            out.push(',');
-        }
-        first = false;
-        push_json_str(&mut out, k);
-        out.push(':');
-        match v {
-            LogValue::Null => out.push_str("null"),
-            LogValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-            LogValue::Int(i) => out.push_str(&i.to_string()),
-            LogValue::Float(f) => {
-                if f.is_finite() {
-                    out.push_str(&f.to_string());
-                } else {
-                    out.push_str("null");
-                }
-            }
-            LogValue::Text(s) => push_json_str(&mut out, s),
-            LogValue::Quantity {
-                kind,
-                si_value,
-                display_unit,
-                standard_uncertainty,
-            } => {
-                out.push_str("{\"version\":1,");
-                push_kv_str(&mut out, "kind", kind, false);
-                if si_value.is_finite() {
-                    out.push_str(&format!(",\"siValue\":{si_value}"));
-                } else {
-                    out.push_str(",\"siValue\":null");
-                }
-                if let Some(ref du) = display_unit {
-                    push_kv_str(&mut out, "displayUnit", du, true);
-                }
-                if let Some(unc) = standard_uncertainty {
-                    if unc.is_finite() {
-                        out.push_str(&format!(",\"standardUncertainty\":{unc}"));
-                    } else {
-                        out.push_str(",\"standardUncertainty\":null");
-                    }
-                }
-                out.push('}');
-            }
-        }
-    }
-    out.push('}');
-
-    out.push_str(",\"artifacts\":[");
-    for (idx, a) in r.artifacts.iter().enumerate() {
-        if idx > 0 {
-            out.push(',');
-        }
-        out.push('{');
-        push_kv_str(&mut out, "kind", &a.kind, false);
-        push_kv_str(&mut out, "path", &a.path, true);
-        if let Some(ref lbl) = a.label {
-            push_kv_str(&mut out, "label", lbl, true);
-        }
-        if let Some(ref mime) = a.mime_type {
-            push_kv_str(&mut out, "mimeType", mime, true);
-        }
-        out.push('}');
-    }
-    out.push_str("]}");
-    out
+    let json = with_c_record(r, |r| unsafe { take_c_bytes(ffi::lf_record_to_json(r)) });
+    String::from_utf8(json).unwrap_or_default()
 }
 
-fn push_kv_str(out: &mut String, key: &str, val: &str, comma: bool) {
-    if comma {
-        out.push(',');
-    }
-    push_json_str(out, key);
-    out.push(':');
-    push_json_str(out, val);
+pub fn gzip_compress(data: &[u8]) -> Vec<u8> {
+    unsafe { take_c_bytes(ffi::lf_gzip(data.as_ptr(), data.len())) }
 }
 
-fn push_json_str(out: &mut String, s: &str) {
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
+pub fn crc32(data: &[u8]) -> u32 {
+    unsafe { ffi::lf_crc32(data.as_ptr(), data.len()) }
 }
 
 fn infer_mime(kind: &str, path: &str) -> &'static str {
@@ -2348,19 +1347,6 @@ fn infer_mime(kind: &str, path: &str) -> &'static str {
     }
 }
 
-fn default_hostname() -> String {
-    std::env::var("COMPUTERNAME")
-        .or_else(|_| std::env::var("HOSTNAME"))
-        .unwrap_or_else(|_| "rust-host".to_string())
-}
-
-fn unix_epoch_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
 fn next_correlation_hex() -> String {
     static SEQ: AtomicU64 = AtomicU64::new(1);
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
@@ -2369,104 +1355,6 @@ fn next_correlation_hex() -> String {
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(0);
     format!("{:08x}{:08x}", (nanos ^ 0x9e37_79b9) as u32, seq as u32)
-}
-
-fn format_redacted_value(raw: &str, mode: RedactionMode, hmac_key: &str) -> String {
-    match mode {
-        RedactionMode::Erase => "[REDACTED]".to_string(),
-        RedactionMode::Mask => {
-            let chars: Vec<char> = raw.chars().collect();
-            if chars.len() <= 4 {
-                "****".to_string()
-            } else {
-                let tail: String = chars[chars.len() - 4..].iter().collect();
-                format!("***{tail}")
-            }
-        }
-        RedactionMode::HmacHash => {
-            let key = if hmac_key.is_empty() { "logforge-default-redaction-key" } else { hmac_key };
-            let mac = sdk_hmac_sha256(key.as_bytes(), raw.as_bytes());
-            let mut hex = String::with_capacity(16);
-            for b in &mac[..8] {
-                hex.push_str(&format!("{b:02x}"));
-            }
-            format!("hmac:{hex}")
-        }
-    }
-}
-
-fn sdk_hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
-    let mut kb = [0u8; 64];
-    if key.len() > 64 {
-        kb[..32].copy_from_slice(&sdk_sha256(key));
-    } else {
-        kb[..key.len()].copy_from_slice(key);
-    }
-    let mut ipad = [0x36u8; 64];
-    let mut opad = [0x5cu8; 64];
-    for i in 0..64 {
-        ipad[i] ^= kb[i];
-        opad[i] ^= kb[i];
-    }
-    let mut inner = Vec::with_capacity(64 + data.len());
-    inner.extend_from_slice(&ipad);
-    inner.extend_from_slice(data);
-    let ih = sdk_sha256(&inner);
-    let mut outer = Vec::with_capacity(64 + 32);
-    outer.extend_from_slice(&opad);
-    outer.extend_from_slice(&ih);
-    sdk_sha256(&outer)
-}
-
-fn sdk_sha256(data: &[u8]) -> [u8; 32] {
-    const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
-    ];
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
-    ];
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut msg = data.to_vec();
-    msg.push(0x80);
-    while (msg.len() % 64) != 56 { msg.push(0); }
-    msg.extend_from_slice(&bit_len.to_be_bytes());
-    for chunk in msg.chunks_exact(64) {
-        let mut w = [0u32; 64];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([chunk[i*4], chunk[i*4+1], chunk[i*4+2], chunk[i*4+3]]);
-        }
-        for i in 16..64 {
-            let s0 = w[i-15].rotate_right(7) ^ w[i-15].rotate_right(18) ^ (w[i-15] >> 3);
-            let s1 = w[i-2].rotate_right(17) ^ w[i-2].rotate_right(19) ^ (w[i-2] >> 10);
-            w[i] = w[i-16].wrapping_add(s0).wrapping_add(w[i-7]).wrapping_add(s1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let t2 = s0.wrapping_add(maj);
-            hh = g; g = f; f = e; e = d.wrapping_add(t1);
-            d = c; c = b; b = a; a = t1.wrapping_add(t2);
-        }
-        let add = [a, b, c, d, e, f, g, hh];
-        for i in 0..8 { h[i] = h[i].wrapping_add(add[i]); }
-    }
-    let mut out = [0u8; 32];
-    for (i, val) in h.iter().enumerate() {
-        out[i*4..i*4+4].copy_from_slice(&val.to_be_bytes());
-    }
-    out
 }
 
 #[cfg(feature = "disable_all")]
@@ -2635,42 +1523,21 @@ macro_rules! lf_catch {
     }};
 }
 
-fn iso_utc(at: SystemTime) -> String {
-    let dur = at.duration_since(UNIX_EPOCH).unwrap_or_default();
-    let total_secs = dur.as_secs() as i64;
-    let millis = dur.subsec_millis();
-    let days = total_secs.div_euclid(86400);
-    let rem = total_secs.rem_euclid(86400);
-    let hour = rem / 3600;
-    let min = (rem % 3600) / 60;
-    let sec = rem % 60;
-    let (year, month, day) = civil_from_days(days);
-    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}.{millis:03}Z")
-}
-
 // Howard Hinnant civil-from-days algorithm
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719468;
-    let era = if z >= 0 { z } else { z - 146096 } / 146097;
-    let doe = (z - era * 146097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = y + if m <= 2 { 1 } else { 0 };
-    (year, m as u32, d as u32)
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::io::{BufRead, BufReader};
     use std::net::TcpListener;
-    use std::sync::{Arc, Mutex as StdMutex};
+    use std::sync::{Arc, Mutex, Mutex as StdMutex};
 
-    static TEST_GATE: OnceLock<StdMutex<()>> = OnceLock::new();
+    fn unix_epoch_secs() -> u64 {
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs()
+    }
+
+    static TEST_GATE: std::sync::OnceLock<StdMutex<()>> = std::sync::OnceLock::new();
     fn test_lock() -> std::sync::MutexGuard<'static, ()> {
         TEST_GATE.get_or_init(|| StdMutex::new(())).lock().unwrap()
     }
@@ -3283,6 +2150,120 @@ mod tests {
     }
 
     #[test]
+    fn records_reach_sinks_and_patchers_whole() {
+        let _g = test_lock();
+        Log::clear_sinks();
+        Log::configure(LogConfig { machine: "BOX".into(), ..LogConfig::default() });
+        Log::add_patcher(|r| {
+            assert!(r.properties.contains_key("Voltage") && r.artifacts.len() == 1);
+            r.message.push_str(" ü");
+            r.exception = Some(String::new());
+            r.artifacts[0].label = None;
+            r.properties.remove("Gone");
+        });
+        let seen = Arc::new(Mutex::new(Vec::<LogRecord>::new()));
+        let seen_c = Arc::clone(&seen);
+        Log::add_sink(move |r| seen_c.lock().unwrap().push(r.clone()));
+        let mut stage = Log::stage(
+            "Measure",
+            [
+                (
+                    "Voltage",
+                    LogValue::Quantity {
+                        kind: "si.voltage".into(),
+                        si_value: 1.0 / 3.0,
+                        display_unit: Some("V".into()),
+                        standard_uncertainty: Some(0.125),
+                    },
+                ),
+                ("Nothing", LogValue::Null),
+                ("Yes", LogValue::Bool(true)),
+                ("Least", LogValue::Int(i64::MIN)),
+                ("Empty", LogValue::from("")),
+                ("Gone", LogValue::from(1)),
+            ],
+        );
+        stage.attach_artifact("screenshot", "a.png", Some("A"));
+        stage.fail("why");
+        stage.finish();
+        let seen = seen.lock().unwrap();
+        let r = &seen[0];
+        assert_eq!((r.level, r.logger.as_str(), r.machine.as_str()), (LogLevel::Error, "rust-app", "BOX"));
+        assert!(r.message.starts_with("Stage 'Measure' failed after ") && r.message.ends_with("ms: why ü"), "{}", r.message);
+        assert_eq!((r.exception.as_deref(), r.run_id.as_deref(), r.stage.as_deref()), (Some(""), None, Some("Measure")));
+        assert!(r.elapsed_ms.is_some() && r.process_id == std::process::id());
+        assert_eq!(r.thread_id, format!("{:?}", thread::current().id()));
+        assert_eq!(r.artifacts[0].path, "a.png");
+        assert_eq!((r.artifacts[0].label.as_deref(), r.artifacts[0].mime_type.as_deref()), (None, Some("image/png")));
+        assert_eq!(
+            format!("{:?}", r.properties),
+            "{\"Empty\": Text(\"\"), \"Least\": Int(-9223372036854775808), \"Nothing\": Null, \"Voltage\": Quantity { kind: \"si.voltage\", \
+             si_value: 0.3333333333333333, display_unit: Some(\"V\"), standard_uncertainty: Some(0.125) }, \"Yes\": Bool(true)}"
+        );
+        assert!(serialize_record(r).contains("\"siValue\":0.3333333333333333"));
+        Log::clear_sinks();
+    }
+
+    #[test]
+    fn a_panic_in_a_sink_reaches_the_caller() {
+        let _g = test_lock();
+        Log::clear_sinks();
+        Log::configure(LogConfig::default());
+        let dropped = Arc::new(());
+        let held = Arc::clone(&dropped);
+        Log::add_sink(move |r| {
+            let _ = &held;
+            if r.message == "bad" {
+                panic!("sink");
+            }
+        });
+        Log::info("good", vec![]);
+        let caught = catch_unwind(|| Log::info("bad", vec![])).unwrap_err();
+        assert_eq!(caught.downcast_ref::<&str>(), Some(&"sink"));
+        Log::info("good again", vec![]);
+        assert_eq!(Arc::strong_count(&dropped), 2);
+        Log::clear_sinks();
+        assert_eq!(Arc::strong_count(&dropped), 1);
+    }
+
+    #[test]
+    fn http_endpoint_gets_one_post_per_record() {
+        use std::io::{Read, Write};
+        let _g = test_lock();
+        Log::clear_sinks();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut request = Vec::new();
+            let mut part = [0u8; 4096];
+            while !request.ends_with(b"}\n") {
+                match stream.read(&mut part) {
+                    Ok(n) if n > 0 => request.extend_from_slice(&part[..n]),
+                    _ => break,
+                }
+            }
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").unwrap();
+            String::from_utf8(request).unwrap()
+        });
+        Log::configure(LogConfig { http_endpoint: Some(format!("http://{address}")), ..LogConfig::default() });
+        Log::info("posted", vec![]);
+        Log::shutdown();
+        let request = server.join().unwrap();
+        assert!(request.starts_with("POST /api/ingest HTTP/1.1\r\n") && request.contains("\"message\":\"posted\""), "{request}");
+    }
+
+    #[test]
+    fn checksum_and_gzip() {
+        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+        let packed = gzip_compress(b"abcabcabc");
+        assert_eq!(packed[..3], [0x1F, 0x8B, 8]);
+        assert_eq!(packed[packed.len() - 8..packed.len() - 4], crc32(b"abcabcabc").to_le_bytes());
+        assert!(gzip_compress(&[]).len() >= 18);
+    }
+
+    #[test]
     fn shutdown_is_quick_when_the_viewer_is_missing() {
         let _g = test_lock();
         Log::clear_sinks();
@@ -3292,7 +2273,7 @@ mod tests {
         let viewer = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = viewer.local_addr().unwrap();
         let mut waiting = Vec::new();
-        while let Ok(client) = TcpStream::connect_timeout(&address, Duration::from_millis(200)) {
+        while let Ok(client) = std::net::TcpStream::connect_timeout(&address, Duration::from_millis(200)) {
             waiting.push(client);
         }
 

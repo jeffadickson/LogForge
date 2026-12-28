@@ -1,0 +1,4 @@
+{
+    global: lf_*;
+    local: *;
+};

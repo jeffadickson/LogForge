@@ -27,8 +27,8 @@ Costs on a cloud machine, Clang 19 with -O2, 300,000 records with one property t
 per record.
 
 Checked: `sdks/cpp/tests/test_logforge.cpp` with asserts on (Clang 19, GCC 13; thread, address and undefined behavior sanitizers), `fuzz_logforge.cpp` for 20 s with each
-sanitizer; both compile for Windows and Mac. JSON strings compared with the old code on 200,000 random ones. A Release build of the test defines NDEBUG, which turns its asserts
-off, so build it without. `sdks/cpp26`'s test doesn't compile with Clang 19, with or without this change; its new `flush()` calls are untested. The tests of
+sanitizer; both compile for Windows and Mac. JSON strings compared with the old code on 200,000 random ones. The tests keep their asserts in a Release build (`#undef NDEBUG`); before December 27, 2026
+CMake's Release setting switched them off. `sdks/cpp26`'s test doesn't compile with Clang 19, with or without this change; its new `flush()` calls are untested. The tests of
 `.github/workflows/ci.yml`, cross-language ones included, haven't run, because that workflow is switched off.
 
 Native Windows, Clang 23.1.6, on a busy PC: commit ca04e907 passed 15 of 16 runs, see Priority. With the correction (a191e93b), 78 runs at full load:
@@ -72,10 +72,10 @@ subscribe afterwards, and an event in between never reached the browser. `WebSer
 Windows needs about 2 s to report a refused connection, and every record made two attempts. So the file grew by one record every 4 s, and a shutdown took 12 s with 5 records waiting in C#
 (4.2 s with one) and as long as it needed in C++ and Rust, which wait without a limit. Now a connection is tried twice only if one was open and broke. After a failed attempt that took 0.1 s or more, records go
 straight to the spool for 5 s (`ConnectPause`; `Connector` in Rust); without a spool folder the viewer doesn't get them, as before. A fast refusal, as on Linux, causes no pause. The same holds for the
-HTTP output of C#, Rust and Python. Connecting has a limit of 3 s in all four; only Python had one.
+HTTP output. Connecting has a limit of 3 s in all four; only Python had one.
 
 Each SDK has a test with a listener whose queue is full, which makes connecting slow on Linux too: 50 records, shutdown under 8 s, all in the file and in the spool, in order.
-On the old code it fails in C# and Python; it wasn't tried on the old C++ and Rust.
+On the old code it fails in C# and Python, and with the old C++ library under Rust it never ends. It wasn't tried on the old Rust port.
 
 ## State of the tests
 
@@ -83,6 +83,50 @@ Linux: all tests of the four SDKs (C++ also with thread, address and undefined b
 
 Native Windows, commit 32d558d on a busy PC, against main in brackets: C# 7 of 9 runs (8 of 9), Rust 9 of 9 (3 of 3), Python 0 of 9 (3 of 3, without the new test) and 8 of 8 with only the folder
 check corrected. The C# failures were network tests, once each: V2_ExtendedTransports ("TLS-TCP event missing"), which fails on main too and is still open, and
-WebServer_Api_Otlp_ArtifactSecurity_Sse, see the .NET viewer above. The priority calls of Python and C# work there, and no flush failed. The commits after 32d558d haven't run on Windows.
+WebServer_Api_Otlp_ArtifactSecurity_Sse, see the .NET viewer above.
 
-Next: run all four on Windows on a busy PC, then merge.
+Native Windows, commit f195caf (merged as 1304ab9), much of it at full load: C++ 14 of 14 runs, Rust 11 of 11, Python 11 of 11, C# 13 of 14 ("TLS-TCP event missing" again). A shutdown with a
+closed port takes 2.0 to 2.1 s in all four, with 1, 5 and 50 records waiting. The priority calls of Python and C# work there, and no flush failed.
+
+Open: "TLS-TCP event missing" in LogForge.Tests, about once in 10 runs on a busy Windows PC.
+
+## One library for all languages: C interface, and Rust on top of it (December 27, 2026)
+
+Jeff's decision: if Rust can use the C++ version without a penalty, the Rust port goes. It can, so `sdks/rust/logforge` is now a layer over the C++ version. C# and Python keep their
+own versions. Whether Go gets a layer isn't decided.
+
+- **`sdks/c`**: `include/logforge_c.h` (32 functions, `lf_`), `src/logforge_c.cpp`, `build.py` and a README with the use from C, the build and the order in which Rust looks for a library.
+  Structs that may grow carry `struct_size`, or are filled by an init function. Text is a pointer with a length. No exception leaves the library.
+- **`sdks/rust/logforge`**: `build.rs` finds or compiles the library, `src/ffi.rs` holds the declarations, `src/lib.rs` the same public API as before. The level is read through
+  `lf_level_address()`, so a call below the level never enters the library. Sinks and patchers run in the caller, as before (`SinkThread::Caller`). A panic in one is caught, and goes on
+  after the C++ code has returned. The final flush is registered with `atexit`, because a Windows DLL can't wait for its thread while it is unloaded.
+- **C++** got what only Rust had: the HMAC redaction, the HTTP transport, exact shortest numbers, more names for levels, a backtrace buffer with its own level that can be dumped by
+  hand, `*text*` as a module pattern. A sink may now run in several calling threads at once, as in Rust; `remove_sink` still waits for them.
+
+Differences for Rust programs:
+- Building needs a C++20 compiler, or a library made by `sdks/c/build.py`.
+- A full queue drops the oldest record, not the newest. `WhenFull::Wait` and `queue_max_bytes` are new.
+- A module rule holds for that module and what is below it, no longer for any name that contains the text; that is `*text*` now. Unknown level names in a filter are ignored instead of
+  meaning Info.
+- Sampling counts per logger, never drops Fatal, and picks other repeats after the first ones.
+- Very large and very small numbers are written as `1e+300` instead of with all digits. The readable console text is C++'s.
+- Rotated files are called `<file>.<number>.bak`, without the seconds. `machine` is the computer's name unless set.
+- The HTTP transport waits for the answer, up to 5 s, and puts the record into the spool if it isn't a success. Before, the answer wasn't looked at.
+- `set_enabled(true)` starts the output again after it was off. Records still waiting at the program's end are written.
+- Records from `dump_backtrace` carry the id of the thread that dumps them.
+
+Costs on a cloud machine, 300,000 records with 4 fields, old port and new layer: the call 0.47 to 0.9 and 0.46 to 0.8 microseconds, the complete file 2.3 to 3.0 and 1.8 to 2.5 per record. A shared
+library costs the same as a compiled-in one. A call below the level takes 0.42 instead of 0.31 nanoseconds. With a sink in the program, a call takes 1.6 to 2.1 instead of 1.5 microseconds.
+
+Checked:
+- Linux: the old port's 13 tests, unchanged, and 4 new ones, with the library compiled in and shared; the C++ tests with thread, address and undefined behavior sanitizers, 15 s of the
+  fuzz program; the C test with the last two; the Rust viewer's 27 tests; `tests/cross_language_e2e.py` with the new Rust layer. The JSON of old and new was compared on the same calls.
+- Windows on Intel/AMD, under Wine: the 17 Rust tests through the DLL, and the C test. Linux on ARM, emulated: the C test.
+- Only built, never run: Windows on ARM, both Macs.
+- The test for a missing viewer hangs with a library built before that correction, so it does catch the old C++ code. `build.rs` now warns when the library in `sdks/c/lib` is older than the source.
+- Not tried: Visual Studio's compiler (`build.rs` has a branch for it) and real Windows.
+
+`tests/mutation_runner.py`: the Rust mutants for redaction, backtrace and sampling are gone, because that code is; C++ has the same ones. The runner hasn't been run.
+
+Next: `cargo test` with Visual Studio's compiler and through the DLL, and `sdks/c/tests/test_c.c`, on real Windows. Then Jeff reviews; don't merge without Jeff's OK. The libraries aren't in the repository;
+a GitHub release would be the place for them, for Jeff to decide.

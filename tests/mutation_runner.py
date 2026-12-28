@@ -125,8 +125,8 @@ MUTANTS: list[Mutant] = [
     Mutant(
         "CPP-05", "cpp", "sdks/cpp/include/logforge.hpp",
         "Raise backtrace auto-dump threshold from >= Error to > Error (misses Error)",
-        "if (static_cast<int>(level) >= static_cast<int>(LogLevel::Error)) {\n                if (!st.backtrace_ring.empty()) {",
-        "if (static_cast<int>(level) > static_cast<int>(LogLevel::Error)) {\n                if (!st.backtrace_ring.empty()) {",
+        "if (level >= LogLevel::Error && st.backtrace_auto_dump) {",
+        "if (level > LogLevel::Error && st.backtrace_auto_dump) {",
         "cpp",
     ),
     Mutant(
@@ -139,8 +139,8 @@ MUTANTS: list[Mutant] = [
     Mutant(
         "CPP-07", "cpp", "sdks/cpp/include/logforge.hpp",
         "Bypass sink per-sink min_level check in deliver_record",
-        "if (static_cast<int>(rec.level) < static_cast<int>(s.min_level)) continue;",
-        "if (static_cast<int>(rec.level) < 0) continue;",
+        "if (rec.level < sink.min_level) return;",
+        "if (static_cast<int>(rec.level) < 0) return;",
         "cpp",
     ),
     Mutant(
@@ -158,33 +158,12 @@ MUTANTS: list[Mutant] = [
         "cpp",
     ),
 
-    # --- Rust SDK (sdks/rust/logforge/src/lib.rs) ---
-    Mutant(
-        "RS-SDK-01", "rust", "sdks/rust/logforge/src/lib.rs",
-        "Bypass Rust SDK secret redaction",
-        "if cfg.redact_enabled && !cfg.redact_keys.is_empty() {",
-        "if false && cfg.redact_enabled && !cfg.redact_keys.is_empty() {",
-        "rust_sdk",
-    ),
-    Mutant(
-        "RS-SDK-02", "rust", "sdks/rust/logforge/src/lib.rs",
-        "Raise Rust SDK backtrace auto-dump threshold (> Error instead of >= Error)",
-        "let bt_dump = if level >= LogLevel::Error {",
-        "let bt_dump = if level > LogLevel::Error {",
-        "rust_sdk",
-    ),
+    # --- Rust SDK (sdks/rust/logforge/src/lib.rs); redaction, backtrace and sampling are C++, see CPP-01, 05 and 04 ---
     Mutant(
         "RS-SDK-03", "rust", "sdks/rust/logforge/src/lib.rs",
         "Expand lf_first_n! boundary (< -> <=)",
         "if c < (($n) as u64) {",
         "if c <= (($n) as u64) {",
-        "rust_sdk",
-    ),
-    Mutant(
-        "RS-SDK-04", "rust", "sdks/rust/logforge/src/lib.rs",
-        "Shrink zap sampling_initial boundary (> -> >=)",
-        "if cnt > init && (thereafter == 0 || (cnt - init) % thereafter != 0) {",
-        "if cnt >= init && (thereafter == 0 || (cnt - init) % thereafter != 0) {",
         "rust_sdk",
     ),
 

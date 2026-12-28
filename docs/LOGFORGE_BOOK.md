@@ -159,6 +159,8 @@ traceSource.Listeners.Add(forge.CreateTraceListener("LegacyWorker"));
 ## Chapter 5 — Rust, Python & C++20 Static SDKs
 
 ### 5.1 Rust (`sdks/rust/logforge`)
+The crate is a Rust layer over the C++ version, called through the C interface in [`sdks/c`](../sdks/c/README.md). It needs a C++20 compiler (found by itself) or a ready-made library.
+
 ```rust
 use logforge::{lf_info, lf_warn, lf_success, lf_every_n, Log, LogConfig, RedactionMode};
 
@@ -212,6 +214,9 @@ int main() {
     LOGFORGE_SUCCESS("Homing complete");
 }
 ```
+
+### 5.4 Any language that can call C (`sdks/c`)
+[`logforge_c.h`](../sdks/c/include/logforge_c.h) offers the C++ version as a shared or static library with plain C functions. `python sdks/c/build.py` builds it for Windows, Linux and macOS, on Intel/AMD and ARM.
 
 ---
 
