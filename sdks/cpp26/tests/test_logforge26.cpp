@@ -1,3 +1,4 @@
+#undef NDEBUG // The checks are asserts, in a Release build too
 #include "logforge26.hpp"
 
 #include <cassert>

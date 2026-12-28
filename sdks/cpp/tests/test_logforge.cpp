@@ -1,3 +1,4 @@
+#undef NDEBUG // The checks are asserts, in a Release build too
 #include "logforge.hpp"
 
 #include <algorithm>
@@ -59,6 +60,185 @@ static void test_missing_viewer() {
     for (auto client : waiting) detail::close_socket(client);
     detail::close_socket(viewer);
     fs::remove_all(folder);
+}
+
+// Answers each of `answers` connections with one status line and returns the requests.
+class HttpServer {
+public:
+    explicit HttpServer(std::vector<std::string> answers) : answers_(std::move(answers)) {
+        logforge::detail::ensure_wsa();
+        listener_ = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        assert(bind(listener_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+        assert(listen(listener_, 16) == 0);
+#ifdef _WIN32
+        int size = sizeof(addr);
+#else
+        socklen_t size = sizeof(addr);
+#endif
+        assert(getsockname(listener_, reinterpret_cast<sockaddr*>(&addr), &size) == 0);
+        port_ = ntohs(addr.sin_port);
+        thread_ = std::thread([this] { run(); });
+    }
+
+    int port() const { return port_; }
+
+    std::vector<std::string> finish() {
+        thread_.join();
+        logforge::detail::close_socket(listener_);
+        return requests_;
+    }
+
+private:
+    void run() {
+        for (const auto& answer : answers_) {
+            fd_set ready;
+            FD_ZERO(&ready);
+            FD_SET(listener_, &ready);
+            timeval limit{};
+            limit.tv_sec = 30;
+            if (select(static_cast<int>(listener_) + 1, &ready, nullptr, nullptr, &limit) <= 0) return;
+            auto client = accept(listener_, nullptr, nullptr);
+            std::string request;
+            char part[1024];
+            while (request.size() < 4 || request.find("\r\n\r\n") == std::string::npos || request.back() != '\n' ||
+                   request.compare(request.size() - 4, 4, "\r\n\r\n") == 0) {
+                const auto n = recv(client, part, sizeof(part), 0);
+                if (n <= 0) break;
+                request.append(part, static_cast<size_t>(n));
+            }
+            requests_.push_back(request);
+            const std::string text = "HTTP/1.1 " + answer + "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            logforge::detail::send_all(client, text);
+            logforge::detail::close_socket(client);
+        }
+    }
+
+    std::vector<std::string> answers_;
+    std::vector<std::string> requests_;
+    logforge::detail::SocketHandle listener_ = logforge::detail::kInvalidSocket;
+    int port_ = 0;
+    std::thread thread_;
+};
+
+static void run_library_tests() {
+    using namespace logforge;
+    std::error_code ec;
+    Log::clear_sinks();
+    Log::shutdown();
+
+    // Numbers keep all their digits
+    for (double number : {0.1, 3.31, 123456789.125, 1.0 / 3.0, 1e300, -5e-324, 0.0, 42.0}) {
+        assert(std::strtod(detail::number_text(number).c_str(), nullptr) == number);
+    }
+    assert(detail::number_text(3.31) == "3.31" && detail::number_text(1234567.5) == "1234567.5");
+
+    // Tokens instead of secrets: values from Python's hmac module
+    assert(detail::hmac_token("key", "pw-123") == "hmac:c93f14b9497db12a");
+    assert(detail::hmac_token(std::string(70, 'k'), "3.31") == "hmac:4d5e0f82775d8000");
+    {
+        std::vector<LogRecord> seen;
+        LogConfig cfg;
+        cfg.redact_mode = RedactionMode::HmacHash;
+        cfg.redact_hmac_key = "key";
+        Log::configure(cfg);
+        Log::add_sink([&](const LogRecord& r) { seen.push_back(r); }, LogLevel::Trace, nullptr, SinkThread::Caller);
+        Log::info("hash", {{"password", std::string("pw-123")}});
+        cfg.redact_mode = RedactionMode::Mask;
+        Log::configure(cfg);
+        Log::info("mask", {{"password", std::string("ab\xC3\xBC\xC3\xBC\xC3\xBC\xC3\xBC")}});
+        assert(std::get<std::string>(seen.at(0).properties.at("password")) == "hmac:c93f14b9497db12a");
+        assert(std::get<std::string>(seen.at(1).properties.at("password")) == "***\xC3\xBC\xC3\xBC\xC3\xBC\xC3\xBC");
+        Log::clear_sinks();
+    }
+
+    // Levels per module: text anywhere in the name, and an off rule taken back
+    {
+        std::vector<std::string> seen;
+        LogConfig cfg;
+        cfg.filter_spec = "wrn,*codec*=dbg,Noisy=off";
+        Log::configure(cfg);
+        Log::add_sink([&](const LogRecord& r) { seen.push_back(r.message); }, LogLevel::Trace, nullptr, SinkThread::Caller);
+        auto say = [](const char* message, const char* logger, LogLevel level) {
+            Log::emit(level, message, std::nullopt, logger, std::nullopt, std::nullopt, {}, {});
+        };
+        say("inside", "app.Codec.h264", LogLevel::Debug);
+        say("below", "app.other", LogLevel::Info);
+        say("noisy", "Noisy", LogLevel::Fatal);
+        Log::enable("noisy");
+        say("quiet no more", "Noisy", LogLevel::Fatal);
+        assert((seen == std::vector<std::string>{"inside", "quiet no more"}));
+        Log::set_filter_spec("");
+        Log::clear_sinks();
+    }
+
+    // The backtrace that keeps only what wasn't logged
+    {
+        std::vector<std::string> seen;
+        LogConfig cfg;
+        cfg.minimum_level = LogLevel::Warn;
+        Log::configure(cfg);
+        Log::add_sink([&](const LogRecord& r) { seen.push_back(r.message); }, LogLevel::Trace, nullptr, SinkThread::Caller);
+        Log::enable_backtrace(2, LogLevel::Debug);
+        Log::debug("d1");
+        Log::debug("d2");
+        Log::debug("d3");
+        Log::info("above the level it keeps");
+        Log::warn("w");
+        Log::error("e");
+        assert((seen == std::vector<std::string>{"w", "e", "d2", "d3"}));
+        Log::enable_backtrace(2, LogLevel::Debug, false);
+        Log::debug("d4");
+        Log::error("e2");
+        assert(seen.back() == "e2");
+        assert(Log::dump_backtrace() == 1 && seen.back() == "d4");
+        Log::disable_backtrace();
+        Log::clear_sinks();
+    }
+
+    // One POST per record; what the server doesn't take waits in the spool and goes after the next record it takes
+    {
+        const auto spool = std::filesystem::temp_directory_path() / "logforge_cpp_http_spool";
+        std::filesystem::remove_all(spool, ec);
+        HttpServer server({"500 Down", "202 Accepted", "202 Accepted"});
+        LogConfig cfg;
+        cfg.http_endpoint = "http://127.0.0.1:" + std::to_string(server.port()) + "/logs";
+        cfg.spool_dir = spool.string();
+        Log::configure(cfg);
+        Log::info("one");
+        Log::info("two");
+        Log::shutdown();
+        const auto requests = server.finish();
+        assert(requests.size() == 3);
+        assert(requests[0].rfind("POST /logs HTTP/1.1\r\n", 0) == 0);
+        assert(requests[0].find("\"message\":\"one\"") != std::string::npos);
+        assert(requests[1].find("\"message\":\"two\"") != std::string::npos);
+        assert(requests[2].find("\"message\":\"one\"") != std::string::npos);
+        assert(!std::filesystem::exists(spool / "logforge-spool-http.ndjson"));
+        std::filesystem::remove_all(spool, ec);
+    }
+
+    // Two threads can be in one sink at once, and removing it waits for both
+    {
+        Log::configure(LogConfig{});
+        std::atomic<int> inside{0}, done{0};
+        const auto id = Log::add_sink([&](const LogRecord&) {
+            ++inside;
+            for (int i = 0; i < 3000 && inside < 2; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            ++done;
+        }, LogLevel::Trace, nullptr, SinkThread::Caller);
+        std::thread a([] { Log::info("a"); });
+        std::thread b([] { Log::info("b"); });
+        for (int i = 0; i < 3000 && inside < 2; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        assert(inside == 2);
+        assert(Log::remove_sink(id));
+        assert(done == 2);
+        a.join();
+        b.join();
+    }
 }
 
 static void run_unit_tests() {
@@ -824,6 +1004,7 @@ int main(int argc, char** argv) {
         return 0;
     }
 
+    run_library_tests();
     run_unit_tests();
     return 0;
 }

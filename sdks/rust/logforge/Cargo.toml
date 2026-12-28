@@ -7,7 +7,7 @@ repository = "https://github.com/jeffadickson/LogForge"
 homepage = "https://github.com/jeffadickson/LogForge"
 keywords = ["logging", "structured-logging", "sharpunits", "telemetry", "zero-deps"]
 categories = ["development-tools::debugging"]
-description = "Zero-dependency static-only structured logger SDK for LogForge with Tier-1 compile-time stripping, atomic zero-eval disabled fast paths, and SharpUnits support"
+description = "Static-only structured logger SDK for LogForge with Tier-1 compile-time stripping, atomic zero-eval disabled fast paths, and SharpUnits support, built on LogForge's C++ library"
 
 [features]
 default = []

@@ -23,9 +23,11 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -120,7 +122,8 @@ struct LogRecord {
 
 enum class RedactionMode {
     Erase = 0,
-    Mask = 1
+    Mask = 1,
+    HmacHash = 2 // The same value always gives the same token, so records can still be matched
 };
 
 enum class RollInterval {
@@ -170,6 +173,7 @@ struct LogConfig {
     bool flush_on_exit = true;
     std::optional<std::string> tcp_endpoint;
     std::optional<std::string> udp_endpoint;
+    std::optional<std::string> http_endpoint; // http://host:port/path; one POST per record. No https
     // The queue takes memory only for what waits in it. It is full at the first of these two limits.
     size_t queue_capacity = 1024 * 1024;
     uint64_t queue_max_bytes = 256ULL * 1024ULL * 1024ULL;
@@ -181,6 +185,7 @@ struct LogConfig {
     bool include_caller = false;
     bool redact_enabled = true;
     RedactionMode redact_mode = RedactionMode::Erase;
+    std::string redact_hmac_key = "logforge-default-redaction-key";
     bool deferred_async = false; // Without effect: the writer thread always does all the formatting
     std::vector<std::string> redact_keys = {
         "password", "passwd", "secret", "token", "api_key",
@@ -269,6 +274,26 @@ inline std::string infer_mime(const std::string& kind, const std::string& path) 
     return "application/octet-stream";
 }
 
+// The shortest text that gives the same number again
+inline void append_number(std::string& out, double v) {
+    char text[40];
+#if defined(__cpp_lib_to_chars) || defined(_MSC_VER) || (defined(_LIBCPP_VERSION) && _LIBCPP_VERSION >= 140000 && !defined(__APPLE__))
+    out.append(text, std::to_chars(text, text + sizeof(text), v).ptr);
+#else
+    for (int digits = 15; digits <= 17; ++digits) {
+        std::snprintf(text, sizeof(text), "%.*g", digits, v);
+        if (std::strtod(text, nullptr) == v) break;
+    }
+    out += text;
+#endif
+}
+
+inline std::string number_text(double v) {
+    std::string out;
+    append_number(out, v);
+    return out;
+}
+
 inline void append_json_string(std::string& out, std::string_view s) {
     out.push_back('"');
     size_t copied = 0; // What needs no escape goes in as a whole
@@ -343,9 +368,7 @@ inline std::string serialize_record(const LogRecord& r) {
                 out += std::to_string(v);
             } else if constexpr (std::is_same_v<T, double>) {
                 if (std::isfinite(v)) {
-                    std::ostringstream oss;
-                    oss << v;
-                    out += oss.str();
+                    append_number(out, v);
                 } else {
                     out += "null";
                 }
@@ -357,9 +380,8 @@ inline std::string serialize_record(const LogRecord& r) {
                 out.push_back(':');
                 append_json_string(out, v.kind);
                 if (std::isfinite(v.si_value)) {
-                    std::ostringstream oss;
-                    oss << v.si_value;
-                    out += ",\"siValue\":" + oss.str();
+                    out += ",\"siValue\":";
+                    append_number(out, v.si_value);
                 } else {
                     out += ",\"siValue\":null";
                 }
@@ -371,9 +393,8 @@ inline std::string serialize_record(const LogRecord& r) {
                 }
                 if (v.standard_uncertainty) {
                     if (std::isfinite(*v.standard_uncertainty)) {
-                        std::ostringstream uoss;
-                        uoss << *v.standard_uncertainty;
-                        out += ",\"standardUncertainty\":" + uoss.str();
+                        out += ",\"standardUncertainty\":";
+                        append_number(out, *v.standard_uncertainty);
                     } else {
                         out += ",\"standardUncertainty\":null";
                     }
@@ -475,10 +496,106 @@ private:
     Clock::time_point until_{};
 };
 
-// Keeps a removed sink from being called again. A sink may remove itself, so its own thread can lock it twice.
-struct SinkGate {
-    std::recursive_mutex mu;
-    bool removed = false;
+inline bool send_all(SocketHandle sock, std::string_view data) {
+#ifdef MSG_NOSIGNAL
+    constexpr int flags = MSG_NOSIGNAL; // A closed connection is an error here, not the end of the program
+#else
+    constexpr int flags = 0;
+#endif
+    while (!data.empty()) {
+        const auto n = send(sock, data.data(), static_cast<int>(std::min<size_t>(data.size(), 1 << 30)), flags);
+        if (n <= 0) return false;
+        data.remove_prefix(static_cast<size_t>(n));
+    }
+    return true;
+}
+
+// Posts one line and waits up to 5 s for the answer. True if it is 2xx.
+inline bool post_http(const std::string& url, const std::string& line, ConnectPause& pause) {
+    constexpr std::string_view scheme = "http://";
+    if (url.rfind(scheme, 0) != 0) return false;
+    std::string host = url.substr(scheme.size()), path = "/api/ingest";
+    if (const auto slash = host.find('/'); slash != std::string::npos) {
+        path = host.substr(slash);
+        host.resize(slash);
+    }
+    const auto colon = host.rfind(':');
+    const bool has_port = colon != std::string::npos && host.find(']', colon) == std::string::npos;
+    if (!pause.is_over()) return false;
+    const auto started_at = ConnectPause::Clock::now();
+    const SocketHandle sock = connect_tcp(has_port ? host : host + ":80");
+    if (sock == kInvalidSocket) {
+        pause.attempt_failed(started_at);
+        return false;
+    }
+#ifdef _WIN32
+    const DWORD limit = 5000;
+#else
+    timeval limit{};
+    limit.tv_sec = 5;
+#endif
+    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&limit), sizeof(limit));
+    std::string answer;
+    if (send_all(sock, "POST " + path + " HTTP/1.1\r\nHost: " + host + "\r\nContent-Type: application/x-ndjson\r\nContent-Length: " +
+                           std::to_string(line.size() + 1) + "\r\nConnection: close\r\n\r\n" + line + "\n")) {
+        char part[256];
+        while (answer.size() < 12) {
+            const auto n = recv(sock, part, sizeof(part), 0);
+            if (n <= 0) break;
+            answer.append(part, static_cast<size_t>(n));
+        }
+    }
+    close_socket(sock);
+    if (answer.empty()) pause.attempt_failed(started_at);
+    return answer.size() >= 12 && answer.rfind("HTTP/1.", 0) == 0 && answer[9] == '2';
+}
+
+// Keeps a removed sink from being called again. Several threads may be in a sink at once, and a sink may log or remove itself.
+class SinkGate {
+public:
+    class Visit {
+    public:
+        explicit Visit(SinkGate& gate) : gate_(gate) {
+            std::lock_guard<std::mutex> lk(gate_.mu_);
+            if (gate_.removed_) return;
+            inside().push_back(&gate_);
+            ++gate_.running_;
+            entered_ = true;
+        }
+        ~Visit() {
+            if (!entered_) return;
+            inside().pop_back();
+            std::lock_guard<std::mutex> lk(gate_.mu_);
+            --gate_.running_;
+            if (gate_.removed_) gate_.left_.notify_all();
+        }
+        Visit(const Visit&) = delete;
+        Visit& operator=(const Visit&) = delete;
+        explicit operator bool() const noexcept { return entered_; }
+
+    private:
+        SinkGate& gate_;
+        bool entered_ = false;
+    };
+
+    // Waits for the calls of other threads
+    void close() {
+        const auto own = std::count(inside().begin(), inside().end(), this);
+        std::unique_lock<std::mutex> lk(mu_);
+        removed_ = true;
+        left_.wait(lk, [&] { return running_ <= own; });
+    }
+
+private:
+    static std::vector<const SinkGate*>& inside() {
+        thread_local std::vector<const SinkGate*> gates;
+        return gates;
+    }
+
+    std::mutex mu_;
+    std::condition_variable left_;
+    std::ptrdiff_t running_ = 0;
+    bool removed_ = false;
 };
 
 struct SinkEntry {
@@ -492,9 +609,8 @@ struct SinkEntry {
 
 inline void call_sink(const SinkEntry& sink, const LogRecord& rec) {
     if (rec.level < sink.min_level) return;
-    std::lock_guard<std::recursive_mutex> lk(sink.gate->mu);
-    if (sink.gate->removed || (sink.filter && !sink.filter(rec))) return;
-    sink.fn(rec);
+    const SinkGate::Visit visit(*sink.gate);
+    if (visit && (!sink.filter || sink.filter(rec))) sink.fn(rec);
 }
 
 // The settings that a record is made with. Records share it until a setting changes.
@@ -553,13 +669,13 @@ inline std::string trim_ascii(std::string_view s) {
 
 inline std::optional<LogLevel> parse_level_str(std::string_view s) {
     auto k = lower_ascii(trim_ascii(s));
-    if (k == "trace") return LogLevel::Trace;
-    if (k == "debug") return LogLevel::Debug;
-    if (k == "info" || k == "success") return LogLevel::Info;
-    if (k == "warn" || k == "warning") return LogLevel::Warn;
-    if (k == "error") return LogLevel::Error;
-    if (k == "fatal") return LogLevel::Fatal;
-    if (k == "off") return LogLevel::Off;
+    if (k == "trace" || k == "trc") return LogLevel::Trace;
+    if (k == "debug" || k == "dbg") return LogLevel::Debug;
+    if (k == "info" || k == "inf" || k == "success") return LogLevel::Info;
+    if (k == "warn" || k == "wrn" || k == "warning") return LogLevel::Warn;
+    if (k == "error" || k == "err") return LogLevel::Error;
+    if (k == "fatal" || k == "ftl" || k == "crit" || k == "critical") return LogLevel::Fatal;
+    if (k == "off" || k == "none") return LogLevel::Off;
     return std::nullopt;
 }
 
@@ -617,8 +733,9 @@ inline bool module_matches_pattern(std::string_view logger_name, std::string_vie
     if (pattern.empty()) return true;
     auto l_mod = lower_ascii(logger_name);
     auto l_pat = lower_ascii(pattern);
-    if (!l_pat.empty() && l_pat.back() == '*') {
+    if (l_pat.back() == '*') { // "net*" at the start, "*net*" anywhere
         l_pat.pop_back();
+        if (!l_pat.empty() && l_pat.front() == '*') return l_mod.find(l_pat.substr(1)) != std::string::npos;
         return l_mod.rfind(l_pat, 0) == 0;
     }
     if (l_mod == l_pat) return true;
@@ -640,11 +757,11 @@ inline std::string format_value_inline(const Value& val) {
         } else if constexpr (std::is_same_v<T, int64_t>) {
             oss << v;
         } else if constexpr (std::is_same_v<T, double>) {
-            oss << v;
+            oss << number_text(v);
         } else if constexpr (std::is_same_v<T, std::string>) {
             oss << v;
         } else if constexpr (std::is_same_v<T, QuantityValue>) {
-            oss << v.si_value << ' ' << v.display_unit.value_or("SI");
+            oss << number_text(v.si_value) << ' ' << v.display_unit.value_or("SI");
         }
     }, val);
     return oss.str();
@@ -697,6 +814,69 @@ inline std::string format_pretty_console(const LogRecord& rec, bool colorize) {
     return oss.str();
 }
 
+// SHA-256 (FIPS 180-4) and HMAC (RFC 2104), for RedactionMode::HmacHash
+inline std::array<uint8_t, 32> sha256(std::string data) {
+    static constexpr uint32_t k[64] = {
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2};
+    uint32_t h[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
+    const uint64_t bits = static_cast<uint64_t>(data.size()) * 8;
+    data.push_back(static_cast<char>(0x80));
+    while (data.size() % 64 != 56) data.push_back('\0');
+    for (int shift = 56; shift >= 0; shift -= 8) data.push_back(static_cast<char>((bits >> shift) & 0xFF));
+    auto rotate = [](uint32_t v, int n) { return (v >> n) | (v << (32 - n)); };
+    for (size_t at = 0; at < data.size(); at += 64) {
+        uint32_t w[64];
+        for (size_t i = 0; i < 16; ++i) {
+            w[i] = 0;
+            for (size_t b = 0; b < 4; ++b) w[i] = (w[i] << 8) | static_cast<uint8_t>(data[at + i * 4 + b]);
+        }
+        for (size_t i = 16; i < 64; ++i) {
+            const uint32_t s0 = rotate(w[i - 15], 7) ^ rotate(w[i - 15], 18) ^ (w[i - 15] >> 3);
+            const uint32_t s1 = rotate(w[i - 2], 17) ^ rotate(w[i - 2], 19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        }
+        uint32_t v[8];
+        std::copy(std::begin(h), std::end(h), v);
+        for (size_t i = 0; i < 64; ++i) {
+            const uint32_t s1 = rotate(v[4], 6) ^ rotate(v[4], 11) ^ rotate(v[4], 25);
+            const uint32_t t1 = v[7] + s1 + ((v[4] & v[5]) ^ (~v[4] & v[6])) + k[i] + w[i];
+            const uint32_t s0 = rotate(v[0], 2) ^ rotate(v[0], 13) ^ rotate(v[0], 22);
+            const uint32_t t2 = s0 + ((v[0] & v[1]) ^ (v[0] & v[2]) ^ (v[1] & v[2]));
+            std::copy_backward(v, v + 7, v + 8);
+            v[4] += t1;
+            v[0] = t1 + t2;
+        }
+        for (size_t i = 0; i < 8; ++i) h[i] += v[i];
+    }
+    std::array<uint8_t, 32> out{};
+    for (size_t i = 0; i < 32; ++i) out[i] = static_cast<uint8_t>(h[i / 4] >> (24 - 8 * (i % 4)));
+    return out;
+}
+
+inline std::string hmac_token(std::string key, const std::string& value) {
+    if (key.empty()) key = "logforge-default-redaction-key";
+    auto as_text = [](const std::array<uint8_t, 32>& bytes) { return std::string(bytes.begin(), bytes.end()); };
+    if (key.size() > 64) key = as_text(sha256(key));
+    key.resize(64, '\0');
+    std::string inner = key, outer = key;
+    for (char& c : inner) c = static_cast<char>(c ^ 0x36);
+    for (char& c : outer) c = static_cast<char>(c ^ 0x5c);
+    const auto hash = sha256(outer + as_text(sha256(inner + value)));
+    std::string out = "hmac:";
+    for (size_t i = 0; i < 8; ++i) {
+        out.push_back("0123456789abcdef"[hash[i] >> 4]);
+        out.push_back("0123456789abcdef"[hash[i] & 15]);
+    }
+    return out;
+}
+
 inline void redact_record_if_enabled(LogRecord& rec, const LogConfig& cfg) {
     if (!cfg.redact_enabled || cfg.redact_keys.empty() || rec.properties.empty()) return;
     std::vector<std::string> lower_keys;
@@ -710,8 +890,21 @@ inline void redact_record_if_enabled(LogRecord& rec, const LogConfig& cfg) {
             if (!rk.empty() && lk == rk) {
                 if (cfg.redact_mode == RedactionMode::Mask) {
                     auto raw = format_value_inline(v);
-                    std::string masked = raw.size() <= 4 ? "****" : ("***" + raw.substr(raw.size() - 4));
+                    std::string masked = "****";
+                    if (raw.size() > 4) {
+                        size_t from = raw.size(); // The last four characters, which can be longer in UTF-8
+                        for (int left = 4; left > 0 && from > 0;) {
+                            if ((static_cast<unsigned char>(raw[--from]) & 0xC0) != 0x80) --left;
+                        }
+                        if (from > 0) masked = "***" + raw.substr(from);
+                    }
                     v = Value(std::move(masked));
+                } else if (cfg.redact_mode == RedactionMode::HmacHash) {
+                    // A quantity's number without its unit, and nothing for null, as in the other languages
+                    std::string raw;
+                    if (const auto* quantity = std::get_if<QuantityValue>(&v)) raw = number_text(quantity->si_value);
+                    else if (!std::holds_alternative<std::monostate>(v)) raw = format_value_inline(v);
+                    v = Value(hmac_token(cfg.redact_hmac_key, raw));
                 } else {
                     v = Value(std::string("[REDACTED]"));
                 }
@@ -727,9 +920,15 @@ inline LogRecord complete_record(PendingRecord&& pending, const RecordContext& c
     for (auto& [k, v] : pending.fields) {
         props[std::move(k)] = std::move(v);
     }
+    auto text_of = [&](const char* name, const char* other_name) -> const std::string* {
+        auto it = props.find(name);
+        if (it == props.end()) it = props.find(other_name);
+        return it == props.end() ? nullptr : std::get_if<std::string>(&it->second);
+    };
     std::optional<std::string> run_id = cfg.run_id;
-    if (auto it = props.find("RunId"); it != props.end() && std::holds_alternative<std::string>(it->second)) {
-        run_id = std::get<std::string>(it->second);
+    if (const auto* text = text_of("RunId", "runId")) run_id = *text;
+    if (!pending.stage) {
+        if (const auto* text = text_of("Stage", "stage")) pending.stage = *text;
     }
     return LogRecord{
         iso_utc(pending.time),
@@ -1180,7 +1379,7 @@ private:
             }
         }
         Line line;
-        if (!cfg_.console_enabled && !cfg_.file_path && !cfg_.tcp_endpoint && !cfg_.udp_endpoint) return line;
+        if (!cfg_.console_enabled && !cfg_.file_path && !cfg_.tcp_endpoint && !cfg_.udp_endpoint && !cfg_.http_endpoint) return line;
         line.json = serialize_record(record);
         if (cfg_.console_enabled && cfg_.console_pretty) line.pretty = format_pretty_console(record, cfg_.console_colorize);
         return line;
@@ -1314,15 +1513,8 @@ private:
                     if (tcp_sock_ == kInvalidSocket) tcp_pause_.attempt_failed(started_at);
                 }
                 if (tcp_sock_ != kInvalidSocket) {
-                    size_t sent = 0;
-                    bool ok = true;
-                    while (sent < payload.size()) {
-                        int n = send(tcp_sock_, payload.data() + sent, static_cast<int>(payload.size() - sent), 0);
-                        if (n <= 0) { ok = false; break; }
-                        sent += static_cast<size_t>(n);
-                    }
-                    if (ok) {
-                        drain_tcp_spool();
+                    if (send_all(tcp_sock_, payload)) {
+                        drain_spool("tcp", [&](const std::string& kept) { return send_all(tcp_sock_, kept + "\n"); });
                         delivered = true;
                         break;
                     }
@@ -1330,7 +1522,12 @@ private:
                     tcp_sock_ = kInvalidSocket;
                 }
             }
-            if (!delivered) enqueue_tcp_spool(line);
+            if (!delivered) enqueue_spool("tcp", line);
+        }
+        if (cfg_.http_endpoint) {
+            const auto post = [&](const std::string& text) { return post_http(*cfg_.http_endpoint, text, http_pause_); };
+            if (post(line)) drain_spool("http", post);
+            else enqueue_spool("http", line);
         }
         if (cfg_.udp_endpoint) {
             ensure_wsa();
@@ -1353,11 +1550,11 @@ private:
         }
     }
 
-    void enqueue_tcp_spool(const std::string& line) {
+    void enqueue_spool(const std::string& kind, const std::string& line) {
         if (!cfg_.spool_dir || cfg_.spool_dir->empty()) return;
         std::error_code ec;
         std::filesystem::create_directories(*cfg_.spool_dir, ec);
-        auto sp = std::filesystem::path(*cfg_.spool_dir) / "logforge-spool-tcp.ndjson";
+        auto sp = std::filesystem::path(*cfg_.spool_dir) / ("logforge-spool-" + kind + ".ndjson");
         uint64_t max_b = cfg_.max_spool_bytes > 0 ? cfg_.max_spool_bytes : (16ULL * 1024ULL * 1024ULL);
         uint64_t existing = std::filesystem::exists(sp, ec) ? std::filesystem::file_size(sp, ec) : 0;
         if (existing + line.size() + 1 > max_b) return;
@@ -1368,10 +1565,11 @@ private:
         }
     }
 
-    void drain_tcp_spool() {
-        if (!cfg_.spool_dir || cfg_.spool_dir->empty() || tcp_sock_ == kInvalidSocket) return;
+    template <typename Send>
+    void drain_spool(const std::string& kind, Send send_line) {
+        if (!cfg_.spool_dir || cfg_.spool_dir->empty()) return;
         std::error_code ec;
-        auto sp = std::filesystem::path(*cfg_.spool_dir) / "logforge-spool-tcp.ndjson";
+        auto sp = std::filesystem::path(*cfg_.spool_dir) / ("logforge-spool-" + kind + ".ndjson");
         if (!std::filesystem::exists(sp, ec)) return;
         std::vector<std::string> lines;
         {
@@ -1383,21 +1581,9 @@ private:
             }
         }
         std::filesystem::remove(sp, ec);
-        size_t sent_idx = 0;
-        for (; sent_idx < lines.size(); ++sent_idx) {
-            std::string payload = lines[sent_idx] + "\n";
-            size_t sent = 0;
-            bool ok = true;
-            while (sent < payload.size()) {
-                int n = send(tcp_sock_, payload.data() + sent, static_cast<int>(payload.size() - sent), 0);
-                if (n <= 0) { ok = false; break; }
-                sent += static_cast<size_t>(n);
-            }
-            if (!ok) break;
-        }
-        for (size_t k = sent_idx; k < lines.size(); ++k) {
-            enqueue_tcp_spool(lines[k]);
-        }
+        size_t sent = 0;
+        while (sent < lines.size() && send_line(lines[sent])) ++sent;
+        for (; sent < lines.size(); ++sent) enqueue_spool(kind, lines[sent]);
     }
 
     LogConfig cfg_;
@@ -1416,6 +1602,7 @@ private:
     std::thread worker_;
     SocketHandle tcp_sock_ = kInvalidSocket;
     ConnectPause tcp_pause_;
+    ConnectPause http_pause_;
     std::ofstream file_stream_;
     std::vector<char> file_buf_;
     bool file_dirty_ = false;
@@ -1453,6 +1640,8 @@ struct GlobalState {
     std::vector<FilterRule> filter_rules;
     bool backtrace_enabled = false;
     size_t backtrace_capacity = 0;
+    std::optional<LogLevel> backtrace_max_level; // Set: keeps only what isn't logged, up to this level
+    bool backtrace_auto_dump = true;
     std::deque<LogRecord> backtrace_ring;
     std::unordered_map<std::string, SampleBucket> sample_buckets;
     std::shared_ptr<Dispatcher> dispatcher;
@@ -1477,7 +1666,7 @@ struct GlobalState {
 
     bool needs_dispatcher() const {
         return config.enabled &&
-               (config.console_enabled || config.file_path || config.tcp_endpoint || config.udp_endpoint ||
+               (config.console_enabled || config.file_path || config.tcp_endpoint || config.udp_endpoint || config.http_endpoint ||
                 std::any_of(sinks.begin(), sinks.end(), [](const auto& sink) { return sink.thread == SinkThread::Writer; }));
     }
 };
@@ -1508,10 +1697,18 @@ inline std::atomic<int>& effective_min_level() {
 inline void recompute_effective_min_level(const GlobalState& st) noexcept {
     if (!st.config.enabled || (st.sinks.empty() && !st.dispatcher && !st.backtrace_enabled)) {
         effective_min_level().store(static_cast<int>(LogLevel::Off), std::memory_order_relaxed);
-    } else if (st.backtrace_enabled || !st.filter_rules.empty()) {
+    } else if (st.backtrace_enabled) {
         effective_min_level().store(static_cast<int>(LogLevel::Trace), std::memory_order_relaxed);
     } else {
-        effective_min_level().store(static_cast<int>(st.config.minimum_level), std::memory_order_relaxed);
+        // The lowest level that some module may log. A rule without a module replaces the minimum level.
+        int lowest = static_cast<int>(LogLevel::Off);
+        bool for_all = false;
+        for (const auto& rule : st.filter_rules) {
+            lowest = std::min(lowest, static_cast<int>(rule.level));
+            for_all = for_all || rule.prefix.empty();
+        }
+        if (!for_all) lowest = std::min(lowest, static_cast<int>(st.config.minimum_level));
+        effective_min_level().store(lowest, std::memory_order_relaxed);
     }
 }
 
@@ -1538,6 +1735,7 @@ inline bool sample_allow_locked(GlobalState& st, LogLevel lvl, const std::string
     auto now_sec = std::chrono::duration_cast<std::chrono::seconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
     std::string key = std::to_string(static_cast<int>(lvl)) + "|" + logger + "|" + msg;
+    if (st.sample_buckets.size() > 4096) st.sample_buckets.clear();
     auto& bucket = st.sample_buckets[key];
     if (bucket.second != now_sec) {
         bucket.second = now_sec;
@@ -1732,6 +1930,11 @@ public:
         st.disabled_modules.erase(
             std::remove(st.disabled_modules.begin(), st.disabled_modules.end(), module_prefix),
             st.disabled_modules.end());
+        const auto wanted = detail::lower_ascii(module_prefix);
+        std::erase_if(st.filter_rules, [&](const auto& rule) {
+            return rule.level == LogLevel::Off && !rule.prefix.empty() && detail::lower_ascii(rule.prefix) == wanted;
+        });
+        detail::recompute_effective_min_level(st);
     }
 
     static void enable_backtrace(size_t capacity = 64) {
@@ -1739,10 +1942,23 @@ public:
         std::lock_guard<std::mutex> lk(st.mu);
         st.backtrace_enabled = capacity > 0;
         st.backtrace_capacity = capacity;
+        st.backtrace_max_level.reset();
+        st.backtrace_auto_dump = true;
         while (st.backtrace_ring.size() > st.backtrace_capacity) {
             st.backtrace_ring.pop_front();
         }
         detail::recompute_effective_min_level(st);
+    }
+
+    // Keeps the last records that weren't logged because of their level, up to max_level. An error logs them after itself,
+    // unless auto_dump_on_error is off.
+    static void enable_backtrace(size_t capacity, LogLevel max_level, bool auto_dump_on_error = true) {
+        enable_backtrace(std::max<size_t>(1, capacity));
+        auto& st = detail::global_state();
+        std::lock_guard<std::mutex> lk(st.mu);
+        st.backtrace_ring.clear();
+        st.backtrace_max_level = max_level;
+        st.backtrace_auto_dump = auto_dump_on_error;
     }
 
     static void disable_backtrace() {
@@ -1878,7 +2094,7 @@ public:
         fields.emplace_back("MetricName", name);
         fields.emplace_back("MetricValue", value);
         std::ostringstream oss;
-        oss << "Metric " << name << "=" << value;
+        oss << "Metric " << name << "=" << detail::number_text(value);
         if (unit) {
             oss << ' ' << *unit;
             fields.emplace_back("MetricUnit", *unit);
@@ -1893,8 +2109,8 @@ public:
         if (!is_enabled(LogLevel::Info)) return;
         fields.emplace_back(name, QuantityValue{kind, si_value, display_unit, standard_uncertainty});
         std::ostringstream oss;
-        oss << "Quantity " << name << "=" << si_value << ' ' << display_unit.value_or("SI");
-        if (standard_uncertainty) oss << " +/- " << *standard_uncertainty;
+        oss << "Quantity " << name << "=" << detail::number_text(si_value) << ' ' << display_unit.value_or("SI");
+        if (standard_uncertainty) oss << " +/- " << detail::number_text(*standard_uncertainty);
         oss << " (" << kind << ')';
         emit(LogLevel::Info, oss.str(), std::nullopt, std::nullopt, std::nullopt, std::nullopt, {}, std::move(fields));
     }
@@ -1949,14 +2165,10 @@ public:
                 else if constexpr (std::is_same_v<T, bool>) return arg ? "true" : "false";
                 else if constexpr (std::is_same_v<T, int64_t>) return std::to_string(arg);
                 else if constexpr (std::is_same_v<T, double>) {
-                    std::ostringstream oss;
-                    oss << arg;
-                    return oss.str();
+                    return detail::number_text(arg);
                 } else if constexpr (std::is_same_v<T, std::string>) return arg;
                 else if constexpr (std::is_same_v<T, QuantityValue>) {
-                    std::ostringstream oss;
-                    oss << arg.si_value << (arg.display_unit ? (" " + *arg.display_unit) : "");
-                    return oss.str();
+                    return detail::number_text(arg.si_value) + (arg.display_unit ? (" " + *arg.display_unit) : "");
                 } else return "";
             }, v);
         };
@@ -2115,7 +2327,7 @@ public:
     }
 
     static void emit(LogLevel level,
-                     const std::string& message,
+                     std::string message,
                      std::optional<std::string> exception,
                      std::optional<std::string> logger,
                      std::optional<std::string> stage,
@@ -2128,10 +2340,10 @@ public:
         std::shared_ptr<const detail::RecordContext> context;
         std::vector<detail::SinkEntry> sinks;
         std::vector<detail::PatcherEntry> patchers;
-        std::deque<LogRecord> backtrace_dump;
         bool has_dispatcher = false;
         bool level_pass = false;
         bool bt_enabled = false;
+        bool dump_after = false;
         size_t bt_capacity = 0;
 
         {
@@ -2145,7 +2357,8 @@ public:
             level_pass = detail::module_level_allows(st, level, resolved_logger);
             bt_enabled = st.backtrace_enabled;
             bt_capacity = st.backtrace_capacity;
-            if (!level_pass && !bt_enabled) return;
+            if (!level_pass && (!bt_enabled || (st.backtrace_max_level && level > *st.backtrace_max_level))) return;
+            dump_after = st.backtrace_max_level.has_value();
             if (level_pass && level != LogLevel::Fatal && !detail::sample_allow_locked(st, level, resolved_logger, message)) {
                 return;
             }
@@ -2153,7 +2366,7 @@ public:
             // Only what the caller alone can give: the time, copies of the arguments, and the fields of its open scopes
             pending.time = std::chrono::system_clock::now();
             pending.level = level;
-            pending.message = message;
+            pending.message = std::move(message);
             pending.exception = std::move(exception);
             pending.logger = std::move(logger);
             pending.stage = std::move(stage);
@@ -2188,6 +2401,7 @@ public:
         }
         detail::redact_record_if_enabled(rec, context->config);
 
+        std::deque<LogRecord> backtrace_dump;
         if (bt_enabled) {
             std::lock_guard<std::mutex> lk(st.mu);
             if (!level_pass) {
@@ -2199,12 +2413,12 @@ public:
                 }
                 return;
             }
-            if (static_cast<int>(level) >= static_cast<int>(LogLevel::Error)) {
+            if (level >= LogLevel::Error && st.backtrace_auto_dump) {
                 if (!st.backtrace_ring.empty()) {
                     backtrace_dump = std::move(st.backtrace_ring);
                     st.backtrace_ring.clear();
                 }
-            } else if (bt_capacity > 0 && st.backtrace_enabled) {
+            } else if (bt_capacity > 0 && st.backtrace_enabled && !dump_after) {
                 if (st.backtrace_ring.size() >= st.backtrace_capacity) {
                     st.backtrace_ring.pop_front();
                 }
@@ -2212,11 +2426,12 @@ public:
             }
         }
 
+        if (dump_after) deliver_record(std::move(rec), sinks, has_dispatcher);
         for (auto& b_rec : backtrace_dump) {
             b_rec.properties["Backtrace"] = Value(true);
             deliver_record(std::move(b_rec), sinks, has_dispatcher);
         }
-        deliver_record(std::move(rec), sinks, has_dispatcher);
+        if (!dump_after) deliver_record(std::move(rec), sinks, has_dispatcher);
     }
 
 private:
@@ -2236,10 +2451,7 @@ private:
             if (st.dispatcher && !st.dispatcher->on_writer()) dispatcher = st.dispatcher;
         }
         if (dispatcher) dispatcher->flush(std::chrono::milliseconds(5000));
-        for (auto& sink : removed) {
-            std::lock_guard<std::recursive_mutex> lk(sink.gate->mu);
-            sink.gate->removed = true;
-        }
+        for (auto& sink : removed) sink.gate->close();
         return true;
     }
 

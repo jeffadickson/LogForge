@@ -13,3 +13,4 @@ build/
 *.zip
 *.png
 !docs/**/*.png
+sdks/c/lib/

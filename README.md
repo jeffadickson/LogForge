@@ -20,7 +20,7 @@ It ships **two complete, wire-compatible viewer & collector engines** — **.NET
 | **Screenshots & Playwright traces** | File paths in text | No | External links | No | **Inline PNG preview + lightbox + 1-click `playwright show-trace`** |
 | **Physical unit-aware queries (`SharpUnits`)** | No | No | No | No | **`SupplyVoltage>3000mV`, `ElapsedMs>0.5s`, `kind:si.voltage`** |
 | **Cross-language static SDKs** | .NET only | log4j / log4net XML | Vendor SDKs | N/A | **4 zero-dep static SDKs (C#, Rust, Python, C++20)** |
-| **Zero external dependencies** | Built-in | Heavy JVM | Heavy external DB | Native C++ | **100% self-contained (.NET 11 SDK / Rust stdlib / Python stdlib / C++20)** |
+| **Zero external dependencies** | Built-in | Heavy JVM | Heavy external DB | Native C++ | **100% self-contained (.NET 11 SDK / Rust stdlib + our C++ library / Python stdlib / C++20)** |
 
 ### What Makes LogForge Stand Out
 1. **True Zero-Performance-Hit Instrumentation**: Leave rich telemetry (`Log.Debug($"...")`, `lf_debug!`, `LOGFORGE_DEBUG`, `Log::stage`) everywhere in hot paths. When logging is disabled—or when no viewer/sink is attached—LogForge short-circuits on a single lock-free atomic check (`0` heap allocations in C#/Rust/C++ and `0` argument evaluations via `[InterpolatedStringHandler]` and macro guards).
@@ -59,6 +59,10 @@ Every LogForge static SDK unifies ergonomic highlights from **Loguru**, **spdlog
 | **Log Rate / Burst Sampling** | `glog`, `zap` | `EveryN` / `FirstN` + `SamplingInitial`/`Thereafter` | `lf_every_n!` / `lf_first_n!` + 1s `zap` sampler | `every_n` / `first_n` + 1s `zap` sampler | `LOGFORGE_EVERY_N` / `LOGFORGE_FIRST_N` + `zap` sampler |
 | **Retention & Compression** | Loguru file lifecycle | `FileRetentionCount`, `.gz` rotation | `file_retention` pruning | `file_retention`, `.gz` / `.zip` compression | `file_retention` pruning |
 | **Pretty Console & Caller** | Loguru color & `opt()` | `ConsolePretty`, `WithCaller`, `Success` | `console_pretty`, `lf_success!`, `module_path!`/`line!` | `opt(depth, lazy, diagnose)`, `console_pretty`, `success`, `await complete()` | `console_pretty`, `with_caller` (`std::source_location`), `success` / `LOGFORGE_SUCCESS` |
+
+### C interface and ready-made libraries ([sdks/c](sdks/c/README.md))
+
+The C++20 version as a shared or static library with plain C functions, for every language that can call C. The Rust SDK is built on it: `cargo build` compiles it with the C++ compiler it finds, or takes a library that `python sdks/c/build.py` made.
 
 ### C++26 Static Reflection SDK ([sdks/cpp26/include/logforge26.hpp](sdks/cpp26/include/logforge26.hpp))
 
