@@ -14,3 +14,4 @@ build/
 *.png
 !docs/**/*.png
 sdks/c/lib/
+*.egg-info/

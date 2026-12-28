@@ -3,11 +3,13 @@
 
     python sdks/c/build.py                       the shared libraries for all six systems, from any of them
     python sdks/c/build.py linux-x86_64 ...      only these
+    python sdks/c/build.py --local               the shared library for this computer, with its own compiler
     python sdks/c/build.py --static              the static library for this computer, with its own compiler
 
-The shared libraries need the Zig compiler: `zig` on the PATH, or `pip install ziglang`. They hold their own C++ library
+Those for other systems need the Zig compiler: `zig` on the PATH, or `pip install ziglang`. They hold their own C++ library
 and need nothing but the system itself.
-The static library leaves the C++ library to the program. On Windows, start this in a Visual Studio developer prompt.
+The static library leaves the C++ library to the program. On Windows, start this
+and --local in a Visual Studio developer prompt.
 """
 
 import argparse
@@ -70,9 +72,24 @@ def build_shared(name, out):
 
 
 def host_name():
-    system = {"Windows": "windows", "Darwin": "macos", "Linux": "linux"}[platform.system()]
+    system = {"win32": "windows", "darwin": "macos"}.get(sys.platform, sys.platform)
     machine = platform.machine().lower()
-    return f"{system}-{'aarch64' if machine in ('arm64', 'aarch64') else 'x86_64'}"
+    return f"{system}-{ {'amd64': 'x86_64', 'arm64': 'aarch64'}.get(machine, machine) }".replace(" ", "")
+
+
+def build_local(out):
+    folder = out / host_name()
+    folder.mkdir(parents=True, exist_ok=True)
+    if platform.system() == "Windows":
+        library = folder / "logforge_c.dll"
+        with tempfile.TemporaryDirectory() as work:
+            run(["cl", "/nologo", "/std:c++20", "/O2", "/EHsc", "/MT", "/LD", "/utf-8", "/DNOMINMAX", "/DNDEBUG", "/DLOGFORGE_C_BUILD_SHARED",
+                 *include_options("/I"), SOURCE, f"/Fe:{library}"], cwd=work)
+        return library
+    library = folder / ("liblogforge_c.dylib" if sys.platform == "darwin" else "liblogforge_c.so")
+    run([*os.environ.get("CXX", "c++").split(), "-std=c++20", "-O2", "-DNDEBUG", "-fPIC", "-fvisibility=hidden", "-pthread", "-shared",
+         *include_options("-I"), SOURCE, "-o", library])
+    return library
 
 
 def build_static(out):
@@ -96,6 +113,7 @@ def build_static(out):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("targets", nargs="*", metavar="target", help=", ".join(TARGETS))
+    parser.add_argument("--local", action="store_true", help="build the shared library for this computer with its own compiler")
     parser.add_argument("--static", action="store_true", help="build the static library for this computer instead")
     parser.add_argument("--out", type=Path, default=HERE / "lib", help="default: sdks/c/lib")
     options = parser.parse_args()
@@ -106,6 +124,8 @@ def main():
 
     if options.static:
         built = [build_static(out)]
+    elif options.local:
+        built = [build_local(out)]
     else:
         built = [build_shared(name, out) for name in options.targets or TARGETS]
     for file in built:

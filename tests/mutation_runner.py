@@ -85,13 +85,6 @@ MUTANTS: list[Mutant] = [
         "                    if not self._reraise:\n                        raise\n                    return self._default",
         "python",
     ),
-    Mutant(
-        "PY-08", "python", "sdks/python/logforge.py",
-        "Bypass file retention pruning limit",
-        "while len(rotated) > retention:",
-        "while len(rotated) > retention + 100:",
-        "python",
-    ),
 
     # --- C++20 SDK (sdks/cpp/include/logforge.hpp) ---
     Mutant(

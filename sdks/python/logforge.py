@@ -1,4 +1,4 @@
-"""Zero-dependency static-only structured logger SDK for LogForge (Python 3.10+).
+"""Static-only structured logger SDK for LogForge (Python 3.10+), on LogForge's own C library and nothing else.
 Includes zero-eval disabled fast paths, SharpUnits physical quantities,
 Loguru-style ergonomics (bind, catch, opt, patch, enable/disable, retention/compression, diagnose),
 plus industry flagship features: spdlog backtrace ring-buffer, pino secret redaction,
@@ -11,10 +11,10 @@ import asyncio
 import atexit
 from collections import deque
 import contextvars
+import ctypes
 import dataclasses
 import datetime
 import functools
-import gzip
 import hashlib
 import hmac
 import inspect
@@ -23,10 +23,10 @@ import logging
 import math
 import mimetypes
 import os
-import queue
+import platform
 import secrets
-import shutil
 import socket
+import struct
 import sys
 import threading
 import time
@@ -34,7 +34,6 @@ import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
-import zipfile
 from typing import Any, Callable, Iterable, Optional
 
 _SCOPE_VAR: contextvars.ContextVar[tuple[dict[str, Any], ...]] = contextvars.ContextVar(
@@ -64,17 +63,6 @@ DEFAULT_REDACT_KEYS: tuple[str, ...] = (
     "credit_card",
     "ssn",
 )
-
-_ANSI_COLORS = {
-    "Trace": "\x1b[90m",
-    "Debug": "\x1b[36m",
-    "Info": "\x1b[32m",
-    "Success": "\x1b[92;1m",
-    "Warn": "\x1b[33m",
-    "Error": "\x1b[31m",
-    "Fatal": "\x1b[35;1m",
-}
-_ANSI_RESET = "\x1b[0m"
 
 _EFFECTIVE_MIN_LEVEL: int = 99
 
@@ -117,6 +105,8 @@ class LogConfig:
     redact_keys: tuple[str, ...] = DEFAULT_REDACT_KEYS
     sampling_initial: int = 0
     sampling_thereafter: int = 0
+    queue_max_bytes: int = 256 * 1024 * 1024
+    when_full: str = "drop_oldest"  # "drop_oldest" | "wait"
 
 
 def _infer_mime(kind: str, path: str) -> str:
@@ -128,19 +118,6 @@ def _infer_mime(kind: str, path: str) -> str:
     if kind == "playwright_trace":
         return "application/zip"
     return "application/octet-stream"
-
-
-def _parse_host_port(endpoint: str) -> Optional[tuple[str, int]]:
-    if ":" not in endpoint:
-        return None
-    host, port_s = endpoint.rsplit(":", 1)
-    try:
-        port = int(port_s)
-        if port > 0:
-            return host.strip(), port
-    except ValueError:
-        return None
-    return None
 
 
 def _parse_level_ord(raw: str, default: int = 2) -> int:
@@ -200,7 +177,12 @@ def _format_exception(exc: BaseException, diagnose: bool) -> str:
 
 
 def _format_redacted_value(raw: Any, mode: str, hmac_key: Optional[str]) -> str:
-    s = str(raw) if raw is not None else ""
+    if isinstance(raw, bool):
+        s = "true" if raw else "false"
+    elif isinstance(raw, (dict, list, tuple)):
+        s = json.dumps(_sanitize_json_value(raw), default=str, separators=(",", ":"), ensure_ascii=False)
+    else:
+        s = str(raw) if raw is not None else ""
     m = (mode or "erase").lower()
     if m == "mask":
         return "****" if len(s) <= 4 else f"***{s[-4:]}"
@@ -238,26 +220,8 @@ def _redact_record(record: dict[str, Any], cfg: LogConfig) -> None:
         )
 
 
-def _format_pretty_line(record: dict[str, Any], colorize: bool) -> str:
-    ts = str(record.get("timestampUtc", ""))[11:23]
-    props = record.get("properties") or {}
-    sub = props.get("LogSubLevel")
-    lvl_label = "SUCCESS" if sub == "Success" else str(record.get("level", "Info")).upper()
-    color_key = "Success" if sub == "Success" else str(record.get("level", "Info"))
-    logger_name = str(record.get("logger", "App"))
-    caller = ""
-    if "CallerFile" in props:
-        caller = f" ({props.get('CallerFile')}:{props.get('CallerLine', '?')})"
-    msg = str(record.get("message", ""))
-    if colorize:
-        col = _ANSI_COLORS.get(color_key, "")
-        head = f"{col}{ts} | {lvl_label:<7}{_ANSI_RESET}"
-    else:
-        head = f"{ts} | {lvl_label:<7}"
-    return f"{head} | {logger_name}{caller} - {msg}"
-
-
 def _sanitize_json_value(val: Any, depth: int = 0) -> Any:
+    """A copy that ends at some depth, for values that contain themselves."""
     if depth >= 16:
         return str(val)
     if isinstance(val, float):
@@ -269,518 +233,367 @@ def _sanitize_json_value(val: Any, depth: int = 0) -> Any:
     return val
 
 
-def _dumps_strict_ndjson(record: dict[str, Any]) -> str:
+class _CText(ctypes.Structure):
+    _fields_ = [("data", ctypes.c_char_p), ("size", ctypes.c_size_t)]
+
+
+class _CField(ctypes.Structure):
+    """Only for packed fields. Any other value would need the union of logforge_c.h, which has the same size."""
+
+    _fields_ = [("key", _CText), ("type", ctypes.c_int32), ("value", _CText)]
+
+
+class _CArtifact(ctypes.Structure):
+    _fields_ = [("kind", _CText), ("path", _CText), ("label", _CText), ("mime_type", _CText)]
+
+
+class _CEvent(ctypes.Structure):
+    _fields_ = [
+        ("level", ctypes.c_int32),
+        ("has_elapsed", ctypes.c_int32),
+        ("elapsed_ms", ctypes.c_double),
+        ("message", _CText),
+        ("exception", _CText),
+        ("logger", _CText),
+        ("stage", _CText),
+        ("fields", ctypes.POINTER(_CField)),
+        ("field_count", ctypes.c_size_t),
+        ("artifacts", ctypes.POINTER(_CArtifact)),
+        ("artifact_count", ctypes.c_size_t),
+        ("thread_id", ctypes.c_uint64),
+    ]
+
+
+class _CRecord(ctypes.Structure):
+    _fields_ = [
+        ("level", ctypes.c_int32),
+        ("has_elapsed", ctypes.c_int32),
+        ("process_id", ctypes.c_int64),
+        ("elapsed_ms", ctypes.c_double),
+        ("timestamp_utc", _CText),
+        ("logger", _CText),
+        ("message", _CText),
+        ("exception", _CText),
+        ("run_id", _CText),
+        ("machine", _CText),
+        ("application", _CText),
+        ("stage", _CText),
+        ("fields", ctypes.POINTER(_CField)),
+        ("field_count", ctypes.c_size_t),
+        ("artifacts", ctypes.POINTER(_CArtifact)),
+        ("artifact_count", ctypes.c_size_t),
+        ("thread_id", ctypes.c_uint64),
+    ]
+
+
+class _CConfig(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_size_t),
+        *[
+            (name, _CText)
+            for name in (
+                "application", "machine", "run_id", "file_path", "spool_dir", "tcp_endpoint", "udp_endpoint",
+                "http_endpoint", "filter_spec", "redact_hmac_key",
+            )
+        ],
+        ("redact_keys", ctypes.POINTER(_CText)),
+        ("redact_key_count", ctypes.c_size_t),
+        *[
+            (name, ctypes.c_uint64)
+            for name in (
+                "max_file_bytes", "file_retention", "max_total_bytes", "circular_max_bytes", "circular_segments",
+                "max_spool_bytes", "queue_capacity", "queue_max_bytes", "file_buffer_bytes", "sampling_initial",
+                "sampling_thereafter",
+            )
+        ],
+        ("max_age_days", ctypes.c_uint32),
+        ("flush_interval_ms", ctypes.c_uint32),
+        *[
+            (name, ctypes.c_int32)
+            for name in (
+                "minimum_level", "roll_interval", "writer_priority", "when_full", "redact_mode", "enabled",
+                "console_enabled", "console_pretty", "console_colorize", "compress_rotated_files", "redact_enabled",
+                "flush_on_exit", "zip_rotated_files",
+            )
+        ],
+    ]
+
+
+_NO_TEXT = _CText(None, 0)
+_NULL, _BOOL, _INT, _FLOAT, _TEXT, _LIST, _MAP, _PACKED = 0, 1, 2, 3, 4, 6, 7, 8
+
+
+def _utf8(text: Any) -> bytes:
+    raw = text if isinstance(text, str) else str(text)
     try:
-        return json.dumps(record, default=str, separators=(",", ":"), allow_nan=False)
-    except ValueError:
-        return json.dumps(_sanitize_json_value(record), default=str, separators=(",", ":"), allow_nan=False)
+        return raw.encode("utf-8")
+    except UnicodeEncodeError:  # Half of a surrogate pair, which UTF-8 can't hold
+        return raw.encode("utf-8", "backslashreplace")
 
 
-def _freeze(val: Any, parents: tuple[int, ...] = ()) -> Any:
-    """Copies what the caller could still change after the call. Other objects become the text they have now."""
-    if val is None or isinstance(val, (str, int, float)):
-        return val
-    if isinstance(val, (dict, list, tuple)):
-        if id(val) in parents:
-            raise ValueError("circular reference")
-        parents += (id(val),)
-        if isinstance(val, dict):
-            return {k: _freeze(v, parents) for k, v in val.items()}
-        return [_freeze(x, parents) for x in val]
-    return str(val)
+def _c_text(text: Any) -> _CText:
+    if text is None:
+        return _NO_TEXT
+    data = _utf8(text)
+    return _CText(data, len(data))
 
 
-def _roll_bucket(interval: str) -> int:
-    iv = (interval or "none").strip().lower()
-    now = int(time.time())
-    if iv == "hourly":
-        return now // 3600
-    if iv == "daily":
-        return now // 86400
-    return 0
+def _pack_fields(pairs: Iterable[tuple[Any, Any]], form: list[str], numbers: list[Any], texts: list[bytes], parents: tuple[int, ...]) -> None:
+    """Adds the entries of an LF_PACKED field, which logforge_c.h describes."""
+    for key, val in pairs:
+        name = _utf8(key if key is not None else "null")
+        texts.append(name)
+        kind = type(val)
+        if kind is str:
+            data = _utf8(val)
+            texts.append(data)
+            form.append("iiq")
+            numbers += (_TEXT, len(name), len(data))
+        elif kind is int and -0x8000000000000000 <= val <= 0x7FFFFFFFFFFFFFFF:
+            form.append("iiq")
+            numbers += (_INT, len(name), val)
+        elif kind is float:
+            form.append("iid")
+            numbers += (_FLOAT, len(name), val)
+        elif kind is bool or val is None:
+            form.append("iiq")
+            numbers += (_NULL if val is None else _BOOL, len(name), bool(val))
+        elif isinstance(val, (dict, list, tuple)):
+            if id(val) in parents:
+                raise ValueError("circular reference")
+            is_map = isinstance(val, dict)
+            form.append("iiq")
+            numbers += (_MAP if is_map else _LIST, len(name), len(val))
+            items = val.items() if is_map else [("", item) for item in val]
+            _pack_fields(items, form, numbers, texts, parents + (id(val),))
+        else:
+            if isinstance(val, float):
+                form.append("iid")
+                numbers += (_FLOAT, len(name), float(val))
+                continue
+            is_int = isinstance(val, int) and -0x8000000000000000 <= val <= 0x7FFFFFFFFFFFFFFF
+            if is_int:
+                form.append("iiq")
+                numbers += (_INT, len(name), int(val))
+                continue
+            data = _utf8(int(val) if isinstance(val, int) else val)
+            texts.append(data)
+            form.append("iiq")
+            numbers += (_TEXT, len(name), len(data))
 
 
-def _set_thread_priority(priority: str, native_id: Optional[int] = None) -> None:
-    """Best-effort OS-level priority of this or another thread (Windows only; zero deps)."""
-    if sys.platform != "win32":
-        return
+def _c_properties(props: dict[str, Any]) -> _CField:
+    form: list[str] = ["=q"]
+    numbers: list[Any] = [0]
+    texts: list[bytes] = [b""]
     try:
-        import ctypes
-        p = (priority or "low").strip().lower()
-        win_prio = -2 if p in ("low", "lowest") else (0 if p == "normal" else -1)
-        kernel32 = ctypes.WinDLL("kernel32")
-        kernel32.OpenThread.restype = ctypes.c_void_p
-        thread_set_information = 0x0020
-        handle = ctypes.c_void_p(
-            kernel32.OpenThread(thread_set_information, False, native_id or threading.get_native_id())
-        )
-        if handle:
-            kernel32.SetThreadPriority(handle, win_prio)
-            kernel32.CloseHandle(handle)
-    except Exception:
-        pass
+        _pack_fields(props.items(), form, numbers, texts, ())
+    except (ValueError, RecursionError, RuntimeError):  # In itself, too deep, or changed by another thread meanwhile
+        form, numbers, texts = ["=q"], [0], [b""]
+        _pack_fields(_sanitize_json_value(props).items(), form, numbers, texts, ())
+    numbers[0] = len(form) - 1
+    texts[0] = struct.pack("".join(form), *numbers)
+    block = b"".join(texts)
+    return _CField(_NO_TEXT, _PACKED, (block, len(block)))
 
 
-class _ConnectPause:
-    """Leaves a viewer alone for a while after a failed attempt that took long.
-
-    Windows needs two seconds to report a refused connection, and one attempt per record would hold up the file and the shutdown.
-    """
-
-    def __init__(self) -> None:
-        self._until = 0.0
-
-    def is_over(self) -> bool:
-        return time.monotonic() >= self._until
-
-    def attempt_failed(self, started_at: float) -> None:
-        now = time.monotonic()
-        if now - started_at >= 0.1:
-            self._until = now + 5.0
+def _c_artifacts(artifacts: Iterable[dict[str, Any]]) -> Any:
+    items = [
+        (_c_text(a.get("kind") or ""), _c_text(a.get("path") or ""), _c_text(a.get("label")), _c_text(a.get("mimeType")))
+        for a in artifacts
+    ]
+    return (_CArtifact * len(items))(*items)
 
 
-class _BackgroundDispatcher:
-    _SHUTDOWN_STEP = 2.0  # Seconds without progress after which shutdown() stops waiting
+class _Library:
+    """LogForge's C library (sdks/c), which owns the queue, the writer thread, the files and the connections."""
+
+    ABI_VERSION = 2
+    _loaded: Optional["_Library"] = None
+    _lock = threading.Lock()
+
+    def __init__(self, path: str) -> None:
+        slow = ctypes.CDLL(path)  # Lets other Python threads run during the call
+        if slow.lf_abi_version() != self.ABI_VERSION:
+            raise OSError(f"{path} is version {slow.lf_abi_version()} of the library, and this is made for {self.ABI_VERSION}")
+        # Copying a record takes less time than giving up the interpreter's lock and getting it back. It also means
+        # that no thread is inside such a call when the process is forked.
+        quick = ctypes.PyDLL(path)
+        self.path = path
+        self.config_init = self._function(slow.lf_config_init, None, ctypes.POINTER(_CConfig))
+        self.configure = self._function(slow.lf_configure, ctypes.c_int32, ctypes.POINTER(_CConfig))
+        self.clear_filters = self._function(slow.lf_clear_filters, None)
+        self.set_run_id = self._function(slow.lf_set_run_id, None, _CText)
+        self.flush = self._function(slow.lf_flush, ctypes.c_int32, ctypes.c_uint32)
+        self.shutdown = self._function(slow.lf_shutdown, None)
+        self.dropped_count = self._function(quick.lf_dropped_count, ctypes.c_uint64)
+        self.after_fork = self._function(quick.lf_after_fork, None)
+        self.log = self._function(quick.lf_log, None, ctypes.POINTER(_CEvent))
+        self.write_record = self._function(quick.lf_write_record, None, ctypes.POINTER(_CRecord))
+        self.log_and_wait = self._function(slow.lf_log, None, ctypes.POINTER(_CEvent))
+        self.write_record_and_wait = self._function(slow.lf_write_record, None, ctypes.POINTER(_CRecord))
+
+    @staticmethod
+    def _function(function: Any, result: Any, *arguments: Any) -> Any:
+        function.restype = result
+        function.argtypes = arguments
+        return function
+
+    @staticmethod
+    def _candidates() -> list[str]:
+        given = os.environ.get("LOGFORGE_C_LIBRARY")
+        if given:
+            return [given]
+        system = {"win32": "windows", "darwin": "macos"}.get(sys.platform, sys.platform)
+        machine = platform.machine().lower()
+        processor = {"amd64": "x86_64", "arm64": "aarch64"}.get(machine, machine)
+        file = {"windows": "logforge_c.dll", "macos": "liblogforge_c.dylib"}.get(system, "liblogforge_c.so")
+        here = os.path.dirname(os.path.abspath(__file__))
+        return [
+            os.path.join(here, "logforge_native", file),  # As installed
+            os.path.join(here, os.pardir, "c", "lib", f"{system}-{processor}", file),  # In the repository
+        ]
+
+    @classmethod
+    def load(cls) -> "_Library":
+        with cls._lock:
+            if cls._loaded is None:
+                problems = []
+                for path in cls._candidates():
+                    try:
+                        if not os.path.exists(path):
+                            raise OSError(f"{path} doesn't exist")
+                        cls._loaded = cls(path)
+                        break
+                    except (OSError, AttributeError) as exc:
+                        problems.append(str(exc))
+                else:
+                    raise RuntimeError(
+                        "LogForge writes files, the console and connections with its C library, and there is none for this "
+                        "system. Build it with `python sdks/c/build.py --local` in LogForge's repository and set "
+                        "LOGFORGE_C_LIBRARY to the file. Sinks work without it. Tried: " + "; ".join(problems)
+                    )
+            return cls._loaded
+
+
+class _Writer:
+    """Hands records to the C library. Levels, scopes, sinks and patchers stay in Python."""
 
     def __init__(self, config: LogConfig) -> None:
+        if (config.http_endpoint or "").strip().lower().startswith("https:"):
+            raise ValueError("LogForge's C library has no https. Use http://, or tcp_endpoint.")
+        self._lib = _Library.load()
         self._config = config
-        self._queue: queue.Queue[Any] = queue.Queue(maxsize=max(64, config.queue_capacity))
-        self._stop_event = threading.Event()
-        self._tcp_sock: Optional[socket.socket] = None
-        self._tcp_pause = _ConnectPause()
-        self._http_pause = _ConnectPause()
-        self._udp_sock: Optional[socket.socket] = (
-            socket.socket(socket.AF_INET, socket.SOCK_DGRAM) if config.udp_endpoint else None
+        waits = config.when_full.strip().lower() == "wait"
+        self._log = self._lib.log_and_wait if waits else self._lib.log
+        self._write_record = self._lib.write_record_and_wait if waits else self._lib.write_record
+
+        c = _CConfig()
+        self._lib.config_init(c)
+        for name in ("application", "machine", "tcp_endpoint", "udp_endpoint", "http_endpoint"):
+            setattr(c, name, _c_text(getattr(config, name) or None))
+        c.run_id = _c_text(config.run_id)
+        c.file_path = _c_text(os.fspath(config.file_path) if config.file_path else None)
+        c.spool_dir = _c_text(os.fspath(config.spool_dir) if config.spool_dir else None)
+        c.redact_hmac_key = _c_text(config.redact_hmac_key or "logforge-default-redaction-key")
+        keys = [_c_text(key) for key in config.redact_keys]
+        c.redact_keys = (_CText * len(keys))(*keys)
+        c.redact_key_count = len(keys)
+        for name in (
+            "max_file_bytes", "file_retention", "max_total_bytes", "circular_max_bytes", "circular_segments",
+            "max_spool_bytes", "queue_capacity", "queue_max_bytes", "file_buffer_bytes", "max_age_days", "flush_interval_ms",
+        ):
+            setattr(c, name, max(0, int(getattr(config, name) or 0)))
+        c.minimum_level = 0  # Python has already decided
+        c.roll_interval = {"hourly": 1, "daily": 2}.get((config.roll_interval or "none").strip().lower(), 0)
+        c.writer_priority = {"normal": 2, "below_normal": 1, "below-normal": 1, "belownormal": 1}.get(
+            (config.writer_priority or "low").strip().lower(), 0
         )
-        self._udp_target = _parse_host_port(config.udp_endpoint) if config.udp_endpoint else None
-        self._rotate_seq = 0
-        self._last_bucket = _roll_bucket(config.roll_interval)
-        self._spool_lock = threading.Lock()
-        self._dropped_count = 0
-        self._dropped_lock = threading.Lock()
-        self._waiting = 0
-        self._priority_lock = threading.Lock()
-        self._file_fh: Any = None
-        self._file_bytes = 0
-        self._file_dirty = False
-        self._last_flush = time.monotonic()
-        self._flush_interval = max(0.01, (config.flush_interval_ms or 250) / 1000.0)
-        self._thread = threading.Thread(target=self._run_and_close, name="logforge-dispatcher", daemon=True)
-        self._thread.start()
+        c.when_full = 1 if waits else 0
+        mode = (config.redact_mode or "erase").strip().lower()
+        c.redact_mode = {"mask": 1, "hmac": 2, "hmachash": 2, "hmac_hash": 2}.get(mode, 0)
+        c.enabled = 1
+        c.console_enabled = bool(config.console_enabled)
+        c.console_pretty = bool(config.console_pretty)
+        c.console_colorize = bool(config.console_colorize)
+        c.compress_rotated_files = bool(config.file_compression)
+        c.zip_rotated_files = config.file_compression is not None and config.file_compression.strip().lower() == "zip"
+        c.redact_enabled = bool(config.redact_enabled)
+        c.flush_on_exit = 0  # Log.configure registers Log.shutdown
+        if not self._lib.configure(c):
+            raise RuntimeError("LogForge's C library refused the configuration")
+        self._lib.clear_filters()
 
     @property
     def dropped_count(self) -> int:
-        return self._dropped_count
+        return self._lib.dropped_count()
 
-    def _inc_dropped(self) -> None:
-        with self._dropped_lock:
-            self._dropped_count += 1
+    def log(
+        self,
+        level: int,
+        message: str,
+        logger: str,
+        exception: Optional[str],
+        stage: Optional[str],
+        elapsed_ms: Optional[float],
+        artifacts: Optional[Iterable[dict[str, Any]]],
+        properties: dict[str, Any],
+    ) -> None:
+        """A record that nothing in Python has to see. The library completes it and removes the secrets."""
+        text, name = _utf8(message), _utf8(logger)
+        event = _CEvent(level, 0, 0.0, (text, len(text)), _NO_TEXT, (name, len(name)))
+        if properties:
+            event.fields = ctypes.pointer(_c_properties(properties))
+            event.field_count = 1
+        if exception is not None:
+            event.exception = _c_text(exception)
+        if stage is not None:
+            event.stage = _c_text(stage)
+        if elapsed_ms is not None:
+            event.has_elapsed = 1
+            event.elapsed_ms = elapsed_ms
+        if artifacts:
+            items = _c_artifacts(artifacts)
+            event.artifacts = items
+            event.artifact_count = len(items)
+        event.thread_id = threading.get_ident()
+        self._log(event)
 
-    def _change_waiting(self, delta: int) -> None:
-        # While a call waits for the writer, a busy system must not starve it.
-        with self._priority_lock:
-            self._waiting += delta
-            if self._thread.native_id is not None:
-                _set_thread_priority("normal" if self._waiting else self._config.writer_priority, self._thread.native_id)
+    def write(self, record: dict[str, Any]) -> None:
+        """A finished record, as sinks got it."""
+        fields = _c_properties(record.get("properties") or {})
+        artifacts = _c_artifacts(record.get("artifacts") or ())
+        elapsed_ms = record.get("elapsedMs")
+        c = _CRecord(
+            level=min(max(LEVEL_ORDER.get(str(record.get("level", "Info")), 2), 0), 5),
+            has_elapsed=elapsed_ms is not None,
+            process_id=record.get("processId") or 0,
+            elapsed_ms=elapsed_ms or 0.0,
+            fields=ctypes.pointer(fields),
+            field_count=1,
+            artifacts=artifacts,
+            artifact_count=len(artifacts),
+            thread_id=record.get("threadId") or 0,
+        )
+        for name, key in (("timestamp_utc", "timestampUtc"), ("logger", "logger"), ("message", "message"),
+                          ("machine", "machine"), ("application", "application")):
+            setattr(c, name, _c_text(record.get(key) or ""))
+        for name, key in (("exception", "exception"), ("run_id", "runId"), ("stage", "stage")):
+            setattr(c, name, _c_text(record.get(key)))
+        self._write_record(c)
 
-    def enqueue(self, record: dict[str, Any], redact: bool) -> None:
-        """Hands a record to the writer thread. Nothing in it may change afterwards."""
-        item = (record, redact)
-        try:
-            self._queue.put_nowait(item)
-        except queue.Full:
-            try:
-                old = self._queue.get_nowait()
-                if isinstance(old, tuple):
-                    self._inc_dropped()
-                self._queue.put_nowait(item)
-            except Exception:
-                self._inc_dropped()
+    def set_run_id(self, run_id: Optional[str]) -> None:
+        self._lib.set_run_id(_c_text(run_id))
 
     def flush(self, timeout: float = 5.0) -> bool:
-        self._change_waiting(1)
-        try:
-            return self._flush(timeout)
-        finally:
-            self._change_waiting(-1)
-
-    def _flush(self, timeout: float) -> bool:
-        done = threading.Event()
-        sentinel = ("__FLUSH__", done)
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            try:
-                self._queue.put_nowait(sentinel)
-                break
-            except queue.Full:
-                time.sleep(0.005)
-        else:
-            return False
-        remaining = max(0.01, deadline - time.monotonic())
-        return done.wait(timeout=remaining)
+        return bool(self._lib.flush(min(max(0, int(timeout * 1000)), 0xFFFFFFFF)))
 
     def shutdown(self) -> None:
-        self._change_waiting(1)
-        self._stop_event.set()
-        try:
-            self._queue.put_nowait(None)
-        except queue.Full:
-            pass
-        # The buffer can hold more than two seconds of work: go on while it shrinks, up to 30 seconds.
-        give_up_at = time.monotonic() + 30.0
-        left = self._queue.qsize() + 1
-        self._thread.join(timeout=self._SHUTDOWN_STEP)
-        while self._thread.is_alive() and self._queue.qsize() < left and time.monotonic() < give_up_at:
-            left = self._queue.qsize()
-            self._thread.join(timeout=self._SHUTDOWN_STEP)
-        # A writer that is still busy keeps its file and sockets. It closes them itself when it is done.
+        """Writes everything that waits and ends the writer thread."""
+        self._lib.shutdown()
 
-    def _flush_file(self) -> None:
-        if self._file_fh is not None and self._file_dirty:
-            try:
-                self._file_fh.flush()
-            except Exception:
-                pass
-            self._file_dirty = False
-            self._last_flush = time.monotonic()
-
-    def _close_file(self) -> None:
-        if self._file_fh is not None:
-            try:
-                if self._file_dirty:
-                    self._file_fh.flush()
-                self._file_fh.close()
-            except Exception:
-                pass
-            self._file_fh = None
-            self._file_dirty = False
-
-    def _handle_item(self, item: Any) -> bool:
-        if item is None:
-            self._flush_file()
-            return False
-        if isinstance(item, tuple) and len(item) == 2 and item[0] == "__FLUSH__":
-            self._flush_file()
-            item[1].set()
-            return True
-        try:
-            line, pretty = self._to_text(item[0], item[1])
-        except Exception:
-            # A value that can't be written costs its own record, not the writer thread.
-            self._inc_dropped()
-            return True
-        self._dispatch_item(line, pretty)
-        return True
-
-    def _to_text(self, record: dict[str, Any], redact: bool) -> tuple[str, str]:
-        if redact:
-            _redact_record(record, self._config)
-        pretty = _format_pretty_line(record, self._config.console_colorize) if self._config.console_pretty else ""
-        return _dumps_strict_ndjson(record), pretty
-
-    def _run_and_close(self) -> None:
-        try:
-            self._run()
-        finally:
-            self._close_file()
-            self._close_tcp()
-            if self._udp_sock is not None:
-                self._udp_sock.close()
-                self._udp_sock = None
-
-    def _run(self) -> None:
-        with self._priority_lock:
-            if not self._waiting:
-                _set_thread_priority(self._config.writer_priority)
-        while True:
-            try:
-                item = self._queue.get(timeout=self._flush_interval)
-            except queue.Empty:
-                self._flush_file()
-                if self._stop_event.is_set():
-                    break
-                continue
-
-            try:
-                keep_going = self._handle_item(item)
-            finally:
-                self._queue.task_done()
-            if not keep_going:
-                break
-
-            # Batch-drain queued records to minimize disk/network flush syscalls.
-            drained = 0
-            while drained < 1024:
-                try:
-                    nxt = self._queue.get_nowait()
-                except queue.Empty:
-                    break
-                try:
-                    keep_going = self._handle_item(nxt)
-                finally:
-                    self._queue.task_done()
-                if not keep_going:
-                    return
-                drained += 1
-                if time.monotonic() - self._last_flush >= self._flush_interval:
-                    self._flush_file()
-            if time.monotonic() - self._last_flush >= self._flush_interval:
-                self._flush_file()
-        self._flush_file()
-        # Boost priority temporarily on exit so final drain & close are never starved.
-        _set_thread_priority("normal")
-        while True:
-            try:
-                rem = self._queue.get_nowait()
-            except queue.Empty:
-                break
-            try:
-                if rem is not None:
-                    self._handle_item(rem)
-            finally:
-                self._queue.task_done()
-
-    def _dispatch_item(self, line: str, pretty: str) -> None:
-        if self._config.console_enabled:
-            print(pretty or line, flush=True)
-
-        if self._config.file_path:
-            self._write_file(line)
-
-        if self._config.tcp_endpoint:
-            self._write_tcp(line)
-
-        if self._udp_sock is not None and self._udp_target is not None:
-            try:
-                self._udp_sock.sendto((line + "\n").encode("utf-8"), self._udp_target)
-            except Exception:
-                pass
-
-        if self._config.http_endpoint and not self._http_pause.is_over():
-            self._enqueue_spool("http", line)
-        elif self._config.http_endpoint:
-            sent = False
-            started_at = time.monotonic()
-            try:
-                req = urllib.request.Request(
-                    self._config.http_endpoint,
-                    data=(line + "\n").encode("utf-8"),
-                    headers={"Content-Type": "application/x-ndjson"},
-                    method="POST",
-                )
-                with urllib.request.urlopen(req, timeout=5.0) as resp:
-                    sent = 200 <= getattr(resp, "status", 200) < 300
-            except urllib.error.HTTPError:
-                pass
-            except Exception:
-                self._http_pause.attempt_failed(started_at)
-            if sent:
-                self._drain_spool_http()
-            else:
-                self._enqueue_spool("http", line)
-
-    def _effective_file_limits(self) -> tuple[int, int, int]:
-        if self._config.circular_max_bytes > 0:
-            segs = max(2, int(self._config.circular_segments or 4))
-            slot = max(256, int(self._config.circular_max_bytes) // segs)
-            return slot, segs - 1, int(self._config.circular_max_bytes)
-        return max(256, int(self._config.max_file_bytes)), int(self._config.file_retention), int(self._config.max_total_bytes)
-
-    def _write_file(self, line: str) -> None:
-        path = self._config.file_path
-        if not path:
-            return
-        try:
-            eff_max_file, eff_retention, eff_max_total = self._effective_file_limits()
-            if self._file_fh is None:
-                parent = os.path.dirname(path)
-                if parent:
-                    os.makedirs(parent, exist_ok=True)
-                buf_size = max(4096, min(4 * 1024 * 1024, int(self._config.file_buffer_bytes or 65536)))
-                self._file_bytes = os.path.getsize(path) if os.path.exists(path) else 0
-                self._file_fh = open(path, "a", encoding="utf-8", buffering=buf_size)
-            bucket = _roll_bucket(self._config.roll_interval)
-            time_roll = (self._config.roll_interval or "none").lower() != "none" and bucket != self._last_bucket and self._file_bytes > 0
-            size_roll = self._file_bytes >= eff_max_file and self._file_bytes > 0
-            if time_roll or size_roll:
-                self._close_file()
-                self._last_bucket = bucket
-                self._rotate_seq += 1
-                stamp = f"{int(time.time())}.{self._rotate_seq:04d}"
-                rotated = f"{path}.{stamp}.bak"
-                os.replace(path, rotated)
-                comp = (self._config.file_compression or "").strip().lower()
-                if comp == "gz":
-                    gz_path = rotated + ".gz"
-                    with open(rotated, "rb") as src, gzip.open(gz_path, "wb") as dst:
-                        shutil.copyfileobj(src, dst)
-                    os.remove(rotated)
-                elif comp == "zip":
-                    zip_path = rotated + ".zip"
-                    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-                        zf.write(rotated, arcname=os.path.basename(rotated))
-                    os.remove(rotated)
-                self._file_bytes = 0
-                self._prune_rotated(path, eff_retention, eff_max_total, 0)
-                buf_size = max(4096, min(4 * 1024 * 1024, int(self._config.file_buffer_bytes or 65536)))
-                self._file_fh = open(path, "a", encoding="utf-8", buffering=buf_size)
-            payload = line + "\n"
-            self._file_fh.write(payload)
-            self._file_bytes += len(payload.encode("utf-8"))
-            self._file_dirty = True
-        except Exception:
-            pass
-
-    def _prune_rotated(self, base_path: str, retention: int, max_total_bytes: int, active_bytes: int) -> None:
-        parent = os.path.dirname(base_path) or "."
-        base_name = os.path.basename(base_path) + "."
-        try:
-            rotated = [
-                os.path.join(parent, f)
-                for f in os.listdir(parent)
-                if f.startswith(base_name) and ".bak" in f
-            ]
-            rotated.sort()
-            if self._config.max_age_days > 0:
-                cutoff = time.time() - (self._config.max_age_days * 86400.0)
-                kept = []
-                for p in rotated:
-                    try:
-                        if os.path.getmtime(p) < cutoff:
-                            os.remove(p)
-                        else:
-                            kept.append(p)
-                    except Exception:
-                        kept.append(p)
-                rotated = kept
-            if retention > 0:
-                while len(rotated) > retention:
-                    oldest = rotated.pop(0)
-                    try:
-                        os.remove(oldest)
-                    except Exception:
-                        pass
-            if max_total_bytes > 0:
-                total = active_bytes
-                for p in rotated:
-                    try:
-                        total += os.path.getsize(p)
-                    except Exception:
-                        pass
-                while rotated and total > max_total_bytes:
-                    oldest = rotated.pop(0)
-                    try:
-                        sz = os.path.getsize(oldest)
-                        os.remove(oldest)
-                        total -= sz
-                    except Exception:
-                        break
-        except Exception:
-            pass
-
-    def _enqueue_spool(self, kind: str, line: str) -> None:
-        sdir = self._config.spool_dir
-        if not sdir:
-            return
-        try:
-            with self._spool_lock:
-                os.makedirs(sdir, exist_ok=True)
-                sp = os.path.join(sdir, f"logforge-spool-{kind}.ndjson")
-                payload = (line + "\n").encode("utf-8")
-                max_b = self._config.max_spool_bytes if self._config.max_spool_bytes > 0 else 16 * 1024 * 1024
-                cur_b = os.path.getsize(sp) if os.path.exists(sp) else 0
-                if cur_b + len(payload) > max_b:
-                    return
-                with open(sp, "ab") as fh:
-                    fh.write(payload)
-        except Exception:
-            pass
-
-    def _drain_spool_tcp(self) -> None:
-        sdir = self._config.spool_dir
-        if not sdir or self._tcp_sock is None:
-            return
-        sp = os.path.join(sdir, "logforge-spool-tcp.ndjson")
-        with self._spool_lock:
-            if not os.path.exists(sp):
-                return
-            try:
-                with open(sp, "r", encoding="utf-8") as fh:
-                    lines = [ln for ln in fh.read().splitlines() if ln.strip()]
-                os.remove(sp)
-            except Exception:
-                return
-        sent = 0
-        try:
-            for ln in lines:
-                self._tcp_sock.sendall((ln + "\n").encode("utf-8"))
-                sent += 1
-        except Exception:
-            for ln in lines[sent:]:
-                self._enqueue_spool("tcp", ln)
-
-    def _drain_spool_http(self) -> None:
-        sdir = self._config.spool_dir
-        ep = self._config.http_endpoint
-        if not sdir or not ep:
-            return
-        sp = os.path.join(sdir, "logforge-spool-http.ndjson")
-        with self._spool_lock:
-            if not os.path.exists(sp):
-                return
-            try:
-                with open(sp, "r", encoding="utf-8") as fh:
-                    lines = [ln for ln in fh.read().splitlines() if ln.strip()]
-                os.remove(sp)
-            except Exception:
-                return
-        sent = 0
-        try:
-            for ln in lines:
-                req = urllib.request.Request(
-                    ep,
-                    data=(ln + "\n").encode("utf-8"),
-                    headers={"Content-Type": "application/x-ndjson"},
-                    method="POST",
-                )
-                with urllib.request.urlopen(req, timeout=5.0) as resp:
-                    if not (200 <= getattr(resp, "status", 200) < 300):
-                        raise RuntimeError("http spool drain failed")
-                sent += 1
-        except Exception:
-            for ln in lines[sent:]:
-                self._enqueue_spool("http", ln)
-
-    def _write_tcp(self, line: str) -> None:
-        target = _parse_host_port(self._config.tcp_endpoint or "")
-        if not target:
-            return
-        payload = (line + "\n").encode("utf-8")
-        for _ in range(2):
-            try:
-                if self._tcp_sock is None:
-                    if not self._tcp_pause.is_over():
-                        break
-                    started_at = time.monotonic()
-                    try:
-                        self._tcp_sock = socket.create_connection(target, timeout=3.0)
-                    except Exception:
-                        self._tcp_pause.attempt_failed(started_at)
-                        raise
-                self._tcp_sock.sendall(payload)
-                self._drain_spool_tcp()
-                return
-            except Exception:
-                self._close_tcp()
-        self._enqueue_spool("tcp", line)
-
-    def _close_tcp(self) -> None:
-        if self._tcp_sock is not None:
-            try:
-                self._tcp_sock.close()
-            except Exception:
-                pass
-            self._tcp_sock = None
+    def after_fork_in_child(self) -> None:
+        self._lib.after_fork()
 
 
 class _ScopeGuard:
@@ -1117,7 +930,7 @@ class Log:
     _disabled_prefixes: set[str] = set()
     _env_default_level: Optional[int] = None
     _env_rules: dict[str, int] = {}
-    _dispatcher: Optional[_BackgroundDispatcher] = None
+    _dispatcher: Optional[_Writer] = None
     _bt_capacity: int = 0
     _bt_max_level: int = 1
     _bt_auto_dump: bool = True
@@ -1197,7 +1010,7 @@ class Log:
             elif enabled and cls._dispatcher is None:
                 cfg = cls._config
                 if any([cfg.console_enabled, cfg.file_path, cfg.tcp_endpoint, cfg.udp_endpoint, cfg.http_endpoint]):
-                    cls._dispatcher = _BackgroundDispatcher(cfg)
+                    cls._dispatcher = _Writer(cfg)
             cls._recompute_effective_level()
 
     @classmethod
@@ -1266,6 +1079,8 @@ class Log:
         redact_keys: tuple[str, ...] = DEFAULT_REDACT_KEYS,
         sampling_initial: int = 0,
         sampling_thereafter: int = 0,
+        queue_max_bytes: int = 256 * 1024 * 1024,
+        when_full: str = "drop_oldest",
     ) -> None:
         cfg = config or LogConfig(
             enabled=enabled,
@@ -1304,16 +1119,20 @@ class Log:
             redact_keys=redact_keys,
             sampling_initial=sampling_initial,
             sampling_thereafter=sampling_thereafter,
+            queue_max_bytes=queue_max_bytes,
+            when_full=when_full,
         )
         with cls._lock:
             if cls._dispatcher is not None:
                 cls._dispatcher.shutdown()
+                cls._dispatcher = None
             cls._config = cfg
             cls._parse_filter_spec_locked(cfg.filter_spec)
+            cls._recompute_effective_level()
             needs_bg = cfg.enabled and any(
                 [cfg.console_enabled, cfg.file_path, cfg.tcp_endpoint, cfg.udp_endpoint, cfg.http_endpoint]
             )
-            cls._dispatcher = _BackgroundDispatcher(cfg) if needs_bg else None
+            cls._dispatcher = _Writer(cfg) if needs_bg else None
             if cfg.enabled and cfg.flush_on_exit and not getattr(cls, "_exit_hook_installed", False):
                 cls._exit_hook_installed = True
                 atexit.register(cls.shutdown)
@@ -1455,6 +1274,8 @@ class Log:
     def set_run_id(cls, run_id: Optional[str]) -> None:
         with cls._lock:
             cls._config.run_id = run_id
+            if cls._dispatcher is not None:
+                cls._dispatcher.set_run_id(run_id)
 
     @classmethod
     def scope(cls, **fields: Any) -> _ScopeGuard:
@@ -1733,8 +1554,7 @@ class Log:
         cls,
         record: dict[str, Any],
         sinks: list[_SinkEntry],
-        disp: Optional[_BackgroundDispatcher],
-        redact: bool = False,
+        disp: Optional[_Writer],
     ) -> None:
         lvl_ord = LEVEL_ORDER.get(str(record.get("level", "Info")), 2)
         for entry in sinks:
@@ -1752,12 +1572,7 @@ class Log:
                 pass
 
         if disp is not None:
-            # The writer thread makes the text, so nothing the caller can still change may reach it.
-            try:
-                frozen = _freeze(record)
-            except (ValueError, RecursionError):
-                frozen = _sanitize_json_value(record)
-            disp.enqueue(frozen, redact)
+            disp.write(record)
 
     @classmethod
     def _emit(
@@ -1821,6 +1636,13 @@ class Log:
             except Exception:
                 pass
 
+        if not sinks and not patchers and disp is not None and not should_buffer and cls._bt_capacity <= 0:
+            own_run_id = merged.get("RunId") or merged.get("runId")
+            if own_run_id is None or isinstance(own_run_id, str):
+                own_stage = stage or merged.get("Stage") or merged.get("stage")
+                disp.log(lvl_ord, msg_str, resolved_logger, exception, own_stage, elapsed_ms, artifacts, merged)
+                return
+
         run_id = merged.get("RunId") or merged.get("runId") or cfg.run_id
         resolved_stage = stage or merged.get("Stage") or merged.get("stage")
 
@@ -1847,10 +1669,7 @@ class Log:
             except Exception:
                 pass
 
-        # Sinks and the backtrace buffer get the finished record in this thread; else the writer redacts too.
-        in_caller = bool(sinks) or cls._bt_capacity > 0
-        if in_caller:
-            _redact_record(record, cfg)
+        _redact_record(record, cfg)
 
         if should_buffer:
             with cls._lock:
@@ -1863,10 +1682,23 @@ class Log:
                 bt_dump_records = list(cls._bt_buffer)
                 cls._bt_buffer.clear()
 
-        cls._deliver(record, sinks, disp, redact=not in_caller)
+        cls._deliver(record, sinks, disp)
         for bt in bt_dump_records:
             bt.setdefault("properties", {})["Backtrace"] = True
             cls._deliver(bt, sinks, disp)
+
+
+def _after_fork_in_child() -> None:
+    Log._lock.release()
+    writer = Log._dispatcher
+    if writer is not None:
+        writer.after_fork_in_child()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(
+        before=Log._lock.acquire, after_in_parent=Log._lock.release, after_in_child=_after_fork_in_child
+    )
 
 
 class LogForgeHandler(logging.Handler):
