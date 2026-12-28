@@ -1,5 +1,7 @@
 #include "logforge.hpp"
 
+#include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <chrono>
 #include <filesystem>
@@ -8,6 +10,10 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+#ifndef _WIN32
+#include <sys/select.h>
+#endif
 
 static void run_unit_tests() {
     logforge::detail::ensure_wsa();
@@ -34,6 +40,13 @@ static void run_unit_tests() {
 
     std::vector<std::string> tcp_lines;
     std::thread server_thread([&] {
+        // Waits for the connection, but not forever if none comes.
+        fd_set ready;
+        FD_ZERO(&ready);
+        FD_SET(listen_sock, &ready);
+        timeval limit{};
+        limit.tv_sec = 30;
+        if (select(static_cast<int>(listen_sock) + 1, &ready, nullptr, nullptr, &limit) <= 0) return;
         auto client = accept(listen_sock, nullptr, nullptr);
         if (client == logforge::detail::kInvalidSocket) return;
         std::string buf;
@@ -84,9 +97,11 @@ static void run_unit_tests() {
 
     assert(logforge::Log::flush(std::chrono::milliseconds(3000)));
     logforge::Log::shutdown();
-    logforge::detail::close_socket(listen_sock);
+    // The server may not have accepted yet, so the listener stays open until it is done.
     server_thread.join();
+    logforge::detail::close_socket(listen_sock);
 
+    logforge::Log::flush();
     assert(in_proc.size() == 2);
     assert(in_proc[0].stage == "CppDecode");
     assert(in_proc[0].elapsed_ms.has_value() && *in_proc[0].elapsed_ms >= 8.0);
@@ -121,6 +136,7 @@ static void run_unit_tests() {
             failing.fail("simulated cpp error");
         }
     }
+    logforge::Log::flush();
     assert(flagship.size() == 4);
     assert(flagship[0].properties.contains("TraceId") && flagship[0].properties.contains("SpanId"));
     assert(flagship[0].properties.contains("SourceLine"));
@@ -154,6 +170,7 @@ static void run_unit_tests() {
         });
     }
     for (auto& w : workers) w.join();
+    logforge::Log::flush();
     assert(total.load() == 800);
     logforge::Log::clear_sinks();
 
@@ -262,8 +279,10 @@ static void run_unit_tests() {
         for (int i = 0; i < 4; ++i) {
             logforge::Log::debug("buffered debug", {{"Idx", int64_t(i)}});
         }
+        logforge::Log::flush();
         assert(bt_recs.empty());
         logforge::Log::error("boom triggers auto backtrace");
+        logforge::Log::flush();
         assert(bt_recs.size() == 4);
         assert(std::get<int64_t>(bt_recs[0].properties.at("Idx")) == 1);
         assert(std::get<bool>(bt_recs[0].properties.at("Backtrace")) == true);
@@ -272,6 +291,7 @@ static void run_unit_tests() {
 
         logforge::Log::debug("manual dump rec");
         assert(logforge::Log::dump_backtrace() == 1);
+        logforge::Log::flush();
         assert(bt_recs.size() == 5);
         logforge::Log::disable_backtrace();
 
@@ -286,6 +306,7 @@ static void run_unit_tests() {
         for (int i = 0; i < 5; ++i) {
             LOGFORGE_FIRST_N(logforge::LogLevel::Info, 2, "first2", {"I", int64_t(i)});
         }
+        logforge::Log::flush();
         assert(rate_recs.size() == 6);
         assert(std::get<int64_t>(rate_recs[0].properties.at("I")) == 0);
         assert(std::get<int64_t>(rate_recs[1].properties.at("I")) == 3);
@@ -303,6 +324,7 @@ static void run_unit_tests() {
         for (int i = 0; i < 10; ++i) {
             logforge::Log::info("hot spam");
         }
+        logforge::Log::flush();
         assert(samp_recs.size() == 5);
 
         // file_retention pruning
@@ -345,6 +367,7 @@ static void run_unit_tests() {
             "Deploy {Service} build {Build}",
             {{"Service", std::string("billing")}, {"Build", int64_t(42)}, {"api_key", std::string("secret-xyz-9999")}}
         );
+        logforge::Log::flush();
         assert(mask_recs.size() == 1);
         assert(mask_recs[0].message == "Deploy billing build 42");
         assert(std::get<std::string>(mask_recs[0].properties.at("MessageTemplate")) == "Deploy {Service} build {Build}");
@@ -355,6 +378,7 @@ static void run_unit_tests() {
         mask_recs.clear();
         logforge::Log::with_logger("Worker").debug("worker-debug-visible");
         logforge::Log::with_logger("Other").debug("other-debug-filtered");
+        logforge::Log::flush();
         assert(mask_recs.size() == 1 && mask_recs[0].message == "worker-debug-visible");
 
         auto def_dir = std::filesystem::temp_directory_path() / "logforge_cpp_deferred_test";
@@ -392,18 +416,21 @@ static void run_unit_tests() {
         logforge::Log::with_logger("auth").info("auth-blocked");
         logforge::Log::with_logger("auth.login").info("auth-login-blocked");
         logforge::Log::with_logger("author").info("author-allowed");
+        logforge::Log::flush();
         assert(edge_recs.size() == 1 && edge_recs[0].message == "author-allowed");
 
         edge_recs.clear();
         for (int i = 0; i < 6; ++i) {
             logforge::Log::info("cpp-cap2");
         }
+        logforge::Log::flush();
         assert(edge_recs.size() == 2);
 
         logforge::Log::info("cpp-nan-json", {
             {"BadF", std::numeric_limits<double>::quiet_NaN()},
             {"InfF", std::numeric_limits<double>::infinity()}
         });
+        logforge::Log::flush();
         auto nan_json = logforge::detail::serialize_record(edge_recs.back());
         assert(nan_json.find("\"BadF\":null") != std::string::npos);
         assert(nan_json.find("\"InfF\":null") != std::string::npos);
@@ -411,6 +438,192 @@ static void run_unit_tests() {
     }
 
     logforge::Log::clear_sinks();
+
+    // The writer takes records in batches: all of them, in order, with the settings of the moment they were made
+    {
+        auto dir = std::filesystem::temp_directory_path() / "logforge_cpp_batch_test";
+        std::filesystem::remove_all(dir, ec);
+        auto file = (dir / "made" / "batch.ndjson").string();
+        auto read_lines = [&] {
+            std::vector<std::string> lines;
+            std::ifstream in(file);
+            for (std::string line; std::getline(in, line);) lines.push_back(line);
+            return lines;
+        };
+        logforge::LogConfig cfg;
+        cfg.application = "CppBatch";
+        cfg.file_path = file;
+        cfg.queue_capacity = 1 << 20;
+        cfg.max_file_bytes = 1ULL << 30;
+        cfg.sampling_initial = 0;
+        logforge::Log::configure(cfg);
+        const int count = 20000;
+        for (int i = 0; i < count; ++i) {
+            if (i == count / 2) logforge::Log::set_run_id("second-half");
+            logforge::Log::info("batched", {{"Seq", int64_t(i)}, {"token", std::string("secret-" + std::to_string(i))}});
+        }
+        assert(logforge::Log::flush(std::chrono::milliseconds(20000)));
+        auto lines = read_lines();
+        assert(lines.size() == static_cast<size_t>(count));
+        for (int i = 0; i < count; ++i) {
+            const auto& line = lines[static_cast<size_t>(i)];
+            const auto seq = line.find("\"Seq\":" + std::to_string(i));
+            assert(seq != std::string::npos);
+            assert(line.find("secret-") == std::string::npos);
+            assert((line.find("second-half") != std::string::npos) == (i >= count / 2));
+        }
+
+        // A single record needs no company and no flush() to reach the file
+        logforge::Log::info("alone");
+        bool found = false;
+        for (int i = 0; i < 500 && !found; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            found = read_lines().size() == static_cast<size_t>(count) + 1;
+        }
+        assert(found);
+        logforge::Log::set_run_id(std::nullopt);
+        logforge::Log::shutdown();
+
+        // The smallest queue wakes the writer before it is full
+        const auto context = std::make_shared<const logforge::detail::RecordContext>();
+        logforge::detail::Dispatcher small([&] {
+            logforge::LogConfig c;
+            c.file_path = (dir / "small.ndjson").string();
+            c.queue_capacity = 1;
+            return c;
+        }());
+        for (int i = 0; i < 40; ++i) {
+            for (int k = 0; k < 40; ++k) small.enqueue({}, context, false);
+            assert(small.flush(std::chrono::milliseconds(5000)));
+        }
+        assert(small.dropped_count() == 0);
+        small.shutdown();
+        std::filesystem::remove_all(dir, ec);
+    }
+
+    // Sinks run on the writer's thread, or in the caller's when they ask for it
+    {
+        using namespace std::chrono_literals;
+        logforge::LogConfig cfg;
+        cfg.application = "CppSinks";
+        cfg.queue_capacity = 64;
+        cfg.when_full = logforge::WhenFull::Wait;
+        logforge::Log::configure(cfg);
+        const auto here = std::this_thread::get_id();
+        std::atomic<int> on_writer{0}, on_caller{0}, filtered{0};
+        logforge::Log::add_sink([&](const auto&) { on_writer += std::this_thread::get_id() != here; }, logforge::LogLevel::Info,
+                                [&](const auto& r) { filtered += std::this_thread::get_id() != here; return r.message != "skip"; });
+        logforge::Log::add_sink([&](const auto&) { on_caller += std::this_thread::get_id() == here; }, logforge::LogLevel::Warn, nullptr,
+                                logforge::SinkThread::Caller);
+        logforge::Log::debug("below both");
+        logforge::Log::info("skip");
+        logforge::Log::warn("both");
+        assert(on_caller == 1);
+        assert(logforge::Log::flush());
+        assert(on_caller == 1 && on_writer == 1 && filtered == 2);
+        logforge::Log::clear_sinks();
+
+        // With WhenFull::Wait nothing is lost and each thread's records stay in order, also when a slow sink holds up the writer
+        const auto dropped = logforge::Log::dropped_count();
+        std::vector<int64_t> next(4, 0);
+        logforge::Log::add_sink([&](const auto& r) {
+            const auto who = static_cast<size_t>(std::get<int64_t>(r.properties.at("Who")));
+            assert(std::get<int64_t>(r.properties.at("Seq")) == next[who]++);
+            if (next[who] % 256 == 0) std::this_thread::sleep_for(1ms);
+        });
+        std::vector<std::thread> threads;
+        for (int who = 0; who < 4; ++who) {
+            threads.emplace_back([who] {
+                for (int i = 0; i < 2000; ++i) logforge::Log::info("ordered", {{"Who", int64_t(who)}, {"Seq", int64_t(i)}});
+            });
+        }
+        for (auto& t : threads) t.join();
+        assert(logforge::Log::flush(20000ms));
+        for (auto n : next) assert(n == 2000);
+        assert(logforge::Log::dropped_count() == dropped);
+        logforge::Log::clear_sinks();
+
+        // A sink may log, throw and remove itself, and flush() in it doesn't wait for itself
+        std::atomic<int> echoes{0};
+        logforge::Log::add_sink([&](const auto& r) {
+            assert(!logforge::Log::flush());
+            if (r.message == "echo") ++echoes;
+            else for (int i = 0; i < 200; ++i) logforge::Log::info("echo");
+            if (r.message == "echo") throw std::runtime_error("expected by the test");
+        });
+        logforge::Log::info("first");
+        while (echoes < 200) std::this_thread::sleep_for(1ms);
+        logforge::Log::clear_sinks();
+        uint64_t own_id = 0;
+        std::atomic<int> once{0};
+        own_id = logforge::Log::add_sink([&](const auto&) { ++once; logforge::Log::remove_sink(own_id); });
+        logforge::Log::info("a");
+        logforge::Log::info("b");
+        assert(logforge::Log::flush());
+        assert(once == 1);
+
+        // Once clear_sinks() returns, the sink isn't called: what it uses can go
+        for (int round = 0; round < 50; ++round) {
+            auto used = std::make_unique<std::vector<std::string>>();
+            std::atomic<bool> stop{false};
+            logforge::Log::add_sink([list = used.get()](const auto& r) { list->push_back(r.message); });
+            logforge::Log::info("before");
+            std::thread other([&] { while (!stop) logforge::Log::info("other"); });
+            logforge::Log::clear_sinks();
+            assert(!used->empty());
+            used.reset();
+            stop = true;
+            other.join();
+        }
+
+#ifdef _WIN32
+        // The writer has normal priority exactly while somebody waits for it
+        {
+            std::atomic<int> before{-99}, during{-99};
+            logforge::Log::add_sink([&](const auto& r) {
+                before = GetThreadPriority(GetCurrentThread());
+                if (r.message != "wait") return;
+                for (int i = 0; i < 5000 && during != THREAD_PRIORITY_NORMAL; ++i) {
+                    std::this_thread::sleep_for(1ms);
+                    during = GetThreadPriority(GetCurrentThread());
+                }
+            });
+            logforge::Log::info("wait");
+            while (before == -99) std::this_thread::sleep_for(1ms);
+            assert(before == THREAD_PRIORITY_LOWEST);
+            assert(logforge::Log::flush(20000ms));
+            assert(during == THREAD_PRIORITY_NORMAL);
+            before = -99;
+            logforge::Log::error("after");
+            while (before == -99) std::this_thread::sleep_for(1ms);
+            assert(before == THREAD_PRIORITY_LOWEST);
+            logforge::Log::clear_sinks();
+        }
+#endif
+
+        // The oldest records go first when that is asked for, and are counted; a sink may end the logging
+        cfg.when_full = logforge::WhenFull::DropOldest;
+        logforge::Log::configure(cfg);
+        std::atomic<bool> hold{true};
+        std::vector<int64_t> kept;
+        logforge::Log::add_sink([&](const auto& r) {
+            while (hold) std::this_thread::sleep_for(1ms);
+            kept.push_back(std::get<int64_t>(r.properties.at("Seq")));
+        });
+        const int sent = 1000;
+        for (int i = 0; i < sent; ++i) logforge::Log::info("many", {{"Seq", int64_t(i)}});
+        const auto lost = logforge::Log::dropped_count();
+        hold = false;
+        assert(logforge::Log::flush());
+        assert(lost > 0 && kept.size() + lost == static_cast<size_t>(sent) && kept.back() == sent - 1);
+        assert(std::is_sorted(kept.begin(), kept.end()));
+        logforge::Log::clear_sinks();
+        std::atomic<bool> ended{false};
+        logforge::Log::add_sink([&](const auto&) { logforge::Log::shutdown(); ended = true; });
+        logforge::Log::info("end");
+        while (!ended) std::this_thread::sleep_for(1ms);
+        logforge::Log::clear_sinks();
+    }
 
     // Slice C: GZip rotation, max_total_bytes pruning, offline TCP spool, and exit flush hook
     {

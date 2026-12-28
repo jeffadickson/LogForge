@@ -213,7 +213,7 @@
       <rect x="32" y="54" width="212" height="30" rx="6" fill="#162038" stroke="#38bdf8"/><text x="138" y="74" text-anchor="middle" fill="#e2e8f0" font-size="12">C# StaticLogger + Utf8FastJson</text>
       <rect x="32" y="92" width="212" height="30" rx="6" fill="#162038" stroke="#34d399"/><text x="138" y="112" text-anchor="middle" fill="#e2e8f0" font-size="12">Rust lf_info! + Log::quantity</text>
       <rect x="32" y="130" width="212" height="30" rx="6" fill="#162038" stroke="#fbbf24"/><text x="138" y="150" text-anchor="middle" fill="#e2e8f0" font-size="12">Python @Log.catch + ContextVars</text>
-      <rect x="32" y="168" width="212" height="30" rx="6" fill="#162038" stroke="#c084fc"/><text x="138" y="188" text-anchor="middle" fill="#e2e8f0" font-size="12">C++20 SpscRingBuffer&lt;4096&gt;</text>
+      <rect x="32" y="168" width="212" height="30" rx="6" fill="#162038" stroke="#c084fc"/><text x="138" y="188" text-anchor="middle" fill="#e2e8f0" font-size="12">C++20 logforge.hpp</text>
       <text x="138" y="220" text-anchor="middle" fill="#94a3b8" font-size="11">+ CLEF, logfmt, Syslog, OTLP</text>
       <text x="138" y="240" text-anchor="middle" fill="#94a3b8" font-size="11">+ ESP32 / STM32 UART Serial</text>
 
@@ -294,7 +294,7 @@
       <button class="tab active" data-lang="csharp">C# (.NET 11 + SharpUnits)</button>
       <button class="tab" data-lang="rust">Rust (lf_info! + Backtrace)</button>
       <button class="tab" data-lang="python">Python (@Log.catch + Quantity)</button>
-      <button class="tab" data-lang="cpp">C++20 (SpscRingBuffer)</button>
+      <button class="tab" data-lang="cpp">C++20 (logforge.hpp)</button>
       <button class="tab" data-lang="serial">Serial/UART &amp; CLEF</button>
       <button class="tab" data-lang="mcp">10-Tool MCP &amp; CLI</button>
     </div>
@@ -485,7 +485,7 @@ def inspect_camera(cam_id: int):
 int main() {
     logforge::LogConfig cfg;
     cfg.application = "CppServoLoop";
-    cfg.deferred_async = true; // Lock-free SpscRingBuffer<LogRecord, 4096>
+    cfg.when_full = logforge::WhenFull::Wait; // Lose nothing; by default a full queue drops its oldest records
     logforge::Log::configure(cfg);
     logforge::Log::add_tcp_sink("127.0.0.1", 4560);
 

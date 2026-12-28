@@ -202,7 +202,7 @@ def process_clip(clip_id: int):
 int main() {
     logforge::LogConfig cfg;
     cfg.application = "CppMotorCtrl";
-    cfg.deferred_async = true; // Lock-free SpscRingBuffer<LogRecord, 4096>
+    cfg.when_full = logforge::WhenFull::Wait; // Lose nothing; by default a full queue drops its oldest records
     logforge::Log::configure(cfg);
     logforge::Log::add_tcp_sink("127.0.0.1", 4560);
 
