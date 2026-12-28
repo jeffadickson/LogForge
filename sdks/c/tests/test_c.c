@@ -1,5 +1,6 @@
 /* The C interface, used from C. Exits with 1 and names the line if something is wrong. */
 
+#define _CRT_SECURE_NO_WARNINGS // Visual Studio warns about fopen
 #include "logforge_c.h"
 
 #include <stdio.h>

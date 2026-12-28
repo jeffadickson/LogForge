@@ -122,11 +122,13 @@ Checked:
 - Linux: the old port's 13 tests, unchanged, and 4 new ones, with the library compiled in and shared; the C++ tests with thread, address and undefined behavior sanitizers, 15 s of the
   fuzz program; the C test with the last two; the Rust viewer's 27 tests; `tests/cross_language_e2e.py` with the new Rust layer. The JSON of old and new was compared on the same calls.
 - Windows on Intel/AMD, under Wine: the 17 Rust tests through the DLL, and the C test. Linux on ARM, emulated: the C test.
-- Only built, never run: Windows on ARM, both Macs.
+- Only built, never run anywhere: Windows on ARM, both Macs.
 - The test for a missing viewer hangs with a library built before that correction, so it does catch the old C++ code. `build.rs` now warns when the library in `sdks/c/lib` is older than the source.
-- Not tried: Visual Studio's compiler (`build.rs` has a branch for it) and real Windows.
+- Native Windows, commit 5419bf3: `cargo test` with the library compiled by Visual Studio 2022 through `build.rs`, 17 of 17 in 3 runs; through a DLL (`LOGFORGE_LIB_DIR`), one built with
+  Clang 23 and one with `cl /std:c++20 /O2 /EHsc /MT /LD`, 17 of 17 in 3 runs each; the C test, 5 runs with each; the C++ test in a CMake Release build, 5 runs.
+- Never run on a real machine: the Windows DLL that `build.py` makes with Zig (another C++ library than the two above), and the libraries for ARM and for Macs.
 
 `tests/mutation_runner.py`: the Rust mutants for redaction, backtrace and sampling are gone, because that code is; C++ has the same ones. The runner hasn't been run.
 
-Next: `cargo test` with Visual Studio's compiler and through the DLL, and `sdks/c/tests/test_c.c`, on real Windows. Then Jeff reviews; don't merge without Jeff's OK. The libraries aren't in the repository;
+Next: Jeff reviews; don't merge without Jeff's OK. Run Zig's DLL on real Windows before anyone gets it. The libraries aren't in the repository;
 a GitHub release would be the place for them, for Jeff to decide.
