@@ -210,6 +210,10 @@ class PythonLogForgeTests(unittest.TestCase):
                 py_logger.warning("Python stdlib warning")
                 Log.info("Direct static info", Language="python")
                 self.assertTrue(Log.flush(3.0))
+                # The server may not have accepted the connection yet
+                deadline = time.monotonic() + 20
+                while len(srv.lines) < 2 and time.monotonic() < deadline:
+                    time.sleep(0.01)
             finally:
                 py_logger.removeHandler(handler)
                 Log.shutdown()
@@ -708,6 +712,34 @@ else:
             lines = out.getvalue().splitlines()
             self.assertEqual(1001, len(lines))
             self.assertTrue(all(f"line-{i}-ü" in line for i, line in enumerate(lines[:1000])))
+
+    def test_console_with_an_encoding_that_lacks_characters(self) -> None:
+        code = """
+import logforge
+logforge.Log.configure(console_enabled=True)
+for i in range(1000):
+    logforge.Log.info(f"line-{i}" + ("-\\U0001f600\\u2192\\u00fc" if i % 250 == 0 else ""))
+"""
+        env = {**os.environ, "PYTHONPATH": os.path.dirname(os.path.abspath(__file__)), "PYTHONIOENCODING": "cp1252"}
+        done = subprocess.run([sys.executable, "-c", code], env=env, timeout=60, capture_output=True, check=True)
+        self.assertEqual(b"", done.stderr)
+        messages = [json.loads(line)["message"] for line in done.stdout.decode("cp1252").splitlines()]
+        self.assertEqual([f"line-{i}" + ("-\U0001f600\u2192\u00fc" if i % 250 == 0 else "") for i in range(1000)], messages)
+
+    def test_a_console_that_fails_is_reported_once(self) -> None:
+        class Full(io.StringIO):
+            def write(self, text: str) -> int:
+                raise OSError("disk full")
+
+        errors = io.StringIO()
+        Log.configure(console_enabled=True)
+        with contextlib.redirect_stdout(Full()), contextlib.redirect_stderr(errors):
+            for _ in range(2):
+                Log.info("lost on the console")
+                self.assertTrue(Log.flush(5.0))
+            Log.shutdown()
+        self.assertEqual(1, errors.getvalue().count("LogForge: "))
+        self.assertIn("disk full", errors.getvalue())
 
     def test_https_and_its_spool(self) -> None:
         bodies: list[bytes] = []

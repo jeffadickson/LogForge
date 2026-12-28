@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import codecs
 from collections import deque
 import contextvars
 import ctypes
@@ -489,12 +490,24 @@ class _Library:
             return cls._loaded
 
 
+def _escape_for_json(problem: UnicodeError) -> tuple[str, int]:
+    """Writes characters that an encoding lacks as JSON does, so that the line stays valid JSON."""
+    if not isinstance(problem, UnicodeEncodeError):
+        raise problem
+    units = problem.object[problem.start:problem.end].encode("utf-16-be", "surrogatepass")
+    return "".join(f"\\u{units[i]:02x}{units[i + 1]:02x}" for i in range(0, len(units), 2)), problem.end
+
+
+codecs.register_error("logforge_json_escape", _escape_for_json)
+
+
 class _Writer:
     """Hands records to the C library. Levels, scopes, sinks and patchers stay in Python."""
 
     def __init__(self, config: LogConfig) -> None:
         self._lib = _Library.load()
         self._config = config
+        self._print_failed = False
         waits = config.when_full.strip().lower() == "wait"
         self._log = self._lib.log_and_wait if waits else self._lib.log
         self._write_record = self._lib.write_record_and_wait if waits else self._lib.write_record
@@ -547,13 +560,29 @@ class _Writer:
         _output_thread = threading.get_ident()
         try:
             if sys.stdout is not None:
-                sys.stdout.write(ctypes.string_at(text.data, text.size).decode("utf-8", "replace"))
+                shown = ctypes.string_at(text.data, text.size).decode("utf-8", "replace")
+                # A file or pipe on Windows often takes only cp1252. Escape what it lacks, or the whole batch would be lost.
+                encoding = getattr(sys.stdout, "encoding", None)
+                if encoding:
+                    shown = shown.encode(encoding, "logforge_json_escape").decode(encoding)
+                sys.stdout.write(shown)
                 sys.stdout.flush()
             return 1
-        except Exception:
+        except Exception as problem:
+            self._report_failed_print(problem)
             return 0
         finally:
             _output_thread = 0
+
+    def _report_failed_print(self, problem: Exception) -> None:
+        """Once for each configuration, on stderr: the lines are lost on the console, not in files and connections."""
+        if self._print_failed:
+            return
+        self._print_failed = True
+        try:
+            print(f"LogForge: lines could not be written to sys.stdout: {problem!r}", file=sys.stderr, flush=True)
+        except Exception:
+            pass
 
     def _post(self, _user: Any, text: _CItems) -> int:
         global _output_thread

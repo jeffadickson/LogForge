@@ -121,6 +121,8 @@ Jeff: "Well python should call the c library no doubt". `sdks/python/logforge.py
 - **Two outputs stay in Python**: `sys.stdout`, because Jupyter and `redirect_stdout` replace it, and `https://`, because the library has no TLS. The library's thread calls `_Writer._print` with whole
   batches of lines and `_Writer._post` with each record (`console_output` and `http_output` in `lf_config` and `LogConfig`); queue, text, spool and pauses stay in the library. Only then does
   that thread take the interpreter lock. What these two log themselves is dropped, or it would go round in circles.
+  Redirected output on Windows is often cp1252. Characters that `sys.stdout`'s encoding lacks are written as JSON escapes (`\ud83d\ude00`); before, one of them lost its whole batch.
+  If writing to `sys.stdout` fails, one line on stderr says so.
 - **New in Python**: `queue_max_bytes`, `when_full`, and a forked child that logs. Before, a child's records were lost.
 
 Costs in microseconds per record, Python 3.13 on a cloud machine, middle of 3 runs with 100,000 records, before and after; the complete file takes the same as the calls:
@@ -139,7 +141,9 @@ What changes for Python programs:
 Checked: the 26 Python tests with 3.11, 3.12 and 3.13 on Linux, and with the Windows Python 3.13 under Wine through the DLL that Zig makes (fork is skipped there); on emulated Linux ARM 24 of 26, the
 other two start a second Python, which the emulator can't. The fuzz program for 8 s. The C++ tests with address, undefined behavior and thread sanitizers, the C test with the first two, and
 `tests/cross_language_e2e.py`. Installing with pip, and packages for all six systems. `test_logforge26.cpp` doesn't compile with Clang 19 here, on main neither.
-Never run: native Windows, any Mac, Windows on ARM, real ARM. Wine needs a small environment (`env -i HOME=... LANG=C.UTF-8 PATH=...`), otherwise it crashes at once.
+Native Windows with 228d45b: the C++ tests 5 of 5 runs, `build.py --local`, 300,000 records at the end of a program complete in 6 runs, console output in cmd and PowerShell. It found the cp1252
+fault above, and that the TCP test closed its server before the lines had arrived (2 of 5 runs on a busy PC). Both are corrected, with two new tests (28 now); not yet run again there.
+Never run: any Mac, Windows on ARM, real ARM. Wine needs a small environment (`env -i HOME=... LANG=C.UTF-8 PATH=...`), otherwise it crashes at once.
 
 Next, as Jeff asked:
 1. Jeff reviews this. A round on native Windows before it merges.
