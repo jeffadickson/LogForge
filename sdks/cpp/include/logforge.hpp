@@ -210,6 +210,10 @@ struct LogConfig {
     };
     size_t sampling_initial = 0;
     size_t sampling_thereafter = 0;
+    // Take the place of the console and of our own HTTP, on the writer thread. The first gets the text of one or more
+    // lines; the second the body of one POST to http_endpoint, and returns whether it arrived. They must not throw.
+    std::function<void(const std::string&)> console_output;
+    std::function<bool(const std::string&)> http_output;
 };
 
 namespace detail {
@@ -1534,7 +1538,12 @@ private:
             last_flush_ = std::chrono::steady_clock::now();
         }
         if (console_dirty_) {
-            std::cout.flush();
+            if (cfg_.console_output) {
+                cfg_.console_output(console_text_);
+                console_text_.clear();
+            } else {
+                std::cout.flush();
+            }
             console_dirty_ = false;
         }
     }
@@ -1602,11 +1611,9 @@ private:
         const std::string& line = item.json;
         if (cfg_.console_enabled) {
             console_dirty_ = true;
-            if (cfg_.console_pretty && !item.pretty.empty()) {
-                std::cout << item.pretty << '\n';
-            } else {
-                std::cout << line << '\n';
-            }
+            const std::string& text = cfg_.console_pretty && !item.pretty.empty() ? item.pretty : line;
+            if (cfg_.console_output) console_text_.append(text).push_back('\n');
+            else std::cout << text << '\n';
         }
         if (cfg_.file_path) {
             std::error_code ec;
@@ -1673,7 +1680,14 @@ private:
             if (!delivered) enqueue_spool("tcp", line);
         }
         if (cfg_.http_endpoint) {
-            const auto post = [&](const std::string& text) { return post_http(*cfg_.http_endpoint, text, http_pause_); };
+            const auto post = [&](const std::string& text) {
+                if (!cfg_.http_output) return post_http(*cfg_.http_endpoint, text, http_pause_);
+                if (!http_pause_.is_over()) return false;
+                const auto started_at = ConnectPause::Clock::now();
+                const bool sent = cfg_.http_output(text + "\n");
+                if (!sent) http_pause_.attempt_failed(started_at);
+                return sent;
+            };
             if (post(line)) drain_spool("http", post);
             else enqueue_spool("http", line);
         }
@@ -1755,6 +1769,7 @@ private:
     std::vector<char> file_buf_;
     bool file_dirty_ = false;
     bool console_dirty_ = false;
+    std::string console_text_; // Waits for console_output
     bool force_flush_ = false;
     std::chrono::steady_clock::time_point last_flush_{};
     std::atomic<uint64_t> dropped_count_{0};

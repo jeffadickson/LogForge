@@ -355,6 +355,8 @@ int32_t lf_configure(const lf_config* config) {
         for (size_t i = 0; i < c.redact_key_count; ++i) out.redact_keys.push_back(text(c.redact_keys[i]));
         out.sampling_initial = static_cast<size_t>(c.sampling_initial);
         out.sampling_thereafter = static_cast<size_t>(c.sampling_thereafter);
+        if (const auto fn = c.console_output) out.console_output = [fn, user = c.output_user](const std::string& s) { fn(user, view(s)); };
+        if (const auto fn = c.http_output) out.http_output = [fn, user = c.output_user](const std::string& s) { return fn(user, view(s)) != 0; };
         Log::configure(std::move(out));
         return 1;
     });

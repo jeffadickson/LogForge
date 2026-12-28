@@ -1,4 +1,6 @@
 import asyncio
+import contextlib
+import io
 import json
 import logging
 import os
@@ -11,6 +13,7 @@ import threading
 import time
 import unittest
 import zipfile
+from unittest import mock
 
 from logforge import Log, LogConfig, LogForgeHandler
 
@@ -685,6 +688,46 @@ else:
 """
         env = {**os.environ, "LOGFORGE_C_LIBRARY": "missing-library", "PYTHONPATH": os.path.dirname(os.path.abspath(__file__))}
         self.assertEqual(0, subprocess.run([sys.executable, "-c", code], env=env, timeout=60).returncode)
+
+    def test_console_goes_through_sys_stdout(self) -> None:
+        class Loud(io.StringIO):
+            def write(self, text: str) -> int:
+                Log.info("from the output itself")  # Must neither hang nor go round in circles
+                return super().write(text)
+
+        for pretty in (False, True):
+            out = Loud()
+            Log.clear_sinks()
+            Log.configure(console_enabled=True, console_pretty=pretty, console_colorize=False)
+            with contextlib.redirect_stdout(out):
+                for i in range(1000):
+                    Log.info(f"line-{i}-ü")
+                self.assertTrue(Log.flush(5.0))
+                Log.info("last")
+                Log.shutdown()
+            lines = out.getvalue().splitlines()
+            self.assertEqual(1001, len(lines))
+            self.assertTrue(all(f"line-{i}-ü" in line for i, line in enumerate(lines[:1000])))
+
+    def test_https_and_its_spool(self) -> None:
+        bodies: list[bytes] = []
+        answers = [False, True, True]
+
+        def urlopen(request, timeout):
+            self.assertEqual("https://logs.example/in", request.full_url)
+            if not answers.pop(0):
+                raise OSError("no network")
+            bodies.append(request.data)
+            return contextlib.nullcontext(mock.Mock(status=200))
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch("urllib.request.urlopen", urlopen):
+            Log.configure(http_endpoint="https://logs.example/in", spool_dir=tmp)
+            Log.info("one")
+            self.assertTrue(Log.flush(5.0))
+            Log.info("two")
+            Log.shutdown()
+            self.assertEqual(["two", "one"], [json.loads(body)["message"] for body in bodies])
+            self.assertEqual([], os.listdir(tmp))
 
     def test_console_and_a_queue_that_waits(self) -> None:
         code = """

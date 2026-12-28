@@ -112,12 +112,15 @@ Checked:
 Jeff: "Well python should call the c library no doubt". `sdks/python/logforge.py` has no writer of its own any more. **A pull request for Jeff to review; don't merge it without Jeff's OK.**
 
 - **In Python, in the calling thread**: levels, filters, sampling, scopes (context variables), sinks, patchers, the backtrace buffer, and redaction if one of the last three is in use. So the
-  writer thread never needs the interpreter lock. `_Writer` hands the call to `lf_log`, or a finished record to `lf_write_record` when Python had to complete it. `_Library` finds and checks the library.
+  writer thread doesn't need the interpreter lock. `_Writer` hands the call to `lf_log`, or a finished record to `lf_write_record` when Python had to complete it. `_Library` finds and checks the library.
 - **`LF_PACKED`**: `ctypes` needs 1.5 microseconds for each field as a C struct. One block that `struct.pack` makes is three times as fast. The layout is in `logforge_c.h`.
 - `lf_log` keeps the interpreter lock (`PyDLL`), because the call is shorter than giving it up; with `when_full="wait"` it gives it up.
 - **New in C++ and the C interface**, because Python needs them: list and map values (`ListValue`, `MapValue`) with redaction inside them, the thread's number (`threadId`), microseconds in the time,
   `.zip` for rotated files, `Log::write_record`, `Log::after_fork_in_child`, UTF-8 paths on Windows in the C library, and the console is flushed with each batch. `LF_ABI_VERSION` is 2.
   A C++ program that handles every type of a `Value` with `std::visit` has to handle the two new ones.
+- **Two outputs stay in Python**: `sys.stdout`, because Jupyter and `redirect_stdout` replace it, and `https://`, because the library has no TLS. The library's thread calls `_Writer._print` with whole
+  batches of lines and `_Writer._post` with each record (`console_output` and `http_output` in `lf_config` and `LogConfig`); queue, text, spool and pauses stay in the library. Only then does
+  that thread take the interpreter lock. What these two log themselves is dropped, or it would go round in circles.
 - **New in Python**: `queue_max_bytes`, `when_full`, and a forked child that logs. Before, a child's records were lost.
 
 Costs in microseconds per record, Python 3.13 on a cloud machine, middle of 3 runs with 100,000 records, before and after; the complete file takes the same as the calls:
@@ -126,15 +129,14 @@ In bursts of 1,000 with 4 fields: the call 14.0 and 7.7, the complete file 17.2 
 
 What changes for Python programs:
 - Files, the console and connections need the library. Without it `Log.configure` raises an error; sinks still work. `logforge.py` alone isn't enough any more.
-- `http_endpoint` can't be `https://`; that raises an error. The C library has no TLS.
-- The console output goes to the process, not through `sys.stdout`, so Jupyter and `contextlib.redirect_stdout` don't see it. The readable text is C++'s.
+- The readable console text is C++'s.
 - In the JSON, `runId`, `stage`, `elapsedMs` and `exception` are left out instead of `null`, properties are sorted by name, letters such as ü aren't escaped, and whole numbers beyond 64 bits are text.
   Keys that a patcher adds beside `properties` reach the sinks but not the file.
 - Rotated files are called `<file>.<number>.bak`, without the seconds. Their `.gz` is about 1.8 times as large as Python's (102 and 56 KB for 1 MB), because C++ compresses with a fixed code.
 - At the end the program waits until everything is written. Before, it gave up after 30 s or 2 s without progress.
 - The HMAC of `True`, `False`, lists and dicts under a secret name is another one than before; it is now the same as C++'s.
 
-Checked: the 24 Python tests with 3.11, 3.12 and 3.13 on Linux, and with the Windows Python 3.13 under Wine through the DLL that Zig makes (fork is skipped there); on emulated Linux ARM 22 of 24, the
+Checked: the 26 Python tests with 3.11, 3.12 and 3.13 on Linux, and with the Windows Python 3.13 under Wine through the DLL that Zig makes (fork is skipped there); on emulated Linux ARM 24 of 26, the
 other two start a second Python, which the emulator can't. The fuzz program for 8 s. The C++ tests with address, undefined behavior and thread sanitizers, the C test with the first two, and
 `tests/cross_language_e2e.py`. Installing with pip, and packages for all six systems. `test_logforge26.cpp` doesn't compile with Clang 19 here, on main neither.
 Never run: native Windows, any Mac, Windows on ARM, real ARM. Wine needs a small environment (`env -i HOME=... LANG=C.UTF-8 PATH=...`), otherwise it crashes at once.

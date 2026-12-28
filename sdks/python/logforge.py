@@ -65,6 +65,7 @@ DEFAULT_REDACT_KEYS: tuple[str, ...] = (
 )
 
 _EFFECTIVE_MIN_LEVEL: int = 99
+_output_thread: int = 0  # The library's thread while it prints or posts. What is logged by that would go round in circles.
 
 
 @dataclasses.dataclass(slots=True)
@@ -237,6 +238,12 @@ class _CText(ctypes.Structure):
     _fields_ = [("data", ctypes.c_char_p), ("size", ctypes.c_size_t)]
 
 
+class _CItems(ctypes.Structure):
+    """Text that comes from the library. It may hold zeros, so it isn't a c_char_p."""
+
+    _fields_ = [("data", ctypes.c_void_p), ("size", ctypes.c_size_t)]
+
+
 class _CField(ctypes.Structure):
     """Only for packed fields. Any other value would need the union of logforge_c.h, which has the same size."""
 
@@ -286,6 +293,9 @@ class _CRecord(ctypes.Structure):
     ]
 
 
+_COutput = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p, _CItems)
+
+
 class _CConfig(ctypes.Structure):
     _fields_ = [
         ("struct_size", ctypes.c_size_t),
@@ -316,6 +326,9 @@ class _CConfig(ctypes.Structure):
                 "flush_on_exit", "zip_rotated_files",
             )
         ],
+        ("console_output", _COutput),
+        ("http_output", _COutput),
+        ("output_user", ctypes.c_void_p),
     ]
 
 
@@ -480,8 +493,6 @@ class _Writer:
     """Hands records to the C library. Levels, scopes, sinks and patchers stay in Python."""
 
     def __init__(self, config: LogConfig) -> None:
-        if (config.http_endpoint or "").strip().lower().startswith("https:"):
-            raise ValueError("LogForge's C library has no https. Use http://, or tcp_endpoint.")
         self._lib = _Library.load()
         self._config = config
         waits = config.when_full.strip().lower() == "wait"
@@ -513,6 +524,13 @@ class _Writer:
         mode = (config.redact_mode or "erase").strip().lower()
         c.redact_mode = {"mask": 1, "hmac": 2, "hmachash": 2, "hmac_hash": 2}.get(mode, 0)
         c.enabled = 1
+        # Two outputs stay in Python: sys.stdout, which Jupyter and redirect_stdout replace, and https, which the library
+        # doesn't have. The library's thread calls these, so they must live as long as the writer.
+        self._outputs = [_COutput(self._print), _COutput(self._post)]
+        if config.console_enabled:
+            c.console_output = self._outputs[0]
+        if (config.http_endpoint or "").strip().lower().startswith("https:"):
+            c.http_output = self._outputs[1]
         c.console_enabled = bool(config.console_enabled)
         c.console_pretty = bool(config.console_pretty)
         c.console_colorize = bool(config.console_colorize)
@@ -523,6 +541,36 @@ class _Writer:
         if not self._lib.configure(c):
             raise RuntimeError("LogForge's C library refused the configuration")
         self._lib.clear_filters()
+
+    def _print(self, _user: Any, text: _CItems) -> int:
+        global _output_thread
+        _output_thread = threading.get_ident()
+        try:
+            if sys.stdout is not None:
+                sys.stdout.write(ctypes.string_at(text.data, text.size).decode("utf-8", "replace"))
+                sys.stdout.flush()
+            return 1
+        except Exception:
+            return 0
+        finally:
+            _output_thread = 0
+
+    def _post(self, _user: Any, text: _CItems) -> int:
+        global _output_thread
+        _output_thread = threading.get_ident()
+        try:
+            request = urllib.request.Request(
+                self._config.http_endpoint or "",
+                data=ctypes.string_at(text.data, text.size),
+                headers={"Content-Type": "application/x-ndjson"},
+                method="POST",
+            )
+            with urllib.request.urlopen(request, timeout=5.0) as response:
+                return 1 if 200 <= response.status < 300 else 0
+        except Exception:
+            return 0
+        finally:
+            _output_thread = 0
 
     @property
     def dropped_count(self) -> int:
@@ -1133,7 +1181,8 @@ class Log:
                 [cfg.console_enabled, cfg.file_path, cfg.tcp_endpoint, cfg.udp_endpoint, cfg.http_endpoint]
             )
             cls._dispatcher = _Writer(cfg) if needs_bg else None
-            if cfg.enabled and cfg.flush_on_exit and not getattr(cls, "_exit_hook_installed", False):
+            calls_python = cls._dispatcher is not None and (cfg.console_enabled or cfg.http_endpoint)  # Not once Python has ended
+            if cfg.enabled and (cfg.flush_on_exit or calls_python) and not getattr(cls, "_exit_hook_installed", False):
                 cls._exit_hook_installed = True
                 atexit.register(cls.shutdown)
             cls._recompute_effective_level()
@@ -1587,6 +1636,8 @@ class Log:
         artifacts: Optional[Iterable[dict[str, Any]]] = None,
         fields: Optional[dict[str, Any]] = None,
     ) -> None:
+        if _output_thread and _output_thread == threading.get_ident():
+            return
         msg_str = str(message)
         lvl_ord = LEVEL_ORDER.get(level, 2)
         bt_dump_records: list[dict[str, Any]] = []

@@ -121,6 +121,10 @@ typedef struct lf_record {
     uint64_t thread_id;
 } lf_record;
 
+/* Takes the place of the console or of the library's own HTTP. It runs on the writer thread. The text is valid only during the
+ * call. The result counts for HTTP only: 1 if the text arrived, 0 to keep it in the spool. */
+typedef int32_t (*lf_output_fn)(void* user, lf_string text);
+
 /* Fill it with lf_config_init first. Then a program built for an older header still works. */
 typedef struct lf_config {
     size_t struct_size;
@@ -162,6 +166,9 @@ typedef struct lf_config {
     int32_t redact_enabled;
     int32_t flush_on_exit;
     int32_t zip_rotated_files; /* with compress_rotated_files: .zip instead of .gz */
+    lf_output_fn console_output; /* NULL: standard output. Gets one or more whole lines */
+    lf_output_fn http_output;    /* NULL: the library's own HTTP, which has no https. Gets the body of one POST */
+    void* output_user;
 } lf_config;
 
 LF_API int32_t lf_abi_version(void);

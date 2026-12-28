@@ -195,7 +195,7 @@ def process_clip(clip_id: int):
 ```
 
 Levels, filters, scopes, sinks and patchers are Python and run in the calling thread. The queue, the text, files, the console and connections belong to LogForge's C library
-(`sdks/c`), whose writer thread doesn't need Python's interpreter lock. `pip install ./sdks/python` compiles the library or takes it from `sdks/c/lib`; to use `logforge.py` straight
+(`sdks/c`), whose writer thread needs Python's interpreter lock only for the console (`sys.stdout`) and `https://`. `pip install ./sdks/python` compiles the library or takes it from `sdks/c/lib`; to use `logforge.py` straight
 from the repository, run `python sdks/c/build.py --local` once. Without a library, sinks work, and `Log.configure` with a file, the console or an endpoint raises an error that says what to do.
 
 ### 5.3 C++20 (`sdks/cpp/include/logforge.hpp`)
