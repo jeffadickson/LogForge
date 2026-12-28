@@ -158,12 +158,33 @@ MUTANTS: list[Mutant] = [
         "cpp",
     ),
 
-    # --- Rust SDK (sdks/rust/logforge/src/lib.rs); redaction, backtrace and sampling are C++, see CPP-01, 05 and 04 ---
+    # --- Rust SDK (sdks/rust/logforge/src/lib.rs) ---
+    Mutant(
+        "RS-SDK-01", "rust", "sdks/rust/logforge/src/lib.rs",
+        "Bypass Rust SDK secret redaction",
+        "if !cfg.redact_enabled || cfg.redact_keys.is_empty() {",
+        "if true || !cfg.redact_enabled || cfg.redact_keys.is_empty() {",
+        "rust_sdk",
+    ),
+    Mutant(
+        "RS-SDK-02", "rust", "sdks/rust/logforge/src/lib.rs",
+        "Raise Rust SDK backtrace auto-dump threshold (> Error instead of >= Error)",
+        "let bt_dump = if level >= LogLevel::Error {",
+        "let bt_dump = if level > LogLevel::Error {",
+        "rust_sdk",
+    ),
     Mutant(
         "RS-SDK-03", "rust", "sdks/rust/logforge/src/lib.rs",
         "Expand lf_first_n! boundary (< -> <=)",
         "if c < (($n) as u64) {",
         "if c <= (($n) as u64) {",
+        "rust_sdk",
+    ),
+    Mutant(
+        "RS-SDK-04", "rust", "sdks/rust/logforge/src/lib.rs",
+        "Shrink zap sampling_initial boundary (> -> >=)",
+        "if cnt > init && (thereafter == 0 || (cnt - init) % thereafter != 0) {",
+        "if cnt >= init && (thereafter == 0 || (cnt - init) % thereafter != 0) {",
         "rust_sdk",
     ),
 

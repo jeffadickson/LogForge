@@ -90,45 +90,25 @@ closed port takes 2.0 to 2.1 s in all four, with 1, 5 and 50 records waiting. Th
 
 Open: "TLS-TCP event missing" in LogForge.Tests, about once in 10 runs on a busy Windows PC.
 
-## One library for all languages: C interface, and Rust on top of it (December 27, 2026)
+## The C interface (December 27, 2026)
 
-Jeff's decision: if Rust can use the C++ version without a penalty, the Rust port goes. It can, so `sdks/rust/logforge` is now a layer over the C++ version. C# and Python keep their
-own versions. Whether Go gets a layer isn't decided.
+**The Rust port stays** (Jeff, December 27, 7:55 PM). Pull request 4 had just replaced it with a layer over the C++ version; the pull request after it brought the port back exactly as it was in
+1304ab9. The layer is in commit ef2e74a, `sdks/rust/logforge`, if anyone wants to look at it. There is no release of the libraries, also by Jeff's word.
 
-- **`sdks/c`**: `include/logforge_c.h` (32 functions, `lf_`), `src/logforge_c.cpp`, `build.py` and a README with the use from C, the build and the order in which Rust looks for a library.
-  Structs that may grow carry `struct_size`, or are filled by an init function. Text is a pointer with a length. No exception leaves the library.
-- **`sdks/rust/logforge`**: `build.rs` finds or compiles the library, `src/ffi.rs` holds the declarations, `src/lib.rs` the same public API as before. The level is read through
-  `lf_level_address()`, so a call below the level never enters the library. Sinks and patchers run in the caller, as before (`SinkThread::Caller`). A panic in one is caught, and goes on
-  after the C++ code has returned. The final flush is registered with `atexit`, because a Windows DLL can't wait for its thread while it is unloaded.
+- **`sdks/c`**: `include/logforge_c.h` (32 functions, `lf_`), `src/logforge_c.cpp`, `build.py` and a README with the use from C and the build. Structs that may grow carry `struct_size`, or are
+  filled by an init function. Text is a pointer with a length. No exception leaves the library.
 - **C++** got what only Rust had: the HMAC redaction, the HTTP transport, exact shortest numbers, more names for levels, a backtrace buffer with its own level that can be dumped by
   hand, `*text*` as a module pattern. A sink may now run in several calling threads at once, as in Rust; `remove_sink` still waits for them.
-
-Differences for Rust programs:
-- Building needs a C++20 compiler, or a library made by `sdks/c/build.py`.
-- A full queue drops the oldest record, not the newest. `WhenFull::Wait` and `queue_max_bytes` are new.
-- A module rule holds for that module and what is below it, no longer for any name that contains the text; that is `*text*` now. Unknown level names in a filter are ignored instead of
-  meaning Info.
-- Sampling counts per logger, never drops Fatal, and picks other repeats after the first ones.
-- Very large and very small numbers are written as `1e+300` instead of with all digits. The readable console text is C++'s.
-- Rotated files are called `<file>.<number>.bak`, without the seconds. `machine` is the computer's name unless set.
-- The HTTP transport waits for the answer, up to 5 s, and puts the record into the spool if it isn't a success. Before, the answer wasn't looked at.
-- `set_enabled(true)` starts the output again after it was off. Records still waiting at the program's end are written.
-- Records from `dump_backtrace` carry the id of the thread that dumps them.
-
-Costs on a cloud machine, 300,000 records with 4 fields, old port and new layer: the call 0.47 to 0.9 and 0.46 to 0.8 microseconds, the complete file 2.3 to 3.0 and 1.8 to 2.5 per record. A shared
-library costs the same as a compiled-in one. A call below the level takes 0.42 instead of 0.31 nanoseconds. With a sink in the program, a call takes 1.6 to 2.1 instead of 1.5 microseconds.
+- A Windows DLL can't wait for its thread while it is unloaded, so a program has to call `lf_shutdown()` or register it with `atexit`.
 
 Checked:
-- Linux: the old port's 13 tests, unchanged, and 4 new ones, with the library compiled in and shared; the C++ tests with thread, address and undefined behavior sanitizers, 15 s of the
-  fuzz program; the C test with the last two; the Rust viewer's 27 tests; `tests/cross_language_e2e.py` with the new Rust layer. The JSON of old and new was compared on the same calls.
-- Windows on Intel/AMD, under Wine: the 17 Rust tests through the DLL, and the C test. Linux on ARM, emulated: the C test.
-- Only built, never run anywhere: Windows on ARM, both Macs.
-- The test for a missing viewer hangs with a library built before that correction, so it does catch the old C++ code. `build.rs` now warns when the library in `sdks/c/lib` is older than the source.
-- Native Windows, commit 5419bf3: `cargo test` with the library compiled by Visual Studio 2022 through `build.rs`, 17 of 17 in 3 runs; through a DLL (`LOGFORGE_LIB_DIR`), one built with
-  Clang 23 and one with `cl /std:c++20 /O2 /EHsc /MT /LD`, 17 of 17 in 3 runs each; the C test, 5 runs with each; the C++ test in a CMake Release build, 5 runs.
-- Never run on a real machine: the Windows DLL that `build.py` makes with Zig (another C++ library than the two above), and the libraries for ARM and for Macs.
+- Linux: the C++ tests with thread, address and undefined behavior sanitizers, 15 s of the fuzz program; the C test with the last two. Linux on ARM, emulated: the C test.
+- Native Windows, commit 5419bf3: the C test with DLLs built with Clang 23 and with `cl /std:c++20 /O2 /EHsc /MT /LD`, 5 runs each; the C++ test in a CMake Release build, 5 runs.
+- Never run on a real machine: the Windows DLL that `build.py` makes with Zig (another C++ library than the two above; the C test passes under Wine), and the libraries for ARM and for Macs.
+- After the port's return: the 13 Rust tests, the C++ and the C test, and `tests/cross_language_e2e.py`, on Linux. `tests/mutation_runner.py` has the Rust mutants again; it hasn't been run.
 
-`tests/mutation_runner.py`: the Rust mutants for redaction, backtrace and sampling are gone, because that code is; C++ has the same ones. The runner hasn't been run.
-
-Next: Jeff reviews; don't merge without Jeff's OK. Run Zig's DLL on real Windows before anyone gets it. The libraries aren't in the repository;
-a GitHub release would be the place for them, for Jeff to decide.
+Next, as Jeff asked:
+1. Python calls the C library instead of having its own writer. Keep its functions, measure it against the present version (16 microseconds a call, 45 until the file is complete), and say what
+   gets lost and what happens on a system without a library. A pull request for Jeff to review.
+2. C++, C# and Rust in sync: a list of all differences, one shared test that runs the same cases through all of them, and in line what can't break existing programs. Known: a full queue drops the
+   newest record in Rust and the oldest in the others; sinks run on the writer thread in C++ and in the caller elsewhere; only C++ limits the queue in bytes and can wait. A pull request for Jeff to review.
