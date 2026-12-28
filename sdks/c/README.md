@@ -1,7 +1,8 @@
 # LogForge as a library with a C interface
 
 [`include/logforge_c.h`](include/logforge_c.h) puts plain C functions in front of the C++ version (`sdks/cpp`), so that every language that can call C gets the same
-logger: the call copies its values into a large buffer and returns, and the library's low-priority thread redacts, makes the JSON and writes files and connections.
+logger. The normal-priority writer drains reusable 64 KiB blocks, redacts values and writes JSON. Each viewer connection has its own sender.
+ABI 3 adds `time_ns` to `lf_event` and `lf_now` to read the clock. Rebuild bindings and the library together.
 
 ```c
 #include "logforge_c.h"

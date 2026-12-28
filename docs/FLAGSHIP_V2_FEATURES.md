@@ -32,7 +32,7 @@ LogForge v2 delivers **12 flagship capabilities** across both the **.NET 11** an
     - Auto-detects and ingests Serilog CLEF (`@t`, `@mt` template rendering, `@l`, `@tr` -> `TraceId`, `@sp` -> `SpanId`, root property promotion), `logfmt`, RFC 5424 & RFC 3164 Syslog (`<PRI>`), NDJSON, JSON arrays, Apache Chainsaw XML, and OTLP JSON/Protobuf, plus `.gz` file tailing.
     - `RemoteLevelControlStore` (`GET`/`POST /api/control/levels`) lets operators update `LOGFORGE_FILTER` specs live from the UI/API without restarting instrumented processes.
 11. **SDK v2 Upgrades (`C#`, `Rust`, `Python`, `C++20`)**
-    - **All four**: the logging call makes no JSON; the writer thread does. In C#, Rust and Python a sink, a patcher (not in Python) or an enabled backtrace buffer needs the finished record in the caller, so the call then completes it (still without JSON).
+    - **All four** use a normal-priority writer, reusable 64 KiB blocks and a separate sender for each viewer connection. Sinks run on the writer by default. See [queues and sinks](LOGFORGE_BOOK.md#queues-and-sinks) for limits, overflow and callback choices.
     - **C# (`LogForge.StaticLogger`)**: Zero-allocation `Utf8FastJsonWriter`, `InfoTemplate`/`WarnTemplate`/`ErrorTemplate` (`MessageTemplate` + rendered message), `StaticRedactionMode.Mask` / `HmacHash`, and `EnableRemoteLevelControl` / `DisableRemoteLevelControl`.
     - **Rust (`logforge`)**: `RedactionMode::{Erase, Mask, HmacHash}` with zero-dep SHA-256 HMAC, `Log::log_template`, and `Log::apply_remote_level_spec`.
     - **Python (`logforge.py`)**: `redact_mode` (`"erase"`, `"mask"`, `"hmac"`), `redact_hmac_key`, `Log.log_template`, and `Log.enable_remote_level_control` / `disable_remote_level_control`.

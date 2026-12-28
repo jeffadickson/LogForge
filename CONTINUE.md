@@ -226,3 +226,27 @@ NOT done, in this order:
    allocations per call in C# and Python (C++ and Rust were measured: about 0.3 microseconds per call in C++).
 3. Texts that still name the old settings: README.md (low priority writers, sinks), `sdks/c/README.md`, `docs/FLAGSHIP_V2_FEATURES.md`, `docs/LOGFORGE_BOOK.md` (5.1). `tests/mutation_runner.py` may name changed lines.
 4. Programs that hold a copy of LogForge need the new one after the merge. Not before Jeff says to go on.
+
+## Queue documentation and cross-language test (2026-12-28)
+
+PR 8 is on main at 7a9765f. The README and the book's “Queues and sinks” section now explain the normal-priority writer, 4 MiB per queue,
+reused blocks, viewer senders, waiting for space and opting into synchronous callbacks. The C README and feature list agree.
+The C# configuration in 4.1 and Rust and C++ examples in 5.1 and 5.3 compiled here with .NET 11.0.100, Rust 1.85.1 and Clang 19.
+
+Linux cross-language test passed on 7a9765f. Both collectors received 11 events from C#, Rust, Python and C++ and passed the metrics and PNG checks.
+To repeat from the root, allow localhost sockets and run the following with Python 3 and the above tools on PATH.
+
+```sh
+dotnet build src/LogForge.Cli -c Release
+cargo build --offline --example demo --manifest-path sdks/rust/logforge/Cargo.toml
+cargo build --offline --bin logforge-rs --manifest-path rust/logforge-viewer/Cargo.toml
+python3 sdks/c/build.py --local
+clang++-19 -std=c++20 -pthread -I sdks/cpp/include sdks/cpp/tests/test_logforge.cpp -o /tmp/test_logforge
+export LOGFORGE_CPP_TEST_BIN=/tmp/test_logforge
+export LOGFORGE_RUST_DEMO_BIN="$PWD/sdks/rust/logforge/target/debug/examples/demo"
+export LOGFORGE_RUST_VIEWER_BIN="$PWD/rust/logforge-viewer/target/debug/logforge-rs"
+NO_PROXY=localhost,127.0.0.1 python3 tests/cross_language_e2e.py
+```
+
+No new Windows run of LogForge here. The SDK fuzzing and allocation measurements listed above remain separate work.
+Jeff must approve this documentation merge.
