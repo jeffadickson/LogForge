@@ -2,7 +2,6 @@
 
 [`include/logforge_c.h`](include/logforge_c.h) puts plain C functions in front of the C++ version (`sdks/cpp`), so that every language that can call C gets the same
 logger: the call copies its values into a large buffer and returns, and the library's low-priority thread redacts, makes the JSON and writes files and connections.
-The Rust SDK (`sdks/rust/logforge`) is a layer over it.
 
 ```c
 #include "logforge_c.h"
@@ -28,13 +27,6 @@ lf_shutdown();
 
 The shared libraries need nothing but the system: Windows 10, glibc 2.28 or macOS 11. The static one leaves the C++ library to the program that takes it.
 `lib` isn't in the repository.
-
-## Rust
-
-`cargo build` takes, in this order: the library in the folder `LOGFORGE_LIB_DIR`, the one in `sdks/c/lib`, or it compiles the source with the C++ compiler it finds
-(`CXX`, `c++`, `clang++`, `g++`, or Visual Studio's on Windows). Compiled or static, the logger becomes part of the program. A shared library has to be delivered beside it.
-A library in `sdks/c/lib` that is older than the source gives a warning.
-A crate on crates.io would need copies of `sdks/c` and `sdks/cpp/include` inside `sdks/rust/logforge`; a path or git dependency works as it is.
 
 ## Test
 
