@@ -193,7 +193,7 @@ struct LogConfig {
     std::optional<std::string> http_endpoint; // http://host:port/path; one POST per record. No https
     // The queue takes memory only for what waits in it. It is full at the first of these two limits.
     size_t queue_capacity = 1024 * 1024;
-    uint64_t queue_max_bytes = 256ULL * 1024ULL * 1024ULL;
+    uint64_t queue_max_bytes = 1024ULL * 1024ULL * 1024ULL;
     WhenFull when_full = WhenFull::DropOldest;
     size_t file_buffer_bytes = 64 * 1024;
     uint32_t flush_interval_ms = 250;
@@ -219,16 +219,13 @@ struct LogConfig {
 namespace detail {
 
 #ifdef _WIN32
-struct WsaInit {
-    WsaInit() {
-        WSADATA wsa{};
-        WSAStartup(MAKEWORD(2, 2), &wsa);
-    }
-    ~WsaInit() { WSACleanup(); }
-};
+// Without WSACleanup: it would run before the exit handler that sends what still waits, and the system does it anyway.
 inline void ensure_wsa() {
-    static WsaInit init;
-    (void)init;
+    static const int started = [] {
+        WSADATA wsa{};
+        return WSAStartup(MAKEWORD(2, 2), &wsa);
+    }();
+    (void)started;
 }
 using SocketHandle = SOCKET;
 constexpr SocketHandle kInvalidSocket = INVALID_SOCKET;
@@ -1014,15 +1011,19 @@ inline LogRecord complete_record(PendingRecord&& pending, const RecordContext& c
     for (auto& [k, v] : pending.fields) {
         props[std::move(k)] = std::move(v);
     }
-    auto text_of = [&](const char* name, const char* other_name) -> const std::string* {
+    auto name_of = [&](const char* name, const char* other_name) -> std::optional<std::string> {
         auto it = props.find(name);
         if (it == props.end()) it = props.find(other_name);
-        return it == props.end() ? nullptr : std::get_if<std::string>(&it->second);
+        if (it == props.end()) return std::nullopt;
+        const Value& value = it->second;
+        if (const auto* text = std::get_if<std::string>(&value)) return *text;
+        const bool is_plain = std::holds_alternative<int64_t>(value) || std::holds_alternative<double>(value) || std::holds_alternative<bool>(value);
+        return is_plain ? std::optional(format_value_inline(value)) : std::nullopt;
     };
     std::optional<std::string> run_id = cfg.run_id;
-    if (const auto* text = text_of("RunId", "runId")) run_id = *text;
+    if (auto name = name_of("RunId", "runId")) run_id = std::move(name);
     if (!pending.stage) {
-        if (const auto* text = text_of("Stage", "stage")) pending.stage = *text;
+        pending.stage = name_of("Stage", "stage");
     }
     return LogRecord{
         iso_utc(pending.time),
@@ -1908,7 +1909,7 @@ inline bool sample_allow_locked(GlobalState& st, LogLevel lvl, const std::string
     ++bucket.count;
     if (bucket.count <= st.config.sampling_initial) return true;
     if (st.config.sampling_thereafter == 0) return false;
-    return ((bucket.count - st.config.sampling_initial - 1) % st.config.sampling_thereafter) == 0;
+    return ((bucket.count - st.config.sampling_initial) % st.config.sampling_thereafter) == 0;
 }
 
 } // namespace detail

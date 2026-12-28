@@ -1,0 +1,10 @@
+[package]
+name = "same-behavior"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+logforge = { path = "../../../sdks/rust/logforge" }
+
+[workspace]

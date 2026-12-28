@@ -5,13 +5,13 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fmt::Debug;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs, UdpSocket};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, SyncSender};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -233,6 +233,16 @@ fn set_current_thread_priority(priority: WriterPriority) {
 #[cfg(all(unix, not(target_os = "linux")))]
 fn set_current_thread_priority(_priority: WriterPriority) {}
 
+/// What a logging call does when the queue is full.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WhenFull {
+    /// Throws away the oldest record, which `Log::dropped_count()` counts.
+    #[default]
+    DropOldest,
+    /// Waits for the writer, so nothing is lost.
+    Wait,
+}
+
 #[derive(Debug, Clone)]
 pub struct LogConfig {
     pub enabled: bool,
@@ -247,6 +257,8 @@ pub struct LogConfig {
     pub max_file_bytes: u64,
     pub file_retention: usize,
     pub compress_rotated_files: bool,
+    /// "gz" or "zip"
+    pub file_compression: String,
     pub roll_interval: RollInterval,
     pub max_age_days: u32,
     pub max_total_bytes: u64,
@@ -257,7 +269,14 @@ pub struct LogConfig {
     pub tcp_endpoint: Option<String>,
     pub udp_endpoint: Option<String>,
     pub http_endpoint: Option<String>,
+    /// The queue takes memory only for what waits in it. It is full at the first of these two limits.
     pub queue_capacity: usize,
+    pub queue_max_bytes: usize,
+    pub when_full: WhenFull,
+    /// Writes what waits when `main` returns without `Log::shutdown()`. `std::process::exit` does the same on Linux and macOS;
+    /// on Windows it ends the program at once, so call `Log::shutdown()` before it. Turn this off in a DLL that is unloaded
+    /// while the program runs.
+    pub flush_on_exit: bool,
     pub file_buffer_bytes: usize,
     pub flush_interval_ms: u64,
     pub writer_priority: WriterPriority,
@@ -285,6 +304,7 @@ impl Default for LogConfig {
             max_file_bytes: 10 * 1024 * 1024,
             file_retention: 5,
             compress_rotated_files: false,
+            file_compression: "gz".to_string(),
             roll_interval: RollInterval::None,
             max_age_days: 0,
             max_total_bytes: 0,
@@ -296,6 +316,9 @@ impl Default for LogConfig {
             udp_endpoint: None,
             http_endpoint: None,
             queue_capacity: 1_048_576,
+            queue_max_bytes: 1024 * 1024 * 1024,
+            when_full: WhenFull::DropOldest,
+            flush_on_exit: true,
             file_buffer_bytes: 64 * 1024,
             flush_interval_ms: 250,
             writer_priority: WriterPriority::Lowest,
@@ -343,6 +366,27 @@ struct PendingRecord {
     artifacts: Vec<LogArtifact>,
     globals: Arc<BTreeMap<String, LogValue>>,
     fields: Vec<(String, LogValue)>,
+    thread_id: u64,
+}
+
+/// The memory that a value holds besides itself.
+fn heap_bytes(value: &LogValue) -> usize {
+    match value {
+        LogValue::Text(s) => s.len(),
+        LogValue::Quantity { kind, display_unit, .. } => kind.len() + display_unit.as_ref().map_or(0, String::len),
+        _ => 0,
+    }
+}
+
+/// The text that a value of `RunId` or `Stage` stands for.
+fn name_of(value: &LogValue) -> Option<String> {
+    match value {
+        LogValue::Text(s) => Some(s.clone()),
+        LogValue::Int(i) => Some(i.to_string()),
+        LogValue::Float(f) => Some(number_text(*f)),
+        LogValue::Bool(b) => Some(b.to_string()),
+        LogValue::Null | LogValue::Quantity { .. } => None,
+    }
 }
 
 impl PendingRecord {
@@ -350,14 +394,8 @@ impl PendingRecord {
     fn complete(self, cfg: &LogConfig) -> LogRecord {
         let mut props = (*self.globals).clone();
         props.extend(self.fields);
-        let run_id = match props.get("RunId").or_else(|| props.get("runId")) {
-            Some(LogValue::Text(s)) => Some(s.clone()),
-            _ => self.run_id,
-        };
-        let stage = self.stage.or_else(|| match props.get("Stage").or_else(|| props.get("stage")) {
-            Some(LogValue::Text(s)) => Some(s.clone()),
-            _ => None,
-        });
+        let run_id = props.get("RunId").or_else(|| props.get("runId")).and_then(name_of).or(self.run_id);
+        let stage = self.stage.or_else(|| props.get("Stage").or_else(|| props.get("stage")).and_then(name_of));
         LogRecord {
             timestamp_utc: iso_utc(self.logged_at),
             level: self.level,
@@ -368,7 +406,7 @@ impl PendingRecord {
             machine: cfg.machine.clone(),
             application: cfg.application.clone(),
             process_id: std::process::id(),
-            thread_id: String::new(),
+            thread_id: format!("ThreadId({})", self.thread_id),
             stage,
             elapsed_ms: self.elapsed_ms,
             properties: props,
@@ -383,43 +421,127 @@ enum WorkerMsg {
     /// A record that a sink, a patcher or the backtrace buffer needed complete in the caller.
     Record(Box<LogRecord>),
     Flush(SyncSender<()>),
-    Shutdown,
 }
 
 impl WorkerMsg {
-    fn level(&self) -> Option<LogLevel> {
+    fn is_record(&self) -> bool {
+        !matches!(self, WorkerMsg::Flush(_))
+    }
+
+    fn is_urgent(&self) -> bool {
         match self {
-            WorkerMsg::Pending(p) => Some(p.level),
-            WorkerMsg::Record(r) => Some(r.level),
-            _ => None,
+            WorkerMsg::Pending(p) => p.level >= LogLevel::Error,
+            WorkerMsg::Record(r) => r.level >= LogLevel::Error,
+            WorkerMsg::Flush(_) => true,
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        const FIELD: usize = std::mem::size_of::<(String, LogValue)>();
+        let text = |s: &Option<String>| s.as_ref().map_or(0, String::len);
+        match self {
+            WorkerMsg::Pending(p) => {
+                let fields: usize = p.fields.iter().map(|(k, v)| FIELD + k.len() + heap_bytes(v)).sum();
+                std::mem::size_of::<PendingRecord>() + p.message.len() + text(&p.exception) + fields
+            }
+            WorkerMsg::Record(r) => {
+                let fields: usize = r.properties.iter().map(|(k, v)| FIELD + k.len() + heap_bytes(v)).sum();
+                std::mem::size_of::<LogRecord>() + r.message.len() + text(&r.exception) + fields
+            }
+            WorkerMsg::Flush(_) => 0,
         }
     }
 }
 
-struct Dispatcher {
-    tx: mpsc::Sender<WorkerMsg>,
-    handle: Option<JoinHandle<()>>,
+/// How many messages the worker takes at once, and how many wake it before `COLLECT` is over.
+const BATCH: usize = 256;
+
+#[derive(Default)]
+struct QueueState {
+    messages: VecDeque<WorkerMsg>,
+    records: usize,
+    bytes: usize,
+    urgent: bool,
+    closed: bool,
+}
+
+/// The records on their way to the worker.
+struct Queue {
+    state: Mutex<QueueState>,
+    filled: Condvar,
+    room: Condvar,
     capacity: usize,
-    queued: Arc<AtomicUsize>,
+    max_bytes: usize,
+}
+
+impl Queue {
+    fn lock(&self) -> MutexGuard<'_, QueueState> {
+        self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// One record always has room, however large it is.
+    fn is_full(&self, state: &QueueState, more_bytes: usize) -> bool {
+        state.records >= self.capacity || (state.records > 0 && state.bytes + more_bytes > self.max_bytes)
+    }
+
+    /// Half of the smallest queue at most, so that waiting for company never makes a queue drop records.
+    fn wake_count(&self) -> usize {
+        BATCH.min(self.capacity / 2)
+    }
+
+    /// Waits for messages and moves some of them to `batch`. False if the queue is closed and empty.
+    fn take(&self, batch: &mut VecDeque<WorkerMsg>, idle: Duration) -> bool {
+        let mut state = self.lock();
+        if state.messages.is_empty() && !state.closed {
+            state = self.filled.wait_timeout(state, idle).unwrap_or_else(|poisoned| poisoned.into_inner()).0;
+        }
+        // Collect what follows a first record, so that a burst doesn't wake this thread for each one.
+        let deadline = Instant::now() + COLLECT;
+        while !state.messages.is_empty() && !state.urgent && !state.closed && state.records < self.wake_count() {
+            let Some(left) = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) else { break };
+            state = self.filled.wait_timeout(state, left).unwrap_or_else(|poisoned| poisoned.into_inner()).0;
+        }
+        while batch.len() < BATCH {
+            let Some(msg) = state.messages.pop_front() else { break };
+            if msg.is_record() {
+                state.records -= 1;
+                state.bytes -= msg.bytes();
+            }
+            batch.push_back(msg);
+        }
+        if state.messages.is_empty() {
+            state.urgent = false;
+        }
+        let more = !batch.is_empty() || !state.closed;
+        drop(state);
+        self.room.notify_all();
+        more
+    }
+}
+
+struct Dispatcher {
+    queue: Arc<Queue>,
+    handle: Option<JoinHandle<()>>,
     waiting: Arc<AtomicUsize>,
     priority: WriterPriority,
+    when_full: WhenFull,
     dropped_count: Arc<AtomicU64>,
-    shutdown_flag: Arc<AtomicBool>,
 }
 
 impl Dispatcher {
     fn start(cfg: LogConfig) -> Self {
-        // Counts its records itself, because a bounded channel takes the memory for all of them at once.
-        let (tx, rx) = mpsc::channel::<WorkerMsg>();
-        let capacity = cfg.queue_capacity.max(64);
+        let queue = Arc::new(Queue {
+            state: Mutex::default(),
+            filled: Condvar::new(),
+            room: Condvar::new(),
+            capacity: cfg.queue_capacity.max(64),
+            max_bytes: cfg.queue_max_bytes,
+        });
+        let queue_bg = Arc::clone(&queue);
         let priority = cfg.writer_priority;
-        let queued = Arc::new(AtomicUsize::new(0));
-        let queued_bg = Arc::clone(&queued);
+        let when_full = cfg.when_full;
         let waiting = Arc::new(AtomicUsize::new(0));
         let waiting_bg = Arc::clone(&waiting);
-        let dropped_count = Arc::new(AtomicU64::new(0));
-        let shutdown_flag = Arc::new(AtomicBool::new(false));
-        let stop_bg = Arc::clone(&shutdown_flag);
         let flush_interval = Duration::from_millis(cfg.flush_interval_ms.max(10));
         let handle = thread::Builder::new()
             .name("logforge-rust-dispatcher".to_string())
@@ -451,11 +573,9 @@ impl Dispatcher {
                                   last_flush: &mut Instant,
                                   current_file_bytes: &mut u64,
                                   last_bucket: &mut u64,
-                                  rotate_seq: &mut u64|
-                 -> bool {
+                                  rotate_seq: &mut u64| {
                     match msg {
                         msg @ (WorkerMsg::Pending(_) | WorkerMsg::Record(_)) => {
-                            queued_bg.fetch_sub(1, Ordering::Relaxed);
                             let record = match msg {
                                 WorkerMsg::Pending(p) => {
                                     let mut record = p.complete(&cfg);
@@ -479,7 +599,6 @@ impl Dispatcher {
                                 rotate_seq,
                             );
                             *file_dirty = true;
-                            true
                         }
                         WorkerMsg::Flush(ack) => {
                             if let Some(ref mut w) = file_writer {
@@ -491,100 +610,36 @@ impl Dispatcher {
                                 let _ = s.flush();
                             }
                             let _ = ack.send(());
-                            true
                         }
-                        WorkerMsg::Shutdown => false,
                     }
                 };
 
-                'outer: loop {
-                    // Collect what follows a first record, so that a burst doesn't wake this thread for each one.
-                    let next = match rx.try_recv() {
-                        Ok(msg) => Ok(msg),
-                        Err(_) => rx.recv_timeout(flush_interval).inspect(|msg| {
-                            if msg.level().is_some_and(|level| level < LogLevel::Error) {
-                                thread::park_timeout(COLLECT);
-                            }
-                        }),
-                    };
-                    match next {
-                        Ok(msg) => {
-                            if !handle_one(
-                                msg,
-                                &mut network,
-                                &mut file_writer,
-                                &mut file_dirty,
-                                &mut last_flush,
-                                &mut current_file_bytes,
-                                &mut last_bucket,
-                                &mut rotate_seq,
-                            ) {
-                                break 'outer;
-                            }
-                            // Batch-drain queued messages before flushing buffered I/O
-                            for _ in 0..1024 {
-                                match rx.try_recv() {
-                                    Ok(next) => {
-                                        if !handle_one(
-                                            next,
-                                            &mut network,
-                                            &mut file_writer,
-                                            &mut file_dirty,
-                                            &mut last_flush,
-                                            &mut current_file_bytes,
-                                            &mut last_bucket,
-                                            &mut rotate_seq,
-                                        ) {
-                                            break 'outer;
-                                        }
-                                        if last_flush.elapsed() >= flush_interval {
-                                            break;
-                                        }
-                                    }
-                                    Err(_) => break,
-                                }
-                            }
-                            if file_dirty && (last_flush.elapsed() >= flush_interval) {
-                                if let Some(ref mut w) = file_writer {
-                                    let _ = w.flush();
-                                }
-                                file_dirty = false;
-                                last_flush = Instant::now();
-                            }
+                let flush_when_due = |file_writer: &mut Option<BufWriter<File>>, file_dirty: &mut bool, last_flush: &mut Instant| {
+                    if *file_dirty && last_flush.elapsed() >= flush_interval {
+                        if let Some(w) = file_writer {
+                            let _ = w.flush();
                         }
-                        Err(mpsc::RecvTimeoutError::Timeout) => {
-                            if stop_bg.load(Ordering::Acquire) {
-                                break 'outer;
-                            }
-                            if file_dirty {
-                                if let Some(ref mut w) = file_writer {
-                                    let _ = w.flush();
-                                }
-                                file_dirty = false;
-                                last_flush = Instant::now();
-                            }
-                        }
-                        Err(mpsc::RecvTimeoutError::Disconnected) => break 'outer,
+                        *file_dirty = false;
+                        *last_flush = Instant::now();
                     }
-                    if stop_bg.load(Ordering::Acquire) {
-                        break 'outer;
+                };
+
+                let mut batch = VecDeque::with_capacity(BATCH);
+                while queue_bg.take(&mut batch, flush_interval) {
+                    for msg in batch.drain(..) {
+                        handle_one(
+                            msg,
+                            &mut network,
+                            &mut file_writer,
+                            &mut file_dirty,
+                            &mut last_flush,
+                            &mut current_file_bytes,
+                            &mut last_bucket,
+                            &mut rotate_seq,
+                        );
+                        flush_when_due(&mut file_writer, &mut file_dirty, &mut last_flush);
                     }
-                }
-                // Boost priority temporarily on shutdown so final drain & close are never starved.
-                set_current_thread_priority(WriterPriority::Normal);
-                while let Ok(rem) = rx.try_recv() {
-                    if !handle_one(
-                        rem,
-                        &mut network,
-                        &mut file_writer,
-                        &mut file_dirty,
-                        &mut last_flush,
-                        &mut current_file_bytes,
-                        &mut last_bucket,
-                        &mut rotate_seq,
-                    ) {
-                        continue;
-                    }
+                    flush_when_due(&mut file_writer, &mut file_dirty, &mut last_flush);
                 }
                 if let Some(ref mut w) = file_writer {
                     let _ = w.flush();
@@ -597,27 +652,59 @@ impl Dispatcher {
             })
             .ok();
 
-        Self { tx, handle, capacity, queued, waiting, priority, dropped_count, shutdown_flag }
+        Self { queue, handle, waiting, priority, when_full, dropped_count: Arc::new(AtomicU64::new(0)) }
     }
 
     fn enqueue(&self, msg: WorkerMsg) {
-        if self.queued.load(Ordering::Relaxed) >= self.capacity {
-            self.dropped_count.fetch_add(1, Ordering::Relaxed);
+        let bytes = msg.bytes();
+        let mut state = self.queue.lock();
+        if self.queue.is_full(&state, bytes) {
+            if self.when_full == WhenFull::Wait {
+                state.urgent = true;
+                self.queue.filled.notify_one();
+                self.hurry();
+                while !state.closed && self.queue.is_full(&state, bytes) {
+                    state = self.queue.room.wait(state).unwrap_or_else(|poisoned| poisoned.into_inner());
+                }
+                self.end_hurry();
+            } else {
+                while state.records > 0 && self.queue.is_full(&state, bytes) {
+                    // A flush that waits in between stays where it is.
+                    let Some(oldest) = state.messages.iter().position(WorkerMsg::is_record) else { break };
+                    if let Some(dropped) = state.messages.remove(oldest) {
+                        state.records -= 1;
+                        state.bytes -= dropped.bytes();
+                        self.dropped_count.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+        if state.closed {
             return;
         }
-        let urgent = msg.level() >= Some(LogLevel::Error);
-        self.queued.fetch_add(1, Ordering::Relaxed);
-        if self.tx.send(msg).is_err() {
-            self.queued.fetch_sub(1, Ordering::Relaxed);
-        }
-        if urgent {
-            self.wake();
+        state.records += 1;
+        state.bytes += bytes;
+        self.push(state, msg);
+    }
+
+    fn push(&self, mut state: MutexGuard<'_, QueueState>, msg: WorkerMsg) {
+        let urgent = msg.is_urgent();
+        state.urgent |= urgent;
+        state.messages.push_back(msg);
+        if urgent || state.messages.len() == 1 || state.records == self.queue.wake_count() {
+            self.queue.filled.notify_one();
         }
     }
 
-    fn wake(&self) {
-        if let Some(ref h) = self.handle {
-            h.thread().unpark();
+    // While a call waits for the writer, a busy system must not starve it.
+    fn hurry(&self) {
+        self.waiting.fetch_add(1, Ordering::SeqCst);
+        set_thread_priority(self.handle.as_ref(), WriterPriority::Normal);
+    }
+
+    fn end_hurry(&self) {
+        if self.waiting.fetch_sub(1, Ordering::SeqCst) == 1 {
+            set_thread_priority(self.handle.as_ref(), self.priority);
         }
     }
 
@@ -627,24 +714,19 @@ impl Dispatcher {
 
     fn flush(&self, timeout: Duration) -> bool {
         let (ack_tx, ack_rx) = mpsc::sync_channel(1);
-        // While a call waits for the writer, a busy system must not starve it.
-        self.waiting.fetch_add(1, Ordering::SeqCst);
-        set_thread_priority(self.handle.as_ref(), WriterPriority::Normal);
-        let done = self.tx.send(WorkerMsg::Flush(ack_tx)).is_ok() && {
-            self.wake();
-            ack_rx.recv_timeout(timeout).is_ok()
-        };
-        if self.waiting.fetch_sub(1, Ordering::SeqCst) == 1 {
-            set_thread_priority(self.handle.as_ref(), self.priority);
-        }
+        self.hurry();
+        self.push(self.queue.lock(), WorkerMsg::Flush(ack_tx));
+        let done = ack_rx.recv_timeout(timeout).is_ok();
+        self.end_hurry();
         done
     }
 
     fn shutdown(mut self) {
-        self.shutdown_flag.store(true, Ordering::Release);
         set_thread_priority(self.handle.as_ref(), WriterPriority::Normal);
-        let _ = self.tx.send(WorkerMsg::Shutdown);
-        self.wake();
+        self.waiting.fetch_add(1, Ordering::SeqCst); // So that a worker that starts only now keeps that priority
+        self.queue.lock().closed = true;
+        self.queue.filled.notify_all();
+        self.queue.room.notify_all();
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
@@ -813,6 +895,38 @@ pub fn gzip_compress(data: &[u8]) -> Vec<u8> {
     out
 }
 
+/// The same data as a ZIP archive with one file.
+fn zip_compress(name: &str, data: &[u8]) -> Vec<u8> {
+    let gz = gzip_compress(data); // 10 bytes of header, the compressed data, 4 bytes checksum, 4 bytes size
+    let packed = &gz[10..gz.len() - 8];
+    let mut details = Vec::new();
+    // Needs version 2.0, the name is UTF-8, deflate, midnight on January 1, 1980: the file's own time isn't kept
+    for n in [20u16, 0x0800, 8, 0, 0x21] {
+        details.extend_from_slice(&n.to_le_bytes());
+    }
+    for n in [crc32(data), packed.len() as u32, data.len() as u32] {
+        details.extend_from_slice(&n.to_le_bytes());
+    }
+    details.extend_from_slice(&(name.len() as u16).to_le_bytes());
+    details.extend_from_slice(&[0; 2]);
+
+    let mut out = b"PK\x03\x04".to_vec();
+    out.extend_from_slice(&details);
+    out.extend_from_slice(name.as_bytes());
+    out.extend_from_slice(packed);
+    let directory = out.len() as u32;
+    out.extend_from_slice(b"PK\x01\x02\x14\x00");
+    out.extend_from_slice(&details);
+    out.extend_from_slice(&[0; 14]); // No comment, first disk, no attributes, starts at 0
+    out.extend_from_slice(name.as_bytes());
+    let directory_size = out.len() as u32 - directory;
+    out.extend_from_slice(b"PK\x05\x06\x00\x00\x00\x00\x01\x00\x01\x00");
+    out.extend_from_slice(&directory_size.to_le_bytes());
+    out.extend_from_slice(&directory.to_le_bytes());
+    out.extend_from_slice(&[0; 2]);
+    out
+}
+
 fn enqueue_spool(cfg: &LogConfig, kind: &str, line: &str) {
     let Some(ref dir) = cfg.spool_dir else { return };
     if fs::create_dir_all(dir).is_err() { return; }
@@ -881,10 +995,16 @@ impl Connector {
             .to_socket_addrs()
             .ok()
             .and_then(|mut all| all.find_map(|a| TcpStream::connect_timeout(&a, Duration::from_secs(3)).ok()));
-        if stream.is_none() && started.elapsed() >= Duration::from_millis(100) {
-            self.paused_until = Some(Instant::now() + Duration::from_secs(5));
+        if stream.is_none() {
+            self.attempt_failed(started);
         }
         stream
+    }
+
+    fn attempt_failed(&mut self, started: Instant) {
+        if started.elapsed() >= Duration::from_millis(100) {
+            self.paused_until = Some(Instant::now() + Duration::from_secs(5));
+        }
     }
 }
 
@@ -936,9 +1056,13 @@ fn dispatch_line(
             let _ = fs::rename(path, &rotated);
             if cfg.compress_rotated_files {
                 if let Ok(raw) = fs::read(&rotated) {
-                    let gz = gzip_compress(&raw);
-                    let gz_path = format!("{rotated}.gz");
-                    if fs::write(&gz_path, gz).is_ok() {
+                    let (packed, packed_path) = if cfg.file_compression.eq_ignore_ascii_case("zip") {
+                        let name = Path::new(&rotated).file_name().unwrap_or_default().to_string_lossy();
+                        (zip_compress(&name, &raw), format!("{rotated}.zip"))
+                    } else {
+                        (gzip_compress(&raw), format!("{rotated}.gz"))
+                    };
+                    if fs::write(&packed_path, packed).is_ok() {
                         let _ = fs::remove_file(&rotated);
                     }
                 }
@@ -1006,6 +1130,7 @@ fn send_http_post(connector: &mut Connector, url: &str, body_line: &str) -> Resu
         Some(idx) => (&stripped[..idx], &stripped[idx..]),
         None => (stripped, "/api/ingest"),
     };
+    let started = Instant::now();
     let mut stream = connector.connect(host_port).ok_or(())?;
     let body = format!("{body_line}\n");
     let req = format!(
@@ -1013,8 +1138,29 @@ fn send_http_post(connector: &mut Connector, url: &str, body_line: &str) -> Resu
         body.len(),
         body
     );
-    stream.write_all(req.as_bytes()).map_err(|_| ())?;
-    stream.flush().map_err(|_| ())
+    let status = http_status(&mut stream, req.as_bytes());
+    if status.is_none() {
+        connector.attempt_failed(started);
+    }
+    status.filter(|code| (200..300).contains(code)).map(|_| ()).ok_or(())
+}
+
+/// Sends a request and gives the status of the answer, for which it waits up to 5 seconds.
+fn http_status(stream: &mut TcpStream, request: &[u8]) -> Option<u16> {
+    let limit = Some(Duration::from_secs(5));
+    stream.set_read_timeout(limit).ok()?;
+    stream.set_write_timeout(limit).ok()?;
+    stream.write_all(request).ok()?;
+    let mut answer = Vec::new();
+    let mut part = [0u8; 256];
+    while !answer.contains(&b'\n') && answer.len() < 4096 {
+        match stream.read(&mut part).ok()? {
+            0 => break,
+            n => answer.extend_from_slice(&part[..n]),
+        }
+    }
+    let line = String::from_utf8_lossy(&answer);
+    line.strip_prefix("HTTP/")?.split_whitespace().nth(1)?.parse().ok()
 }
 
 fn prune_rotated_files(base_path: &str, retention: usize, max_age_days: u32, max_total_bytes: u64, active_bytes: u64) {
@@ -1087,7 +1233,7 @@ struct GlobalState {
     bt_max_level: LogLevel,
     bt_auto_dump: bool,
     bt_buffer: VecDeque<LogRecord>,
-    sample_buckets: BTreeMap<(u8, String), (u64, u64)>,
+    sample_buckets: BTreeMap<(u8, String, String), (u64, u64)>,
     dispatcher: Option<Dispatcher>,
 }
 
@@ -1112,9 +1258,47 @@ impl GlobalState {
     }
 }
 
+/// Rust's standard library can't run code at the end of a program, but the C library that it stands on can.
+fn shut_down_at_exit() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    unsafe extern "C" {
+        fn atexit(callback: extern "C" fn()) -> i32;
+    }
+    extern "C" fn shut_down() {
+        // A sink that ends the program holds no lock, but another thread may: don't wait for it forever.
+        for _ in 0..100 {
+            if let Ok(mut guard) = state().try_lock() {
+                let old = guard.dispatcher.take();
+                drop(guard);
+                if let Some(old) = old {
+                    let _ = catch_unwind(AssertUnwindSafe(|| old.shutdown()));
+                }
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+    ONCE.call_once(|| {
+        // SAFETY: the function is a plain one, lives as long as the program, and lets no panic out.
+        unsafe { atexit(shut_down) };
+    });
+}
+
 fn state() -> &'static Mutex<GlobalState> {
     static STATE: OnceLock<Mutex<GlobalState>> = OnceLock::new();
     STATE.get_or_init(|| Mutex::new(GlobalState::new()))
+}
+
+/// The number in this thread's `ThreadId`.
+fn current_thread_number() -> u64 {
+    thread_local! {
+        static NUMBER: u64 = thread_number(&format!("{:?}", thread::current().id())).unwrap_or(0);
+    }
+    NUMBER.try_with(|n| *n).unwrap_or(0)
+}
+
+fn thread_number(id: &str) -> Option<u64> {
+    id.trim_start_matches("ThreadId(").trim_end_matches(')').parse().ok()
 }
 
 thread_local! {
@@ -1172,17 +1356,26 @@ fn apply_filter_spec(guard: &mut GlobalState, spec: Option<&str>) {
     }
 }
 
+/// Whether a name is that module or below it. `net*` takes every name that starts like that, `*net*` every name with it.
+fn is_in_module(lower_name: &str, module: &str) -> bool {
+    if let Some(start) = module.strip_suffix('*') {
+        return match start.strip_prefix('*') {
+            Some(part) => lower_name.contains(part),
+            None => lower_name.starts_with(start),
+        };
+    }
+    lower_name.strip_prefix(module).is_some_and(|rest| rest.is_empty() || rest.starts_with(['.', ':', '/']))
+}
+
 fn resolve_logger_min_level(guard: &GlobalState, logger_name: &str) -> LogLevel {
     let lower = logger_name.to_ascii_lowercase();
-    for pref in &guard.disabled_prefixes {
-        if pref.is_empty() || lower == *pref || lower.starts_with(&format!("{pref}.")) || lower.starts_with(&format!("{pref}::")) {
-            return LogLevel::Off;
-        }
+    if guard.disabled_prefixes.iter().any(|module| module.is_empty() || is_in_module(&lower, module)) {
+        return LogLevel::Off;
     }
     let mut best_len = 0usize;
     let mut best: Option<LogLevel> = None;
     for (k, &lvl) in &guard.env_rules {
-        if (lower == *k || lower.starts_with(&format!("{k}.")) || lower.starts_with(&format!("{k}::")) || lower.contains(k)) && k.len() > best_len {
+        if (is_in_module(&lower, k) || lower.contains(k)) && k.len() > best_len {
             best_len = k.len();
             best = Some(lvl);
         }
@@ -1459,36 +1652,38 @@ impl Log {
             old.shutdown();
             guard = state().lock().unwrap();
         }
-        let needs_bg = cfg.enabled
-            && (cfg.console_enabled
-                || cfg.file_path.is_some()
-                || cfg.tcp_endpoint.is_some()
-                || cfg.udp_endpoint.is_some()
-                || cfg.http_endpoint.is_some());
-        guard.dispatcher = if needs_bg {
-            Some(Dispatcher::start(cfg.clone()))
-        } else {
-            None
-        };
+        guard.dispatcher = Self::start_dispatcher(&cfg);
         let spec = cfg.filter_spec.clone();
         guard.config = cfg;
         apply_filter_spec(&mut guard, spec.as_deref());
         recompute_effective_min_level(&guard);
     }
 
+    fn start_dispatcher(cfg: &LogConfig) -> Option<Dispatcher> {
+        let needs_one = cfg.enabled
+            && (cfg.console_enabled
+                || cfg.file_path.is_some()
+                || cfg.tcp_endpoint.is_some()
+                || cfg.udp_endpoint.is_some()
+                || cfg.http_endpoint.is_some());
+        if needs_one && cfg.flush_on_exit {
+            shut_down_at_exit();
+        }
+        needs_one.then(|| Dispatcher::start(cfg.clone()))
+    }
+
     pub fn set_enabled(enabled: bool) {
         let mut guard = state().lock().unwrap();
         guard.config.enabled = enabled;
-        if !enabled {
-            if let Some(old) = guard.dispatcher.take() {
-                drop(guard);
-                old.shutdown();
-                let guard2 = state().lock().unwrap();
-                recompute_effective_min_level(&guard2);
-                return;
-            }
+        let old = if enabled { None } else { guard.dispatcher.take() };
+        if enabled && guard.dispatcher.is_none() {
+            guard.dispatcher = Self::start_dispatcher(&guard.config);
         }
         recompute_effective_min_level(&guard);
+        drop(guard);
+        if let Some(old) = old {
+            old.shutdown();
+        }
     }
 
     pub fn set_minimum_level(level: LogLevel) {
@@ -1878,7 +2073,7 @@ impl Log {
             let disp = match &v {
                 LogValue::Text(s) => s.clone(),
                 LogValue::Int(i) => i.to_string(),
-                LogValue::Float(f) => f.to_string(),
+                LogValue::Float(f) => number_text(*f),
                 LogValue::Bool(b) => b.to_string(),
                 LogValue::Null => "null".to_string(),
                 LogValue::Quantity { si_value, display_unit, .. } => {
@@ -2064,9 +2259,9 @@ impl Log {
                 return;
             }
 
-            if should_emit && guard.config.sampling_initial > 0 {
+            if should_emit && guard.config.sampling_initial > 0 && level != LogLevel::Fatal {
                 let sec = unix_epoch_secs();
-                let key = (level as u8, message.to_string());
+                let key = (level as u8, logger.clone().unwrap_or_default(), message.to_string());
                 let entry = guard.sample_buckets.entry(key).or_insert((sec, 0));
                 if entry.0 != sec {
                     *entry = (sec, 1);
@@ -2118,6 +2313,7 @@ impl Log {
             artifacts,
             globals,
             fields,
+            thread_id: current_thread_number(),
         };
 
         let Some(cfg) = caller_cfg else {
@@ -2128,7 +2324,6 @@ impl Log {
             return;
         };
         let mut record = pending.complete(&cfg);
-        record.thread_id = format!("{:?}", thread::current().id());
 
         for p in patchers {
             p(&mut record);
@@ -2176,7 +2371,7 @@ fn redact_record(record: &mut LogRecord, cfg: &LogConfig) {
             let raw = match v {
                 LogValue::Text(s) => s.clone(),
                 LogValue::Int(i) => i.to_string(),
-                LogValue::Float(f) => f.to_string(),
+                LogValue::Float(f) => number_text(*f),
                 LogValue::Bool(b) => b.to_string(),
                 LogValue::Null => String::new(),
                 LogValue::Quantity { si_value, .. } => si_value.to_string(),
@@ -2224,6 +2419,9 @@ pub fn serialize_record(r: &LogRecord) -> String {
     push_kv_str(&mut out, "application", &r.application, true);
     out.push_str(",\"processId\":");
     out.push_str(&r.process_id.to_string());
+    if let Some(number) = thread_number(&r.thread_id) {
+        out.push_str(&format!(",\"threadId\":{number}"));
+    }
     if let Some(ref st) = r.stage {
         push_kv_str(&mut out, "stage", st, true);
     }
@@ -2253,7 +2451,7 @@ pub fn serialize_record(r: &LogRecord) -> String {
             LogValue::Int(i) => out.push_str(&i.to_string()),
             LogValue::Float(f) => {
                 if f.is_finite() {
-                    out.push_str(&f.to_string());
+                    out.push_str(&number_text(*f));
                 } else {
                     out.push_str("null");
                 }
@@ -2268,7 +2466,7 @@ pub fn serialize_record(r: &LogRecord) -> String {
                 out.push_str("{\"version\":1,");
                 push_kv_str(&mut out, "kind", kind, false);
                 if si_value.is_finite() {
-                    out.push_str(&format!(",\"siValue\":{si_value}"));
+                    out.push_str(&format!(",\"siValue\":{}", number_text(*si_value)));
                 } else {
                     out.push_str(",\"siValue\":null");
                 }
@@ -2277,7 +2475,7 @@ pub fn serialize_record(r: &LogRecord) -> String {
                 }
                 if let Some(unc) = standard_uncertainty {
                     if unc.is_finite() {
-                        out.push_str(&format!(",\"standardUncertainty\":{unc}"));
+                        out.push_str(&format!(",\"standardUncertainty\":{}", number_text(*unc)));
                     } else {
                         out.push_str(",\"standardUncertainty\":null");
                     }
@@ -2306,6 +2504,16 @@ pub fn serialize_record(r: &LogRecord) -> String {
     }
     out.push_str("]}");
     out
+}
+
+/// The shortest text that gives the same number again, with an exponent if there would be many zeros.
+fn number_text(value: f64) -> String {
+    let plain = value.to_string();
+    if plain.len() > 24 {
+        format!("{value:e}")
+    } else {
+        plain
+    }
 }
 
 fn push_kv_str(out: &mut String, key: &str, val: &str, comma: bool) {
@@ -2638,14 +2846,14 @@ macro_rules! lf_catch {
 fn iso_utc(at: SystemTime) -> String {
     let dur = at.duration_since(UNIX_EPOCH).unwrap_or_default();
     let total_secs = dur.as_secs() as i64;
-    let millis = dur.subsec_millis();
+    let micros = dur.subsec_micros();
     let days = total_secs.div_euclid(86400);
     let rem = total_secs.rem_euclid(86400);
     let hour = rem / 3600;
     let min = (rem % 3600) / 60;
     let sec = rem % 60;
     let (year, month, day) = civil_from_days(days);
-    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}.{millis:03}Z")
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}.{micros:06}Z")
 }
 
 // Howard Hinnant civil-from-days algorithm
@@ -3276,7 +3484,8 @@ mod tests {
             .collect();
         assert!(files.len() >= 2 && files.len() <= 4, "expected 2..=4 circular files, got {}", files.len());
         let total: u64 = files.iter().filter_map(|p| fs::metadata(p).ok().map(|m| m.len())).sum();
-        assert!(total <= 4096 + 1024, "circular log exceeded budget: {total}");
+        // Each of the four files may end one record late.
+        assert!(total <= 4096 + 4 * 450, "circular log exceeded budget: {total}");
         let active = fs::read_to_string(&log_path).unwrap();
         assert!(active.contains("rs-circ-059"), "newest circular event missing");
         let _ = fs::remove_dir_all(&dir);

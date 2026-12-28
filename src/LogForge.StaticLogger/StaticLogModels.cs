@@ -69,6 +69,8 @@ public readonly struct LogField
         _ => _objVal
     };
 
+    internal object? TextOrObject => _objVal;
+
     /// <summary>The same field with a value that the caller can no longer change.</summary>
     internal LogField Freeze() =>
         _kind == FieldKind.Object ? new LogField(Key, _kind, 0, 0, Log.FreezeValue(_objVal)) : this;
@@ -127,6 +129,15 @@ public enum LogWriterPriority
     Normal = 2
 }
 
+/// <summary>What a logging call does when the queue is full.</summary>
+public enum LogWhenFull
+{
+    /// <summary>Throws away the oldest record, which <see cref="Log.DroppedCount"/> counts.</summary>
+    DropOldest = 0,
+    /// <summary>Waits for the writer thread, so nothing is lost.</summary>
+    Wait = 1
+}
+
 public sealed class LogConfig
 {
     public bool Enabled { get; set; } = true;
@@ -153,7 +164,10 @@ public sealed class LogConfig
     public string? TcpEndpoint { get; set; }
     public string? UdpEndpoint { get; set; }
     public string? HttpEndpoint { get; set; }
+    /// <summary>The queue takes memory only for what waits in it. It is full at the first of these two limits.</summary>
     public int QueueCapacity { get; set; } = 1_048_576;
+    public long QueueMaxBytes { get; set; } = 1024L * 1024 * 1024;
+    public LogWhenFull WhenFull { get; set; } = LogWhenFull.DropOldest;
     public int FileBufferBytes { get; set; } = 64 * 1024;
     public int FlushIntervalMs { get; set; } = 250;
     public LogWriterPriority WriterThreadPriority { get; set; } = LogWriterPriority.Lowest;

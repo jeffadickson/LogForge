@@ -569,7 +569,7 @@ static void run_unit_tests() {
             logforge::Log::info("hot spam");
         }
         logforge::Log::flush();
-        assert(samp_recs.size() == 5);
+        assert(samp_recs.size() == 4); // Two, then every third: the 5th and the 8th
 
         // file_retention pruning
         auto ret_dir = std::filesystem::temp_directory_path() / "logforge_cpp_ret_test";
