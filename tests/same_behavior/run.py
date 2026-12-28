@@ -13,7 +13,10 @@ A case is a script, one command per line, with tabs between the words. Every ver
     configure
     log N LEVEL LOGGER MESSAGE FIELDS...    N times the same call. A field is three words: name, type, value
     count N MESSAGE                         N calls with the field I = 0, 1, 2, ...
+    template MESSAGE FIELDS...              a message with the names of fields in braces
+    slow_sink                               a sink that takes 0.3 s for each record
     global NAME TYPE VALUE, scope FIELDS..., end_scope, sink, set_enabled, disable, enable, flush, print_dropped
+    sleep                                   one second, in which the writer hands on or drops what waits
     wait                                    until the HTTP server of this script holds a request
 
 No script ends with a shutdown: what waits must be written when the program ends.
@@ -21,15 +24,18 @@ No script ends with a shutdown: what waits must be written when the program ends
 
 import argparse
 import datetime
+import functools
 import gzip
 import http.server
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -102,9 +108,40 @@ class Server:
         self._http.server_close()
 
 
+class Viewer:
+    """Takes a TCP connection and reads from it, or never does."""
+
+    def __init__(self, reads):
+        self.text, self._open = "", []
+        self._socket = socket.create_server(("127.0.0.1", 0))
+        self.endpoint = f"127.0.0.1:{self._socket.getsockname()[1]}"
+        self._thread = threading.Thread(target=self._read if reads else self._only_accept, daemon=True)
+        self._thread.start()
+
+    def _read(self):
+        connection, _ = self._socket.accept()
+        with connection, connection.makefile("rb") as stream:
+            self.text = stream.read().decode()
+
+    def _only_accept(self):
+        while True:
+            try:
+                self._open.append(self._socket.accept()[0])
+            except OSError:
+                return
+
+    def close(self):
+        """After the driver has ended, so all that it sent is on its way."""
+        if not self._open:
+            self._thread.join(20)
+        for connection in self._open:
+            connection.close()
+        self._socket.close()
+
+
 class Result:
-    def __init__(self, folder, output, server):
-        self.folder, self.output, self.server = folder, output, server
+    def __init__(self, folder, output, server, viewer, seconds):
+        self.folder, self.output, self.server, self.viewer, self.seconds = folder, output, server, viewer, seconds
 
     def records(self):
         path = self.folder / "log.ndjson"
@@ -115,16 +152,19 @@ def parse(text):
     return [json.loads(line) for line in text.splitlines() if line.strip()]
 
 
-def run_driver(command, script, refuse=0, hold=None, environment=None):
+def run_driver(command, script, refuse=0, hold=None, environment=None, viewer_reads=None):
     """`hold`: the server keeps the first request until the driver has printed this, or for so many seconds after its `wait`."""
     with tempfile.TemporaryDirectory(prefix="logforge-same-") as temp:
         folder = Path(temp)
         server = Server(refuse)
         if hold is None:
             server.go_on.set()
-        lines = [line.replace("{folder}", str(folder)).replace("{url}", server.url) for line in script]
+        viewer = None if viewer_reads is None else Viewer(viewer_reads)
+        places = {"{folder}": str(folder), "{url}": server.url, "{viewer}": viewer.endpoint if viewer else ""}
+        lines = [functools.reduce(lambda line, place: line.replace(*place), places.items(), line) for line in script]
         (folder / "script.txt").write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
         environment = {**{k: v for k, v in os.environ.items() if k != "LOGFORGE_FILTER"}, **(environment or {})}
+        started_at = time.monotonic()
         process = subprocess.Popen([*command, str(folder / "script.txt")], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                    stderr=subprocess.STDOUT, text=True, encoding="utf-8", env=environment)
         limit = threading.Timer(60, process.kill)
@@ -141,10 +181,13 @@ def run_driver(command, script, refuse=0, hold=None, environment=None):
             elif hold == line.split(" ")[0].strip():
                 server.go_on.set()
         code = process.wait()
+        seconds = time.monotonic() - started_at
         limit.cancel()
         server.close()
+        if viewer:
+            viewer.close()
         assert code == 0, f"the driver ended with {code}: {output}"
-        yield Result(folder, output, server)
+        yield Result(folder, output, server, viewer, seconds)
 
 
 CASES = {}
@@ -227,7 +270,6 @@ def values(result):
     check_values(result)
 
 
-# With a sink, some versions complete the record in the calling thread instead of the writer's.
 @case([*FILE, "sink", *VALUES[1:]])
 def values_with_a_sink(result):
     check_values(result)
@@ -334,7 +376,7 @@ def turned_off_and_on(result):
     expect(messages(result.records()), ["a", "c"])
 
 
-@case([*FILE, "config\tmax_file_bytes\t100000000", "configure", "count\t50000\tmany"])
+@case([*FILE, "config\tqueue_max_bytes\t100000000", "config\tmax_file_bytes\t100000000", "configure", "count\t50000\tmany"])
 def everything_is_written_at_the_end(result):
     expect([r["properties"]["I"] for r in result.records()], list(range(50000)))
 
@@ -343,7 +385,27 @@ def received(result):
     return [r["properties"]["I"] for body in result.server.bodies for r in parse(body)]
 
 
-FULL = [*HTTP, "config\tqueue_capacity\t64", "config\twhen_full\t{}", "configure", "count\t1\tfirst", "wait", "count\t500\tmany", "print_dropped"]
+# The sink holds LogForge's thread. That must neither delay the calls nor change the times of the records.
+@case([*FILE, "configure", "slow_sink", *(log(str(i)) for i in range(5)), "flush"])
+def times_are_those_of_the_calls(result):
+    records = result.records()
+    expect(messages(records), ["0", "1", "2", "3", "4"])
+    times = [r["timestampUtc"] for r in records]
+    expect(times, sorted(times))
+    first, last = (datetime.datetime.fromisoformat(t[:26]) for t in (times[0], times[-1]))
+    assert last - first < datetime.timedelta(seconds=0.25), times
+    assert result.seconds >= 1.5, result.seconds
+
+
+@case([*FILE, "configure", "template\tRink {Rink} has {Name}, {Nobody}\tRink\tint\t3\tName\ttext\t{Rink}\ttoken\tint\t5"])
+def templates(result):
+    record, = result.records()
+    expect(record["message"], "Rink 3 has {Rink}, {Nobody}")
+    expect(record["properties"],
+           {"Rink": 3, "Name": "{Rink}", "token": "[REDACTED]", "MessageTemplate": "Rink {Rink} has {Name}, {Nobody}"})
+
+
+FULL = [*HTTP, "config\tqueue_capacity\t64", "config\twhen_full\t{}", "configure", "count\t1\tfirst", "wait", "count\t500\tmany", "sleep", "print_dropped"]
 
 
 # How many records the writer has already taken when it stands still differs, so only the last 64 are certain.
@@ -363,12 +425,30 @@ def full_queue_waits(result):
     expect(result.output[-1], "dropped 0")
 
 
-@case([*HTTP, "config\tqueue_max_bytes\t100000", "configure", "count\t1\tfirst", "wait", f"count\t100\t{'x' * 10000}", "print_dropped"], hold="dropped")
+@case([*HTTP, "config\tqueue_max_bytes\t100000", "configure", "count\t1\tfirst", "wait", f"count\t100\t{'x' * 10000}", "sleep", "print_dropped"], hold="dropped")
 def queue_limit_in_bytes(result):
     got = received(result)
     assert 1 <= len(got) - 1 <= 12, len(got)
     expect(got[-1], 99)
     expect(len(got) + int(result.output[-1].split()[1]), 101)
+
+
+VIEWER = "config\ttcp_endpoint\t{viewer}"
+
+
+LARGE_QUEUE = "config\tqueue_max_bytes\t100000000"
+
+
+@case([VIEWER, LARGE_QUEUE, "configure", "count\t50000\tmany"], viewer_reads=True)
+def a_viewer_gets_everything_in_order(result):
+    expect([r["properties"]["I"] for r in parse(result.viewer.text)], list(range(50000)))
+
+
+# Far more than the connection holds. The file must be complete, and the program may wait for the viewer only for some seconds.
+@case([*FILE, VIEWER, LARGE_QUEUE, "config\tmax_file_bytes\t100000000", "configure", "count\t50000\tmany"], viewer_reads=False)
+def a_viewer_that_stops_reading_holds_nothing_up(result):
+    expect([r["properties"]["I"] for r in result.records()], list(range(50000)))
+    assert result.seconds < 30, f"the program took {result.seconds:.0f} s"
 
 
 @case([*HTTP, "config\tspool_dir\t{folder}/spool", "configure", "count\t4\tm"], refuse=2)

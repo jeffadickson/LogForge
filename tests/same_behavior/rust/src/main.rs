@@ -41,6 +41,7 @@ fn set(config: &mut LogConfig, key: &str, value: &str) {
     match key {
         "file_path" => config.file_path = Some(value.into()),
         "http_endpoint" => config.http_endpoint = Some(value.into()),
+        "tcp_endpoint" => config.tcp_endpoint = Some(value.into()),
         "spool_dir" => config.spool_dir = Some(value.into()),
         "run_id" => config.run_id = Some(value.into()),
         "filter" => config.filter_spec = Some(value.into()),
@@ -85,10 +86,13 @@ fn main() {
             "scope" => scopes.push(Log::scope(fields_of(&words[1..]))),
             "end_scope" => drop(scopes.pop()),
             "sink" => drop(Log::add_sink(|_| {})),
+            "slow_sink" => drop(Log::add_sink(|_| std::thread::sleep(Duration::from_millis(300)))),
+            "template" => Log::log_template(LogLevel::Info, words[1], fields_of(&words[2..])),
             "set_enabled" => Log::set_enabled(words[1] == "true"),
             "disable" => Log::disable(words[1]),
             "enable" => Log::enable(words[1]),
             "flush" => assert!(Log::flush(Duration::from_secs(20))),
+            "sleep" => std::thread::sleep(Duration::from_secs(1)),
             "print_dropped" => println!("dropped {}", Log::dropped_count()),
             "wait" => {
                 println!("waiting");

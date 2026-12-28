@@ -29,7 +29,7 @@ extern "C" {
 #endif
 
 /* Changes when a function or a struct changes. Compare with lf_abi_version(). */
-#define LF_ABI_VERSION 2
+#define LF_ABI_VERSION 3
 
 enum { LF_TRACE = 0, LF_DEBUG = 1, LF_INFO = 2, LF_WARN = 3, LF_ERROR = 4, LF_FATAL = 5, LF_OFF = 99 };
 enum { LF_NULL = 0, LF_BOOL = 1, LF_INT = 2, LF_FLOAT = 3, LF_TEXT = 4, LF_QUANTITY = 5, LF_LIST = 6, LF_MAP = 7, LF_PACKED = 8 };
@@ -98,6 +98,7 @@ typedef struct lf_event {
     const lf_artifact* artifacts;
     size_t artifact_count;
     uint64_t thread_id; /* 0: the system's number of the calling thread */
+    int64_t time_ns;    /* From lf_now(). 0: the time of this call */
 } lf_event;
 
 /* A finished record, as sinks and patchers get it. */
@@ -186,7 +187,9 @@ LF_API void lf_set_global_property(const lf_field* field);
 LF_API const int32_t* lf_level_address(void);
 
 LF_API void lf_log(const lf_event* event);
-/* For a program that has its own levels, sinks and patchers: writes a finished record as it is. */
+/* The precise time in nanoseconds since 1970 (UTC). For programs that prepare a call for a while: read it first. */
+LF_API int64_t lf_now(void);
+/* For a program that completes its records itself: hands one to the LF_SINK_ON_WRITER sinks and to the outputs as it is. */
 LF_API void lf_write_record(const lf_record* record);
 /* Call it first in the child of a fork(). The child gets its own writer; the parent keeps what was waiting. */
 LF_API void lf_after_fork(void);

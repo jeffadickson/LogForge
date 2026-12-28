@@ -23,10 +23,13 @@ foreach (string line in File.ReadLines(args[0]))
         case "scope": scopes.Push(Log.Scope(FieldsOf(words[1..]))); break;
         case "end_scope": scopes.Pop().Dispose(); break;
         case "sink": Log.AddSink(_ => { }); break;
+        case "slow_sink": Log.AddSink(_ => Thread.Sleep(300)); break;
+        case "template": Log.InfoTemplate(words[1], FieldsOf(words[2..])); break;
         case "set_enabled": Log.SetEnabled(words[1] == "true"); break;
         case "disable": Log.Disable(words[1]); break;
         case "enable": Log.Enable(words[1]); break;
         case "flush": Log.Flush(TimeSpan.FromSeconds(20)); break;
+        case "sleep": Thread.Sleep(1000); break;
         case "print_dropped": Console.WriteLine($"dropped {Log.DroppedCount}"); break;
         case "wait":
             Console.WriteLine("waiting");
@@ -56,6 +59,7 @@ static Action<LogConfig> Setting(string key, string value) => key switch
 {
     "file_path" => c => c.FilePath = value,
     "http_endpoint" => c => c.HttpEndpoint = value,
+    "tcp_endpoint" => c => c.TcpEndpoint = value,
     "spool_dir" => c => c.SpoolDirectory = value,
     "run_id" => c => c.RunId = value,
     "filter" => c => c.FilterSpec = value,

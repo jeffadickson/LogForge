@@ -7,7 +7,9 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <cstdlib>
 #include <iostream>
+#include <new>
 #include <string>
 #include <thread>
 #include <vector>
@@ -31,7 +33,109 @@ static void test_nested_values() {
     const auto json = detail::serialize_record(seen[0]);
     assert(json.find("\"List\":[1,2.5,{\"Name\":\"Ann\",\"Token\":\"***1234\",\"None\":null}]") != std::string::npos);
     assert(json.find("\"threadId\":" + std::to_string(seen[0].thread_id)) != std::string::npos);
-    assert(detail::heap_bytes(user) >= 3 * sizeof(Field));
+
+    // Packed for the queue and back
+    const Field all{"All", ListValue{{user, true, int64_t(-1), 0.1, QuantityValue{"Pressure", 5.0, "kPa", 0.5}, std::string(300, 'x')}}};
+    detail::Packer counter;
+    counter.field(all);
+    std::vector<char> bytes(counter.size());
+    detail::Packer(bytes.data()).field(all);
+    const Field back = detail::Unpacker(bytes.data()).field();
+    assert(back.first == "All" && detail::format_value_inline(back.second) == detail::format_value_inline(all.second));
+}
+
+static thread_local int allocations = 0;
+static std::atomic<int> slabs{0};
+
+// The sanitizers have their own.
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+#define LOGFORGE_TEST_SANITIZED
+#endif
+#endif
+#if !defined(LOGFORGE_TEST_SANITIZED) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+#define LOGFORGE_TEST_COUNTS_ALLOCATIONS
+void* operator new(size_t size) {
+    ++allocations;
+    if (size == 64 * 1024) ++slabs;
+    if (void* memory = std::malloc(size)) return memory;
+    throw std::bad_alloc();
+}
+void operator delete(void* memory) noexcept { std::free(memory); }
+void operator delete(void* memory, size_t) noexcept { std::free(memory); }
+#endif
+
+// The queue takes its memory once. While the writer is held up, the times are still those of the calls.
+static void test_queue_memory_and_times() {
+    using namespace logforge;
+    using namespace std::chrono_literals;
+    LogConfig config;
+    config.minimum_level = LogLevel::Trace;
+    Log::configure(config);
+    std::atomic<bool> hold{true};
+    std::vector<std::string> times;
+    std::atomic<size_t> count{0};
+    Log::add_sink([&](const LogRecord& record) {
+        while (hold) std::this_thread::sleep_for(1ms);
+        if (record.level == LogLevel::Warn) times.push_back(record.timestamp_utc);
+        ++count;
+    });
+    const auto burst = [&] {
+        hold = true;
+        for (int i = 0; i < 5000; ++i) Log::info("short", std::vector<Field>{});
+        hold = false;
+        const bool written = Log::flush(20s);
+        assert(written);
+    };
+    for (int round = 0; round < 2; ++round) burst();
+    const int slabs_before = slabs;
+    for (int round = 0; round < 5; ++round) burst();
+    hold = true;
+    const std::string message = "short";
+    const int before = allocations;
+    for (int i = 0; i < 100; ++i) Log::info(message);
+    const int after = allocations;
+#ifdef LOGFORGE_TEST_COUNTS_ALLOCATIONS
+    assert(slabs_before >= 2 && slabs <= slabs_before + 1); // The writer may have one in hand, or not yet
+    assert(after == before);
+#else
+    (void)slabs_before, (void)before, (void)after;
+#endif
+    hold = false;
+    assert(Log::flush(20s));
+
+    hold = true;
+    std::vector<std::string> limits;
+    for (int i = 0; i < 20; ++i) {
+        limits.push_back(detail::iso_utc(std::chrono::system_clock::now()));
+        Log::warn("time");
+        limits.push_back(detail::iso_utc(std::chrono::system_clock::now()));
+        std::this_thread::sleep_for(2ms);
+    }
+    std::this_thread::sleep_for(50ms);
+    hold = false;
+    assert(Log::flush(20s) && times.size() == 20);
+    for (size_t i = 0; i < times.size(); ++i) {
+        assert(limits[2 * i] <= times[i] && times[i] <= limits[2 * i + 1]);
+        assert(times[i].size() >= std::string("2026-12-28T14:00:00.123456Z").size());
+    }
+    Log::clear_sinks();
+
+    // A sink that logs, while calls wait for room
+    config.when_full = WhenFull::Wait;
+    config.queue_capacity = 64;
+    Log::configure(config);
+    count = 0;
+    Log::add_sink([&](const LogRecord& record) {
+        if (record.level == LogLevel::Info) Log::debug("from the sink");
+        ++count;
+    });
+    std::vector<std::thread> callers;
+    for (int t = 0; t < 4; ++t) callers.emplace_back([] { for (int i = 0; i < 2000; ++i) Log::info("full"); });
+    for (auto& caller : callers) caller.join();
+    while (count < 16000) std::this_thread::sleep_for(1ms);
+    Log::clear_sinks();
+    Log::shutdown();
 }
 
 static void test_missing_viewer() {
@@ -823,6 +927,8 @@ static void run_unit_tests() {
 #ifdef _WIN32
         // The writer has normal priority exactly while somebody waits for it
         {
+            cfg.writer_priority = logforge::WriterPriority::Lowest;
+            logforge::Log::configure(cfg);
             std::atomic<int> before{-99}, during{-99};
             logforge::Log::add_sink([&](const auto& r) {
                 before = GetThreadPriority(GetCurrentThread());
@@ -1025,5 +1131,6 @@ int main(int argc, char** argv) {
     run_library_tests();
     run_unit_tests();
     test_nested_values();
+    test_queue_memory_and_times();
     return 0;
 }

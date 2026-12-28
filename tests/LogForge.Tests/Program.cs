@@ -66,6 +66,8 @@ public static class Program
             ("CSharp_StaticLogger_Scopes_Stages_Artifacts", TestStaticLoggerAsync),
             ("CSharp_StaticLogger_ZeroAlloc_And_ZeroEval_WhenDisabled", TestStaticLoggerZeroOverheadAsync),
             ("CSharp_StaticLogger_AutoOff_And_LiveToggle", TestStaticLoggerAutoOffToggleAsync),
+            ("CSharp_StaticLogger_SinksAndTimes_OnTheWriterThread", TestSinksAndTimesOnTheWriterThreadAsync),
+            ("CSharp_StaticLogger_QueueMemory_IsReused", TestQueueMemoryIsReusedAsync),
             ("WebServer_Api_Otlp_ArtifactSecurity_Sse", TestWebServerAndSseAsync),
             ("WebServer_FiltersCrud_Export_Clear", TestWebServerCrudAndExportAsync),
             ("TuiRenderer_Live_And_PausedBuffered", TestTuiRendererAsync),
@@ -289,6 +291,7 @@ public static class Program
 
         Log.Configure(c => { c.Application = "UnitsApp"; c.Enabled = true; });
         LogSharpUnits.LogMeasurement("SupplyVoltage", 3.31, 0.01, "si.voltage", "V", ("ClipNumber", 42));
+        Assert(Log.Flush(), "The bridge must have the first record before the second is appended.");
         LogSharpUnits.AppendQuantity(store, "Manual spec", "RailCurrent", new QuantitySpec("si.current", 0.42, "A", 0.005), runId: "run-u1");
 
         Log.Shutdown();
@@ -587,6 +590,86 @@ public static class Program
         Assert(allocBytes == 0, $"Expected 0 bytes allocated when disabled, allocated {allocBytes} bytes.");
         double nsPerCall = elapsed.TotalNanoseconds / (iterations * 5.0);
         Console.WriteLine($"  [Bench] 500k disabled C# calls: {elapsed.TotalMilliseconds:F2}ms ({nsPerCall:F2} ns/call, {allocBytes} bytes alloc)");
+        return Task.CompletedTask;
+    }
+
+    private static Task TestSinksAndTimesOnTheWriterThreadAsync()
+    {
+        Log.Shutdown();
+        Log.ClearSinks();
+        Log.Configure(c => c.MinimumLevel = StaticLogLevel.Trace);
+        using var held = new ManualResetEventSlim();
+        var records = new List<StaticLogRecord>();
+        var threads = new HashSet<int>();
+        int inCall = 0;
+        Log.AddSink(r =>
+        {
+            held.Wait();
+            threads.Add(Environment.CurrentManagedThreadId);
+            records.Add(r);
+            if (r.Message == "first") Log.Info("from the sink");
+        });
+        Log.AddSink(_ => throw new InvalidOperationException("A sink that throws costs nothing else."));
+
+        // LogForge's thread stands still, and the times are still those of the calls.
+        var expected = new List<(DateTimeOffset From, DateTimeOffset To)>();
+        for (int i = 0; i < 3; i++)
+        {
+            var from = DateTimeOffset.UtcNow;
+            Log.InfoTemplate(i == 0 ? "first" : "Rink {Rink}", ("Rink", i));
+            expected.Add((from, DateTimeOffset.UtcNow));
+            Thread.Sleep(20);
+        }
+        Assert(!Log.Flush(TimeSpan.FromMilliseconds(50)), "Flush must wait for the sink.");
+        held.Set();
+        Assert(Log.Flush(TimeSpan.FromSeconds(5)) && Log.Flush(TimeSpan.FromSeconds(5)), "Flush must end after the sink.");
+        Assert(records.Count == 4 && records[2].Message == "Rink 2" && records[3].Message == "from the sink", "The sink must get every record in order.");
+        Assert(records[2].Properties["MessageTemplate"] is "Rink {Rink}", "The template must be there.");
+        for (int i = 0; i < 3; i++)
+            Assert(records[i].TimestampUtc >= expected[i].From && records[i].TimestampUtc <= expected[i].To, "A record must have the time of its call.");
+        Assert(threads.SetEquals([Log.GetWriterThreadInfo().ThreadId!.Value]), "Sinks must run on LogForge's thread.");
+
+        Log.AddSink(_ => inCall = Environment.CurrentManagedThreadId, LogSinkThread.Caller);
+        Log.Info("in the call");
+        Assert(inCall == Environment.CurrentManagedThreadId, "A sink for the caller must have run when the call returns.");
+        Log.ClearSinks();
+        Assert(records.Count == 5, "Removing a sink first gives it what waits.");
+        Log.Shutdown();
+        return Task.CompletedTask;
+    }
+
+    private static Task TestQueueMemoryIsReusedAsync()
+    {
+        var path = Path.Combine(Path.GetTempPath(), $"logforge-memory-{Guid.NewGuid():N}.ndjson");
+        try
+        {
+            Log.ClearSinks();
+            Log.Configure(c => { c.FilePath = path; c.MaxFileBytes = 1L << 30; });
+            var huge = new string('h', 300_000);
+            long Burst()
+            {
+                long before = GC.GetAllocatedBytesForCurrentThread();
+                for (int i = 0; i < 5_000; i++) Log.Info("A burst", ("I", i), ("Ratio", 0.5), ("Name", "abc"));
+                long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+                Log.Info(huge); // Larger than a slab
+                Assert(Log.Flush(TimeSpan.FromSeconds(10)), "Flush failed.");
+                return allocated;
+            }
+            for (int i = 0; i < 20; i++) Burst();
+            // How many slabs a burst needs depends on the writer, so one of the later bursts may need one more.
+            var later = Enumerable.Range(0, 10).Select(_ => Burst()).ToArray();
+            Assert(later.Count(x => x == 0) >= 7, $"Later bursts must reuse the memory, but they allocated {string.Join(", ", later)} bytes.");
+            Assert(Log.DroppedCount == 0, "Nothing may be lost.");
+            Log.Shutdown();
+            var lines = File.ReadAllLines(path);
+            Assert(lines.Length == 30 * 5_001 && lines[^1].Contains(huge), $"Expected every record, got {lines.Length}.");
+        }
+        finally
+        {
+            Log.Shutdown();
+            foreach (var f in Directory.GetFiles(Path.GetTempPath(), Path.GetFileName(path) + "*"))
+                File.Delete(f);
+        }
         return Task.CompletedTask;
     }
 
@@ -1131,6 +1214,7 @@ public static class Program
             Log.FirstN("cs-first", 2, StaticLogLevel.Warn, $"fr-{i}");
         }
 
+        Assert(Log.Flush(), "The sink must have run.");
         Assert(list.Any(r => r.Properties.TryGetValue("LogSubLevel", out var s) && s?.ToString() == "Success" &&
                              r.Properties["Rink"]?.ToString() == "3" &&
                              r.Properties["api_key"]?.ToString() == "[REDACTED]" &&
@@ -1147,8 +1231,10 @@ public static class Program
         Log.Configure(c => { c.Application = "CsBt"; c.MinimumLevel = StaticLogLevel.Warn; });
         Log.EnableBacktrace(capacity: 3, maxLevel: StaticLogLevel.Debug, autoDumpOnError: true);
         for (int i = 0; i < 5; i++) Log.Debug($"bt-{i}");
+        Assert(Log.Flush(), "The sink must have run.");
         Assert(list.Count == 0, "Backtrace messages should buffer silently until Error.");
         Log.Error("bt-trigger");
+        Assert(Log.Flush(), "The sink must have run.");
         Assert(list.Count == 4 && list[0].Message == "bt-trigger" && list[1].Message == "bt-2" && list[3].Message == "bt-4",
             "Backtrace auto-dump failed.");
 
@@ -1172,12 +1258,14 @@ public static class Program
         Log.LogEvent(StaticLogLevel.Error, "auth-blocked", logger: "auth");
         Log.LogEvent(StaticLogLevel.Error, "auth-login-blocked", logger: "auth.login");
         Log.LogEvent(StaticLogLevel.Info, "author-allowed", logger: "author");
+        Assert(Log.Flush(), "The sink must have run.");
         Assert(list.Count == 1 && list[0].Message == "author-allowed", $"Module prefix bleed detected: count={list.Count}");
         Assert(list[0].Properties["token"]?.ToString() == "[REDACTED]", "Patcher-injected secret not redacted.");
 
         list.Clear();
         for (int i = 0; i < 6; i++)
             Log.Info("cs-cap2", ("NanVal", double.NaN), ("InfVal", double.PositiveInfinity));
+        Assert(Log.Flush(), "The sink must have run.");
         Assert(list.Count == 2, $"Expected exact sampling_initial=2 cap, got {list.Count}");
         var strictJson = Utf8FastJsonWriter.SerializeToNdjsonLine(list[0] with { ElapsedMs = double.NaN });
         using (var doc = JsonDocument.Parse(strictJson))
@@ -1671,6 +1759,7 @@ public static class Program
 
         Log.InfoTemplate("Processed item {ItemId} for {User}", ("ItemId", 99), ("User", "alice"), ("password", "secret-val"));
         Log.WarnTemplate("Slow op {Ms}ms", ("Ms", 123));
+        Assert(Log.Flush(TimeSpan.FromSeconds(5)), "The sink must have run.");
 
         lock (records)
         {
@@ -2106,7 +2195,7 @@ public static class Program
         try
         {
             Log.ClearSinks();
-            Log.Configure(c => { c.FilePath = path; c.MaxFileBytes = 1L << 30; c.RunId = "first"; });
+            Log.Configure(c => { c.FilePath = path; c.MaxFileBytes = 1L << 30; c.RunId = "first"; c.QueueMaxBytes = 1L << 30; });
 
             var list = new List<int> { 1, 2 };
             var array = new[] { 1.5, 2.5 };
@@ -2177,6 +2266,7 @@ public static class Program
                 c.FilePath = path;
                 c.TcpEndpoint = $"127.0.0.1:{((System.Net.IPEndPoint)viewer.LocalEndpoint).Port}";
                 c.SpoolDirectory = Path.Combine(folder, "spool");
+                c.QueueMaxBytes = 1L << 30;
                 c.MaxFileBytes = c.MaxSpoolBytes = 1L << 30;
             });
             string filler = new('x', 100_000);

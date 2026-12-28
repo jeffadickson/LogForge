@@ -28,12 +28,10 @@ public static class Log
     };
     private static readonly JsonSerializerOptions JsonOptions = SharedJsonOptions;
 
-    private sealed record SinkEntry(int Id, Action<StaticLogRecord> Callback, StaticLogLevel MinLevel, Func<StaticLogRecord, bool>? Filter);
-
     private static readonly Lock Gate = new();
     private static readonly Dictionary<string, object?> GlobalProps = new(StringComparer.OrdinalIgnoreCase);
     private static PropertySnapshot? _globalSnapshot;
-    private static readonly List<SinkEntry> InProcSinks = new();
+    private static SinkEntry[] _sinks = []; // Replaced as a whole, never changed
     private static readonly List<Func<StaticLogRecord, StaticLogRecord>> Patchers = new();
     private static readonly HashSet<string> DisabledPrefixes = new(StringComparer.OrdinalIgnoreCase);
     private static readonly Dictionary<string, StaticLogLevel> EnvRules = new(StringComparer.OrdinalIgnoreCase);
@@ -98,7 +96,7 @@ public static class Log
 
     private static void RecomputeEffectiveMinLevelLocked()
     {
-        if (!_config.Enabled || (InProcSinks.Count == 0 && _dispatcher is null && _btCapacity <= 0))
+        if (!_config.Enabled || (_sinks.Length == 0 && !(_dispatcher is not null && HasOutputs(_config)) && _btCapacity <= 0))
         {
             _effectiveMinLevel = (int)StaticLogLevel.Off;
         }
@@ -188,38 +186,57 @@ public static class Log
     public static void Configure(Action<LogConfig> configure)
     {
         ArgumentNullException.ThrowIfNull(configure);
-        lock (Gate)
+        var next = new LogConfig();
+        configure(next);
+        ReplaceDispatcher(() =>
         {
-            var next = new LogConfig();
-            configure(next);
             _config = next;
             ParseFilterSpecLocked(next.FilterSpec);
-            _dispatcher?.Dispose();
-            _dispatcher = next.Enabled && NeedsBackgroundDispatcher(next)
-                ? new BackgroundDispatcher(next)
-                : null;
             if (next.Enabled && next.FlushOnProcessExit)
                 InstallProcessExitFlush();
-            RecomputeEffectiveMinLevelLocked();
-        }
+        });
     }
 
     public static void SetEnabled(bool enabled)
     {
+        if (!enabled)
+        {
+            ReplaceDispatcher(() => _config.Enabled = false);
+            return;
+        }
         lock (Gate)
         {
-            _config.Enabled = enabled;
-            if (!enabled)
-            {
-                _dispatcher?.Dispose();
-                _dispatcher = null;
-            }
-            else if (_dispatcher is null && NeedsBackgroundDispatcher(_config))
-            {
-                _dispatcher = new BackgroundDispatcher(_config);
-            }
+            _config.Enabled = true;
+            StartDispatcherIfNeededLocked();
             RecomputeEffectiveMinLevelLocked();
         }
+    }
+
+    // Waits for the old writer without the lock, because a sink that logs needs it.
+    private static void ReplaceDispatcher(Action change)
+    {
+        BackgroundDispatcher? old;
+        lock (Gate)
+        {
+            old = _dispatcher;
+            _dispatcher = null;
+        }
+        old?.Dispose();
+        lock (Gate)
+        {
+            old = _dispatcher; // Another call may have started one meanwhile
+            _dispatcher = null;
+            change();
+            StartDispatcherIfNeededLocked();
+            RecomputeEffectiveMinLevelLocked();
+        }
+        old?.Dispose();
+    }
+
+    private static void StartDispatcherIfNeededLocked()
+    {
+        if (_dispatcher is null && _config.Enabled && (HasOutputs(_config) || _sinks.Any(s => s.Thread == LogSinkThread.Writer)))
+            _dispatcher = new BackgroundDispatcher(_config);
     }
 
     public static void SetMinimumLevel(StaticLogLevel level)
@@ -258,56 +275,72 @@ public static class Log
         }
     }
 
-    public static void AddSink(Action<StaticLogRecord> sink)
+    /// <summary>The sink gets every record on LogForge's thread, shortly after the call. <see cref="Flush"/> waits for it.</summary>
+    public static void AddSink(Action<StaticLogRecord> sink) => AddSink(sink, LogSinkThread.Writer);
+
+    public static void AddSink(Action<StaticLogRecord> sink, LogSinkThread thread)
     {
         ArgumentNullException.ThrowIfNull(sink);
         lock (Gate)
         {
-            if (!InProcSinks.Any(s => s.Callback == sink))
-                InProcSinks.Add(new SinkEntry(_nextSinkId++, sink, StaticLogLevel.Trace, null));
-            RecomputeEffectiveMinLevelLocked();
+            if (!_sinks.Any(s => s.Callback == sink))
+                AddSinkLocked(new SinkEntry(_nextSinkId++, sink, StaticLogLevel.Trace, null, thread));
         }
     }
 
     public static int AddFilteredSink(
         Action<StaticLogRecord> sink,
         StaticLogLevel minLevel = StaticLogLevel.Trace,
-        Func<StaticLogRecord, bool>? filter = null)
+        Func<StaticLogRecord, bool>? filter = null,
+        LogSinkThread thread = LogSinkThread.Writer)
     {
         ArgumentNullException.ThrowIfNull(sink);
         lock (Gate)
         {
             int id = _nextSinkId++;
-            InProcSinks.Add(new SinkEntry(id, sink, minLevel, filter));
-            RecomputeEffectiveMinLevelLocked();
+            AddSinkLocked(new SinkEntry(id, sink, minLevel, filter, thread));
             return id;
         }
     }
 
-    public static void RemoveSink(Action<StaticLogRecord> sink)
+    private static void AddSinkLocked(SinkEntry sink)
     {
-        lock (Gate)
-        {
-            InProcSinks.RemoveAll(s => s.Callback == sink);
-            RecomputeEffectiveMinLevelLocked();
-        }
+        _sinks = [.. _sinks, sink];
+        StartDispatcherIfNeededLocked();
+        RecomputeEffectiveMinLevelLocked();
     }
 
-    public static bool RemoveSink(int sinkId)
+    /// <summary>
+    /// First gives the sink what was logged for it before, for up to 5 seconds. No call begins once this returns.
+    /// Don't hold a lock that the sink takes.
+    /// </summary>
+    public static void RemoveSink(Action<StaticLogRecord> sink) => RemoveSinks(s => s.Callback == sink);
+
+    /// <inheritdoc cref="RemoveSink(Action{StaticLogRecord})"/>
+    public static bool RemoveSink(int sinkId) => RemoveSinks(s => s.Id == sinkId);
+
+    private static bool RemoveSinks(Predicate<SinkEntry> matches)
     {
+        SinkEntry[] removed;
+        BackgroundDispatcher? dispatcher;
         lock (Gate)
         {
-            int removed = InProcSinks.RemoveAll(s => s.Id == sinkId);
+            removed = Array.FindAll(_sinks, matches);
+            if (removed.Length == 0) return false;
+            _sinks = Array.FindAll(_sinks, s => !matches(s));
             RecomputeEffectiveMinLevelLocked();
-            return removed > 0;
+            dispatcher = _dispatcher;
         }
+        dispatcher?.Flush(TimeSpan.FromSeconds(5));
+        foreach (var sink in removed) sink.Remove();
+        return true;
     }
 
     public static void ClearSinks()
     {
+        RemoveSinks(_ => true);
         lock (Gate)
         {
-            InProcSinks.Clear();
             Patchers.Clear();
             DisabledPrefixes.Clear();
             EnvRules.Clear();
@@ -365,7 +398,7 @@ public static class Log
         {
             dumped = BacktraceBuffer.ToArray();
             BacktraceBuffer.Clear();
-            sinks = InProcSinks.ToArray();
+            sinks = _sinks;
             dispatcher = _dispatcher;
         }
         foreach (var rec in dumped)
@@ -576,11 +609,7 @@ public static class Log
 
     private static void LogTemplate(StaticLogLevel level, string template, Exception? exception, ReadOnlySpan<LogField> fields)
     {
-        var extra = new LogField[fields.Length + 1];
-        fields.CopyTo(extra);
-        extra[^1] = ("MessageTemplate", template);
-        var rendered = RenderTemplate(template, fields);
-        Write(level, rendered, exception, null, null, null, null, extra);
+        Write(level, template, exception, null, null, null, null, fields, isTemplate: true);
     }
 
     private static string RenderTemplate(string template, ReadOnlySpan<LogField> fields)
@@ -863,14 +892,15 @@ public static class Log
         Write(StaticLogLevel.Info, message, null, null, null, null, [artifact], fields);
     }
 
-    public static void Flush(TimeSpan? timeout = null)
+    /// <summary>Waits until all records so far are written and seen by the sinks. False if the time is over before that.</summary>
+    public static bool Flush(TimeSpan? timeout = null)
     {
         BackgroundDispatcher? dispatcher;
         lock (Gate)
         {
             dispatcher = _dispatcher;
         }
-        dispatcher?.Flush(timeout);
+        return dispatcher?.Flush(timeout) ?? true;
     }
 
     public static void EnableRemoteLevelControl(string controlUrl, TimeSpan? pollInterval = null, string? application = null)
@@ -946,6 +976,15 @@ public static class Log
         dispatcher?.Dispose();
     }
 
+    private static Tuple<string, string> _lastFile = new("", "");
+
+    private static string NameOfFile(string path)
+    {
+        var last = _lastFile;
+        if (!ReferenceEquals(last.Item1, path)) _lastFile = last = new(path, Path.GetFileNameWithoutExtension(path));
+        return last.Item2;
+    }
+
     internal static void Write(
         StaticLogLevel level,
         string message,
@@ -955,10 +994,12 @@ public static class Log
         double? elapsedMs,
         IReadOnlyList<StaticLogArtifact>? artifacts,
         ReadOnlySpan<LogField> fields,
-        [CallerFilePath] string callerFile = "")
+        [CallerFilePath] string callerFile = "",
+        bool isTemplate = false)
     {
         if (!IsEnabled(level))
             return;
+        var now = DateTimeOffset.UtcNow; // First, so that nothing here makes it late
 
         LogConfig cfg;
         BackgroundDispatcher? dispatcher;
@@ -971,7 +1012,7 @@ public static class Log
 
         string resolvedLogger = !string.IsNullOrWhiteSpace(logger)
             ? logger
-            : (string.IsNullOrWhiteSpace(callerFile) ? _config.Application : Path.GetFileNameWithoutExtension(callerFile));
+            : (string.IsNullOrWhiteSpace(callerFile) ? _config.Application : NameOfFile(callerFile));
 
         lock (Gate)
         {
@@ -980,7 +1021,7 @@ public static class Log
                 return;
 
             dispatcher = _dispatcher;
-            sinksSnapshot = InProcSinks.ToArray();
+            sinksSnapshot = _sinks;
             if (sinksSnapshot.Length == 0 && dispatcher is null && _btCapacity <= 0)
                 return;
 
@@ -1016,22 +1057,35 @@ public static class Log
             resolvedLogger = cfg.Application;
 
         var scopes = ScopeStack.Value;
-        var pending = new PendingRecord(
-            cfg, DateTimeOffset.UtcNow, level, resolvedLogger, message, exception?.ToString(), cfgRunId, stage, elapsedMs,
-            Environment.CurrentManagedThreadId, globals.Values, scopes, fields.ToArray(),
-            artifacts is { Count: > 0 } ? artifacts.ToArray() : null);
+        var given = artifacts is { Count: > 0 } ? artifacts.ToArray() : null;
 
         // Usually the writer thread does everything from here on. What has to see the finished record in this
-        // thread (sinks, patchers, the backtrace buffer, the caller's stack) completes it here.
-        if (dispatcher is not null && sinksSnapshot.Length == 0 && patcherSnapshot.Length == 0 && _btCapacity <= 0
+        // thread (its sinks, patchers, the backtrace buffer, the caller's stack) completes it here.
+        bool hasSinkHere = false;
+        foreach (var sink in sinksSnapshot) hasSinkHere |= sink.Thread == LogSinkThread.Caller && level >= sink.MinLevel;
+        if (dispatcher is not null && !hasSinkHere && patcherSnapshot.Length == 0 && _btCapacity <= 0
             && !cfg.IncludeCaller && globals.IsStable && AreStable(scopes))
         {
-            for (int i = 0; i < pending.Fields.Length; i++)
-                pending.Fields[i] = pending.Fields[i].Freeze();
-            dispatcher.Enqueue(pending);
+            foreach (ref readonly var field in fields)
+            {
+                if (!field.MayChange) continue;
+                var frozen = fields.ToArray();
+                for (int i = 0; i < frozen.Length; i++) frozen[i] = frozen[i].Freeze();
+                fields = frozen;
+                break;
+            }
+            dispatcher.Enqueue(new LogCall
+            {
+                TimestampUtc = now, Level = level, Logger = resolvedLogger, Message = message, IsTemplate = isTemplate, Exception = exception,
+                Stage = stage, ElapsedMs = elapsedMs, ThreadId = Environment.CurrentManagedThreadId, Scopes = scopes is { IsEmpty: false } ? scopes : null,
+                Artifacts = given, Fields = fields
+            }, cfgRunId, globals.Values, sinksSnapshot);
             return;
         }
 
+        var pending = new PendingRecord(
+            new RecordContext(cfg, cfgRunId, globals.Values, sinksSnapshot), now, level, resolvedLogger, message, isTemplate, exception, stage, elapsedMs,
+            Environment.CurrentManagedThreadId, scopes, fields.ToArray(), given);
         var record = Complete(pending, patcherSnapshot);
 
         if (shouldBuffer)
@@ -1075,9 +1129,9 @@ public static class Log
     /// <summary>Joins properties, resolves run and stage, applies patchers and redacts. Runs in the writer thread or in the caller.</summary>
     internal static StaticLogRecord Complete(PendingRecord pending, ReadOnlySpan<Func<StaticLogRecord, StaticLogRecord>> patchers)
     {
-        var cfg = pending.Config;
+        var cfg = pending.Context.Config;
         var merged = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
-        foreach (var kv in pending.Globals)
+        foreach (var kv in pending.Context.Globals)
             merged[kv.Key] = kv.Value;
 
         // Apply AsyncLocal scopes oldest-to-newest so inner scopes override outer ones
@@ -1097,6 +1151,7 @@ public static class Log
             if (!string.IsNullOrWhiteSpace(field.Key))
                 merged[field.Key] = field.ToBoxedValue();
         }
+        if (pending.IsTemplate) merged["MessageTemplate"] = pending.Message;
 
         if (cfg.IncludeCaller && !merged.ContainsKey("CallerFile"))
         {
@@ -1114,7 +1169,7 @@ public static class Log
             }
         }
 
-        string? runId = pending.RunId;
+        string? runId = pending.Context.RunId;
         if (merged.TryGetValue("RunId", out var runVal) && runVal is not null)
             runId = NameOf(runVal);
 
@@ -1127,8 +1182,8 @@ public static class Log
             TimestampUtc = pending.TimestampUtc,
             Level = pending.Level,
             Logger = pending.Logger,
-            Message = pending.Message,
-            Exception = pending.Exception,
+            Message = pending.IsTemplate ? RenderTemplate(pending.Message, pending.Fields) : pending.Message,
+            Exception = pending.Exception?.ToString(),
             RunId = runId,
             Machine = cfg.Machine,
             Application = cfg.Application,
@@ -1230,24 +1285,16 @@ public static class Log
 
     private static void Deliver(StaticLogRecord record, SinkEntry[] sinksSnapshot, BackgroundDispatcher? dispatcher)
     {
-        foreach (var entry in sinksSnapshot)
+        foreach (var sink in sinksSnapshot)
         {
-            if (record.Level < entry.MinLevel) continue;
-            if (entry.Filter is not null)
-            {
-                try { if (!entry.Filter(record)) continue; } catch { continue; }
-            }
-            try { entry.Callback(record); } catch { }
+            if (sink.Thread == LogSinkThread.Caller || dispatcher is null) sink.Call(record);
         }
 
-        if (dispatcher is not null)
-        {
-            // The writer thread makes the text, so nothing the caller can still change may reach it.
-            dispatcher.Enqueue(new PendingRecord(Freeze(record)));
-        }
+        // The writer thread makes the text, so nothing the caller can still change may reach it.
+        dispatcher?.Enqueue(Freeze(record), sinksSnapshot);
     }
 
-    private static bool IsStable(object? value) =>
+    internal static bool IsStable(object? value) =>
         value is null or string or bool or Enum or StaticQuantity or IUtf8SpanFormattable;
 
     private static bool AreStable(ImmutableStack<IReadOnlyDictionary<string, object?>>? scopes)
@@ -1302,7 +1349,7 @@ public static class Log
         return "hmac:" + Convert.ToHexStringLower(hash[..8]);
     }
 
-    private static bool NeedsBackgroundDispatcher(LogConfig cfg) =>
+    internal static bool HasOutputs(LogConfig cfg) =>
         cfg.ConsoleEnabled
         || !string.IsNullOrWhiteSpace(cfg.FilePath)
         || !string.IsNullOrWhiteSpace(cfg.TcpEndpoint)

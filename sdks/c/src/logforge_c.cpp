@@ -384,10 +384,17 @@ void lf_log(const lf_event* e) {
     guarded([&] {
         const auto level = static_cast<LogLevel>(e->level);
         if (!Log::is_enabled(level)) return;
+        const std::chrono::system_clock::time_point time(
+            std::chrono::duration_cast<std::chrono::system_clock::duration>(std::chrono::nanoseconds(e->time_ns ? e->time_ns : lf_now())));
         Log::emit(level, text(e->message), optional_text(e->exception), optional_text(e->logger), optional_text(e->stage),
                   e->has_elapsed ? std::optional<double>(e->elapsed_ms) : std::nullopt,
-                  artifacts_of(e->artifacts, e->artifact_count), fields_of(e->fields, e->field_count), e->thread_id);
+                  artifacts_of(e->artifacts, e->artifact_count), fields_of(e->fields, e->field_count), e->thread_id, false, time);
     });
+}
+
+int64_t lf_now(void) {
+    using namespace std::chrono;
+    return duration_cast<nanoseconds>(system_clock::now().time_since_epoch()).count();
 }
 
 void lf_write_record(const lf_record* record) {
