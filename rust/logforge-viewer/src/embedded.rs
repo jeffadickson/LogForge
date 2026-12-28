@@ -331,36 +331,40 @@ impl Drop for LogForgeEmbedded {
     }
 }
 
-fn convert_static_record(rec: &LogRecord) -> LogEvent {
-    let mut props = BTreeMap::new();
-    for (k, v) in &rec.properties {
-        let jv = match v {
-            LogValue::Null => JsonValue::Null,
-            LogValue::Bool(b) => JsonValue::Bool(*b),
-            LogValue::Int(i) => JsonValue::Int(*i),
-            LogValue::Float(f) => JsonValue::Float(*f),
-            LogValue::Text(s) => JsonValue::Str(s.clone()),
-            LogValue::Quantity {
-                kind,
-                si_value,
-                display_unit,
-                standard_uncertainty,
-            } => {
-                let mut m = BTreeMap::new();
-                m.insert("version".into(), JsonValue::Int(1));
-                m.insert("kind".into(), JsonValue::Str(kind.clone()));
-                m.insert("siValue".into(), JsonValue::Float(*si_value));
-                if let Some(ref du) = display_unit {
-                    m.insert("displayUnit".into(), JsonValue::Str(du.clone()));
-                }
-                if let Some(unc) = standard_uncertainty {
-                    m.insert("standardUncertainty".into(), JsonValue::Float(*unc));
-                }
-                JsonValue::Object(m)
+fn convert_value(value: &LogValue) -> JsonValue {
+    match value {
+        LogValue::Null => JsonValue::Null,
+        LogValue::Bool(b) => JsonValue::Bool(*b),
+        LogValue::Int(i) => JsonValue::Int(*i),
+        LogValue::Float(f) => JsonValue::Float(*f),
+        LogValue::Text(s) => JsonValue::Str(s.clone()),
+        LogValue::Quantity {
+            kind,
+            si_value,
+            display_unit,
+            standard_uncertainty,
+        } => {
+            let mut m = BTreeMap::new();
+            m.insert("version".into(), JsonValue::Int(1));
+            m.insert("kind".into(), JsonValue::Str(kind.clone()));
+            m.insert("siValue".into(), JsonValue::Float(*si_value));
+            if let Some(ref du) = display_unit {
+                m.insert("displayUnit".into(), JsonValue::Str(du.clone()));
             }
-        };
-        props.insert(k.clone(), jv);
+            if let Some(unc) = standard_uncertainty {
+                m.insert("standardUncertainty".into(), JsonValue::Float(*unc));
+            }
+            JsonValue::Object(m)
+        }
+        LogValue::List(items) => JsonValue::Array(items.iter().map(convert_value).collect()),
+        LogValue::Map(items) => {
+            JsonValue::Object(items.iter().map(|(k, v)| (k.clone(), convert_value(v))).collect())
+        }
     }
+}
+
+fn convert_static_record(rec: &LogRecord) -> LogEvent {
+    let props = rec.properties.iter().map(|(k, v)| (k.clone(), convert_value(v))).collect();
 
     let artifacts = rec
         .artifacts

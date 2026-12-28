@@ -191,4 +191,7 @@ say. Never run: Macs, ARM.
 
 After the four changes: the shared test (96 runs), the Rust, C++ and C tests on Linux; not yet on native Windows.
 
-Next: Jeff reviews.
+The Rust viewer (`rust/logforge-viewer/src/embedded.rs`, `convert_value`) hands on lists and objects too. Without that it didn't compile any more, because its `match` lacked the two new kinds of
+`LogValue`; the four changes had been checked without building it. `cargo test --all-targets` in `rust/logforge-viewer` passes (27). Run it after every change of `LogValue`.
+
+Next: Jeff said yes to merging (December 28, 5:58 AM) once this has passed on native Windows, the viewer's build included. Then the small, fast queue follows as a pull request of its own.
