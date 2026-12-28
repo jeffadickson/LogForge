@@ -47,7 +47,8 @@ redacts, makes the JSON (and the console text) and writes it. The text is the sa
 - **Rust**: `PendingRecord::complete`, called in the worker or in the caller. The bounded channel became an unbounded one with a counter, because a bounded one takes the memory for all
   its slots at once. When full, the newest record is dropped, as before.
 - **Python**: `_freeze` copies dicts, lists and tuples, and turns other objects into their `str()`; `_to_text` runs on the writer. `shutdown` waits up to 30 s while the queue shrinks (2 s
-  before), and so may a program's exit.
+  before), and so may a program's exit. If it gives up, the writer keeps its file and sockets and closes them when it is done; closing them under it lost a record. The log's folder
+  is only checked when the file is opened: on Windows that check took 0.4 ms, and for every record it made 100,000 records take longer than those 30 s.
 - **All three**: queues hold 1,048,576 records (65,536 before), without a limit in bytes, unlike C++. `flush` raises the writer to normal priority on Windows while it waits. C# and Rust
   collect records for 10 ms after a first one, unless an error, a flush or the shutdown comes.
 - **Sinks, patchers and the backtrace buffer still run in the caller**, unlike C++. The record is then completed there, still without JSON. Moving them would make sinks

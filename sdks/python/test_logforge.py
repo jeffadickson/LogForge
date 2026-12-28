@@ -579,6 +579,29 @@ class PythonLogForgeTests(unittest.TestCase):
                 numbers = [json.loads(line)["properties"]["I"] for line in list(fh)[3:]]
             self.assertEqual(list(range(100_000)), numbers)
 
+    def test_shutdown_leaves_the_file_to_a_writer_that_is_still_busy(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "busy.ndjson")
+            Log.clear_sinks()
+            Log.configure(file_path=path)
+            Log.info("first")
+            self.assertTrue(Log.flush(5.0))
+            writer = Log._dispatcher
+            file, to_text, go_on = writer._file_fh, writer._to_text, threading.Event()
+            writer._to_text = lambda *item: (go_on.wait(30), to_text(*item))[1]
+            writer._SHUTDOWN_STEP = 0.05
+            for i in range(10):
+                Log.info("late", I=i)
+            Log.shutdown()
+            self.assertTrue(writer._thread.is_alive())
+            self.assertIs(file, writer._file_fh)
+            self.assertFalse(file.closed)
+            go_on.set()
+            writer._thread.join(30)
+            self.assertTrue(file.closed)
+            with open(path, "r", encoding="utf-8") as fh:
+                self.assertEqual(["first"] + ["late"] * 10, [json.loads(line)["message"] for line in fh])
+
 
 if __name__ == "__main__":
     unittest.main()

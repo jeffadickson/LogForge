@@ -321,6 +321,8 @@ def _set_thread_priority(priority: str, native_id: Optional[int] = None) -> None
 
 
 class _BackgroundDispatcher:
+    _SHUTDOWN_STEP = 2.0  # Seconds without progress after which shutdown() stops waiting
+
     def __init__(self, config: LogConfig) -> None:
         self._config = config
         self._queue: queue.Queue[Any] = queue.Queue(maxsize=max(64, config.queue_capacity))
@@ -342,7 +344,7 @@ class _BackgroundDispatcher:
         self._file_dirty = False
         self._last_flush = time.monotonic()
         self._flush_interval = max(0.01, (config.flush_interval_ms or 250) / 1000.0)
-        self._thread = threading.Thread(target=self._run, name="logforge-dispatcher", daemon=True)
+        self._thread = threading.Thread(target=self._run_and_close, name="logforge-dispatcher", daemon=True)
         self._thread.start()
 
     @property
@@ -406,18 +408,11 @@ class _BackgroundDispatcher:
         # The buffer can hold more than two seconds of work: go on while it shrinks, up to 30 seconds.
         give_up_at = time.monotonic() + 30.0
         left = self._queue.qsize() + 1
-        self._thread.join(timeout=2.0)
+        self._thread.join(timeout=self._SHUTDOWN_STEP)
         while self._thread.is_alive() and self._queue.qsize() < left and time.monotonic() < give_up_at:
             left = self._queue.qsize()
-            self._thread.join(timeout=2.0)
-        self._close_file()
-        self._close_tcp()
-        if self._udp_sock is not None:
-            try:
-                self._udp_sock.close()
-            except Exception:
-                pass
-            self._udp_sock = None
+            self._thread.join(timeout=self._SHUTDOWN_STEP)
+        # A writer that is still busy keeps its file and sockets. It closes them itself when it is done.
 
     def _flush_file(self) -> None:
         if self._file_fh is not None and self._file_dirty:
@@ -461,6 +456,16 @@ class _BackgroundDispatcher:
             _redact_record(record, self._config)
         pretty = _format_pretty_line(record, self._config.console_colorize) if self._config.console_pretty else ""
         return _dumps_strict_ndjson(record), pretty
+
+    def _run_and_close(self) -> None:
+        try:
+            self._run()
+        finally:
+            self._close_file()
+            self._close_tcp()
+            if self._udp_sock is not None:
+                self._udp_sock.close()
+                self._udp_sock = None
 
     def _run(self) -> None:
         with self._priority_lock:
@@ -513,7 +518,6 @@ class _BackgroundDispatcher:
                     self._handle_item(rem)
             finally:
                 self._queue.task_done()
-        self._close_file()
 
     def _dispatch_item(self, line: str, pretty: str) -> None:
         if self._config.console_enabled:
@@ -562,10 +566,10 @@ class _BackgroundDispatcher:
             return
         try:
             eff_max_file, eff_retention, eff_max_total = self._effective_file_limits()
-            parent = os.path.dirname(path)
-            if parent:
-                os.makedirs(parent, exist_ok=True)
             if self._file_fh is None:
+                parent = os.path.dirname(path)
+                if parent:
+                    os.makedirs(parent, exist_ok=True)
                 buf_size = max(4096, min(4 * 1024 * 1024, int(self._config.file_buffer_bytes or 65536)))
                 self._file_bytes = os.path.getsize(path) if os.path.exists(path) else 0
                 self._file_fh = open(path, "a", encoding="utf-8", buffering=buf_size)
