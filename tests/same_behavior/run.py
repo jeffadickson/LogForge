@@ -115,7 +115,7 @@ def parse(text):
     return [json.loads(line) for line in text.splitlines() if line.strip()]
 
 
-def run_driver(command, script, refuse=0, hold=None):
+def run_driver(command, script, refuse=0, hold=None, environment=None):
     """`hold`: the server keeps the first request until the driver has printed this, or for so many seconds after its `wait`."""
     with tempfile.TemporaryDirectory(prefix="logforge-same-") as temp:
         folder = Path(temp)
@@ -124,7 +124,7 @@ def run_driver(command, script, refuse=0, hold=None):
             server.go_on.set()
         lines = [line.replace("{folder}", str(folder)).replace("{url}", server.url) for line in script]
         (folder / "script.txt").write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
-        environment = {k: v for k, v in os.environ.items() if k != "LOGFORGE_FILTER"}
+        environment = {**{k: v for k, v in os.environ.items() if k != "LOGFORGE_FILTER"}, **(environment or {})}
         process = subprocess.Popen([*command, str(folder / "script.txt")], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                    stderr=subprocess.STDOUT, text=True, encoding="utf-8", env=environment)
         limit = threading.Timer(60, process.kill)
@@ -234,16 +234,15 @@ def values_with_a_sink(result):
 
 
 NESTED = [*FILE, "configure", log("nested", ("Request", "nested", "-"))]
-NO_NESTED = {"rust": "has no lists and objects as values"}
 
 
-@case(NESTED, not_in=NO_NESTED)
+@case(NESTED)
 def secrets_in_nested_values(result):
     expect(result.records()[0]["properties"]["Request"],
            {"user": "ann", "password": "[REDACTED]", "list": [1, {"Token": "[REDACTED]"}]})
 
 
-@case(["sink", *NESTED], not_in=NO_NESTED)
+@case(["sink", *NESTED])
 def secrets_in_nested_values_with_a_sink(result):
     secrets_in_nested_values(result)
 
@@ -290,15 +289,12 @@ def loggers(result):
     return [r["logger"] for r in result.records()]
 
 
-SUBSTRING = {"rust": "a rule without * matches any part of a name"}
-
-
-@case(loggers_with("Net=error,warn,net.http=info"), not_in=SUBSTRING)
+@case(loggers_with("Net=error,warn,net.http=info"))
 def filter_by_module(result):
     expect(loggers(result), ["net.http"])
 
 
-@case(loggers_with("net=off"), not_in=SUBSTRING)
+@case(loggers_with("net=off"))
 def filter_that_turns_a_module_off(result):
     expect(loggers(result), ["network", "my.net", "other"])
 
@@ -311,6 +307,21 @@ def filter_by_start(result):
 @case(loggers_with("warn,*NET*=info"))
 def filter_by_part(result):
     expect(loggers(result), ["net", "net.http", "net::http", "net/http", "network", "my.net"])
+
+
+@case([*FILE, "config\tfilter\toff,net=loud", "configure", log("a", level="Debug", logger="net"), log("b", logger="net"), log("c")])
+def filter_with_an_unknown_level_means_info(result):
+    expect(messages(result.records()), ["b"])
+
+
+@case([*FILE, "configure", log("a"), log("b", level="Error")], environment={"LOGFORGE_FILTER": "error"})
+def filter_from_the_environment(result):
+    expect(messages(result.records()), ["b"])
+
+
+@case([*FILE, "config\tfilter\t", "configure", log("a"), log("b", level="Error")], environment={"LOGFORGE_FILTER": "error"})
+def empty_filter_instead_of_the_environment(result):
+    expect(messages(result.records()), ["a", "b"])
 
 
 @case([*FILE, "configure", "disable\tNet", *(log("m", logger=name) for name in FILTERED), "enable\tNet", log("m", logger="net")])

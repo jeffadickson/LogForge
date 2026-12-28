@@ -198,7 +198,7 @@ struct LogConfig {
     size_t file_buffer_bytes = 64 * 1024;
     uint32_t flush_interval_ms = 250;
     WriterPriority writer_priority = WriterPriority::Lowest;
-    std::optional<std::string> filter_spec;
+    std::optional<std::string> filter_spec; // "warn,net=debug,*db*=off". Not given: the environment variable LOGFORGE_FILTER
     bool include_caller = false;
     bool redact_enabled = true;
     RedactionMode redact_mode = RedactionMode::Erase;
@@ -785,15 +785,11 @@ inline std::vector<FilterRule> parse_filter_spec(std::string_view spec) {
         if (!trimmed.empty()) {
             auto eq = trimmed.find('=');
             if (eq == std::string::npos) {
-                if (auto lvl = parse_level_str(trimmed)) {
-                    rules.push_back(FilterRule{"", *lvl});
-                }
+                rules.push_back(FilterRule{"", parse_level_str(trimmed).value_or(LogLevel::Info)});
             } else {
                 auto pfx = trim_ascii(std::string_view(trimmed).substr(0, eq));
                 auto rhs = trim_ascii(std::string_view(trimmed).substr(eq + 1));
-                if (auto lvl = parse_level_str(rhs)) {
-                    rules.push_back(FilterRule{std::move(pfx), *lvl});
-                }
+                rules.push_back(FilterRule{std::move(pfx), parse_level_str(rhs).value_or(LogLevel::Info)});
             }
         }
         if (comma == std::string_view::npos) break;
@@ -2021,7 +2017,7 @@ public:
     static void configure(LogConfig cfg) {
         if (cfg.machine.empty()) cfg.machine = detail::default_hostname();
         auto spec = cfg.filter_spec;
-        if (!spec || spec->empty()) {
+        if (!spec) {
             spec = detail::read_env_var("LOGFORGE_FILTER");
         }
         auto rules = (spec && !spec->empty()) ? detail::parse_filter_spec(*spec) : std::vector<detail::FilterRule>{};
@@ -2075,7 +2071,7 @@ public:
         auto rules = detail::parse_filter_spec(spec);
         auto& st = detail::global_state();
         std::lock_guard<std::mutex> lk(st.mu);
-        st.config.filter_spec = spec.empty() ? std::nullopt : std::optional<std::string>(spec);
+        st.config.filter_spec = spec;
         st.context_changed();
         st.filter_rules = std::move(rules);
         detail::recompute_effective_min_level(st);

@@ -152,7 +152,7 @@ Next: Jeff reviews this, after a round on native Windows.
 Jeff: "Let's keep rust then just make sure everyone is in sync". C++ (with Python on top), C# and Rust stay as own versions. **A pull request for Jeff to review; don't merge it without Jeff's OK.**
 It builds on the one above, which is merged (pull request 6, 797943b).
 
-**`python tests/same_behavior/run.py`** builds a small driver for each version, runs 21 scripts through all of them and checks what each one wrote. A change in behavior belongs in there first.
+**`python tests/same_behavior/run.py`** builds a small driver for each version, runs 24 scripts through all of them and checks what each one wrote. A change in behavior belongs in there first.
 `run.py cpp rust` takes only these versions, `--case sampling` only some cases. The commands of the scripts are in the file's head. What a version does differently on purpose is
 in the case itself (`not_in`), with the reason.
 
@@ -170,13 +170,13 @@ Brought in line:
 
 `LogConfig` in Rust has four new fields, so a program that lists every field without `..Default::default()` has to add them.
 
-Not changed, because it could break programs. **Jeff decides** (recommendation in brackets):
-1. Sinks run on the writer thread in C++ and in the calling thread elsewhere. (Leave it.)
-2. A filter in Rust matches every name that contains the text, so `auth` also matches `author`. (Change it, `*auth*` does the same now.)
-3. Rust has no lists and objects as values. New kinds of `LogValue` stop programs that match every kind. (Add them.)
-4. An unknown level name in a filter: C++ ignores the rule, the others take Info. (Info.)
-5. An empty filter text: C++ reads `LOGFORGE_FILTER`, in the others there is no filter. (No filter.)
-6. A backtrace with only a size in C++ also keeps records that were logged, and comes before the error. (Leave it.)
+These four can change what existing programs log. Jeff said yes to them (December 28, 5:37 AM):
+1. A filter in Rust takes a module and what is below it, as in the others, not every name that contains the text. `*auth*` does what `auth` did.
+2. Rust has lists and objects as values: `LogValue::List` and `LogValue::Map`, with secrets inside them hidden. A program that matches every kind of `LogValue` has to handle two more.
+3. An unknown level name in a C++ filter means Info, as in the others. The rule was ignored.
+4. An empty filter text in C++ means no filter. It read `LOGFORGE_FILTER`, which now happens only if no filter is given.
+
+Left as it is: sinks run on the writer thread in C++ and in the calling thread elsewhere; a backtrace with only a size in C++ also keeps records that were logged, and comes before the error.
 
 Different on purpose: the default logger (the source file in C#), property names in C# ignore case, names of rotated files, the readable console text, C# leaves out empty `properties` and `artifacts` and
 gives up at the end after 30 s without progress, `https://` only in C# and Python, what happens when a sink throws.
@@ -189,4 +189,6 @@ and NET-06 (the other mutants need Windows). Native Windows (5e0adb2): the share
 3 and 200,000 records, to a file and over TCP: complete and in order in C++ (return, `exit`) and in Rust (return, panic). Rust with `std::process::exit` loses most of them there, as the README and the book
 say. Never run: Macs, ARM.
 
-Next: Jeff reviews, and decides the six points.
+After the four changes: the shared test (96 runs), the Rust, C++ and C tests on Linux; not yet on native Windows.
+
+Next: Jeff reviews.

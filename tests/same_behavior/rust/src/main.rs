@@ -24,6 +24,11 @@ fn value_of(kind: &str, text: &str) -> LogValue {
                 standard_uncertainty: None,
             }
         }
+        "nested" => LogValue::Map(vec![
+            ("user".into(), "ann".into()),
+            ("password".into(), "hunter2".into()),
+            ("list".into(), LogValue::List(vec![1.into(), LogValue::Map(vec![("Token".into(), "abc".into())])])),
+        ]),
         _ => panic!("unknown type {kind}"),
     }
 }

@@ -54,8 +54,21 @@ pub enum LogValue {
         display_unit: Option<String>,
         standard_uncertainty: Option<f64>,
     },
+    List(Vec<LogValue>),
+    /// Names and values, in this order.
+    Map(Vec<(String, LogValue)>),
 }
 
+impl<T: Into<LogValue>> From<Vec<T>> for LogValue {
+    fn from(items: Vec<T>) -> Self {
+        LogValue::List(items.into_iter().map(Into::into).collect())
+    }
+}
+impl From<BTreeMap<String, LogValue>> for LogValue {
+    fn from(items: BTreeMap<String, LogValue>) -> Self {
+        LogValue::Map(items.into_iter().collect())
+    }
+}
 impl From<&str> for LogValue {
     fn from(v: &str) -> Self {
         LogValue::Text(v.to_string())
@@ -374,6 +387,8 @@ fn heap_bytes(value: &LogValue) -> usize {
     match value {
         LogValue::Text(s) => s.len(),
         LogValue::Quantity { kind, display_unit, .. } => kind.len() + display_unit.as_ref().map_or(0, String::len),
+        LogValue::List(items) => items.iter().map(|v| std::mem::size_of::<LogValue>() + heap_bytes(v)).sum(),
+        LogValue::Map(items) => items.iter().map(|(k, v)| std::mem::size_of::<(String, LogValue)>() + k.len() + heap_bytes(v)).sum(),
         _ => 0,
     }
 }
@@ -385,7 +400,7 @@ fn name_of(value: &LogValue) -> Option<String> {
         LogValue::Int(i) => Some(i.to_string()),
         LogValue::Float(f) => Some(number_text(*f)),
         LogValue::Bool(b) => Some(b.to_string()),
-        LogValue::Null | LogValue::Quantity { .. } => None,
+        _ => None,
     }
 }
 
@@ -1375,7 +1390,7 @@ fn resolve_logger_min_level(guard: &GlobalState, logger_name: &str) -> LogLevel 
     let mut best_len = 0usize;
     let mut best: Option<LogLevel> = None;
     for (k, &lvl) in &guard.env_rules {
-        if (is_in_module(&lower, k) || lower.contains(k)) && k.len() > best_len {
+        if is_in_module(&lower, k) && k.len() > best_len {
             best_len = k.len();
             best = Some(lvl);
         }
@@ -2079,6 +2094,7 @@ impl Log {
                 LogValue::Quantity { si_value, display_unit, .. } => {
                     format!("{si_value}{}", display_unit.as_deref().unwrap_or(""))
                 }
+                LogValue::List(_) | LogValue::Map(_) => json_text(&v),
             };
             rendered = rendered.replace(&format!("{{{k}}}"), &disp);
             owned.push((k.to_string(), v));
@@ -2367,17 +2383,32 @@ fn redact_record(record: &mut LogRecord, cfg: &LogConfig) {
         return;
     }
     for (k, v) in record.properties.iter_mut() {
-        if cfg.redact_keys.iter().any(|rk| rk.eq_ignore_ascii_case(k)) {
-            let raw = match v {
-                LogValue::Text(s) => s.clone(),
-                LogValue::Int(i) => i.to_string(),
-                LogValue::Float(f) => number_text(*f),
-                LogValue::Bool(b) => b.to_string(),
-                LogValue::Null => String::new(),
-                LogValue::Quantity { si_value, .. } => si_value.to_string(),
-            };
-            *v = LogValue::Text(format_redacted_value(&raw, cfg.redact_mode, &cfg.redact_hmac_key));
-        }
+        redact_field(k, v, cfg);
+    }
+}
+
+fn redact_field(name: &str, value: &mut LogValue, cfg: &LogConfig) {
+    if !cfg.redact_keys.iter().any(|rk| rk.eq_ignore_ascii_case(name)) {
+        return redact_inside(value, cfg);
+    }
+    let raw = match value {
+        LogValue::Text(s) => s.clone(),
+        LogValue::Int(i) => i.to_string(),
+        LogValue::Float(f) => number_text(*f),
+        LogValue::Bool(b) => b.to_string(),
+        LogValue::Null => String::new(),
+        LogValue::Quantity { si_value, .. } => si_value.to_string(),
+        LogValue::List(_) | LogValue::Map(_) => json_text(value),
+    };
+    *value = LogValue::Text(format_redacted_value(&raw, cfg.redact_mode, &cfg.redact_hmac_key));
+}
+
+/// Hides the secrets inside a list or map.
+fn redact_inside(value: &mut LogValue, cfg: &LogConfig) {
+    match value {
+        LogValue::List(items) => items.iter_mut().for_each(|item| redact_inside(item, cfg)),
+        LogValue::Map(items) => items.iter_mut().for_each(|(name, item)| redact_field(name, item, cfg)),
+        _ => {}
     }
 }
 
@@ -2402,6 +2433,75 @@ fn format_pretty_record(r: &LogRecord, colorize: bool) -> String {
         format!("{code}{ts} | {label:<7}\x1b[0m | {} - {}", r.logger, r.message)
     } else {
         format!("{ts} | {label:<7} | {} - {}", r.logger, r.message)
+    }
+}
+
+fn json_text(value: &LogValue) -> String {
+    let mut out = String::new();
+    push_json_value(&mut out, value);
+    out
+}
+
+fn push_json_value(out: &mut String, v: &LogValue) {
+    match v {
+        LogValue::Null => out.push_str("null"),
+        LogValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        LogValue::Int(i) => out.push_str(&i.to_string()),
+        LogValue::Float(f) => {
+            if f.is_finite() {
+                out.push_str(&number_text(*f));
+            } else {
+                out.push_str("null");
+            }
+        }
+        LogValue::Text(s) => push_json_str(out, s),
+        LogValue::Quantity {
+            kind,
+            si_value,
+            display_unit,
+            standard_uncertainty,
+        } => {
+            out.push_str("{\"version\":1,");
+            push_kv_str(out, "kind", kind, false);
+            if si_value.is_finite() {
+                out.push_str(&format!(",\"siValue\":{}", number_text(*si_value)));
+            } else {
+                out.push_str(",\"siValue\":null");
+            }
+            if let Some(ref du) = display_unit {
+                push_kv_str(out, "displayUnit", du, true);
+            }
+            if let Some(unc) = standard_uncertainty {
+                if unc.is_finite() {
+                    out.push_str(&format!(",\"standardUncertainty\":{}", number_text(*unc)));
+                } else {
+                    out.push_str(",\"standardUncertainty\":null");
+                }
+            }
+            out.push('}');
+        }
+        LogValue::List(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                push_json_value(out, item);
+            }
+            out.push(']');
+        }
+        LogValue::Map(items) => {
+            out.push('{');
+            for (i, (name, item)) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                push_json_str(out, name);
+                out.push(':');
+                push_json_value(out, item);
+            }
+            out.push('}');
+        }
     }
 }
 
@@ -2445,44 +2545,7 @@ pub fn serialize_record(r: &LogRecord) -> String {
         first = false;
         push_json_str(&mut out, k);
         out.push(':');
-        match v {
-            LogValue::Null => out.push_str("null"),
-            LogValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-            LogValue::Int(i) => out.push_str(&i.to_string()),
-            LogValue::Float(f) => {
-                if f.is_finite() {
-                    out.push_str(&number_text(*f));
-                } else {
-                    out.push_str("null");
-                }
-            }
-            LogValue::Text(s) => push_json_str(&mut out, s),
-            LogValue::Quantity {
-                kind,
-                si_value,
-                display_unit,
-                standard_uncertainty,
-            } => {
-                out.push_str("{\"version\":1,");
-                push_kv_str(&mut out, "kind", kind, false);
-                if si_value.is_finite() {
-                    out.push_str(&format!(",\"siValue\":{}", number_text(*si_value)));
-                } else {
-                    out.push_str(",\"siValue\":null");
-                }
-                if let Some(ref du) = display_unit {
-                    push_kv_str(&mut out, "displayUnit", du, true);
-                }
-                if let Some(unc) = standard_uncertainty {
-                    if unc.is_finite() {
-                        out.push_str(&format!(",\"standardUncertainty\":{}", number_text(*unc)));
-                    } else {
-                        out.push_str(",\"standardUncertainty\":null");
-                    }
-                }
-                out.push('}');
-            }
-        }
+        push_json_value(&mut out, v);
     }
     out.push('}');
 
