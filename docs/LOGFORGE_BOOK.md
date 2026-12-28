@@ -179,6 +179,8 @@ lf_every_n!(50, LogLevel::Debug, "Periodic status");
 lf_success!("Stream healthy");
 ```
 
+What still waits is written when `main` returns, also after a panic. On Windows, `std::process::exit` ends the program at once and loses it, so call `Log::shutdown()` before it.
+
 ### 5.2 Python (`sdks/python/logforge.py`)
 ```python
 from logforge import Log

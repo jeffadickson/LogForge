@@ -107,7 +107,7 @@ class LogConfig:
     redact_keys: tuple[str, ...] = DEFAULT_REDACT_KEYS
     sampling_initial: int = 0
     sampling_thereafter: int = 0
-    queue_max_bytes: int = 256 * 1024 * 1024
+    queue_max_bytes: int = 1024 * 1024 * 1024
     when_full: str = "drop_oldest"  # "drop_oldest" | "wait"
 
 
@@ -120,6 +120,22 @@ def _infer_mime(kind: str, path: str) -> str:
     if kind == "playwright_trace":
         return "application/zip"
     return "application/octet-stream"
+
+
+def _is_in_module(name: str, module: str) -> bool:
+    """Both in lower case. `net*` takes every name that starts like that, `*net*` every name with it."""
+    if module.endswith("*"):
+        start = module[:-1]
+        return start[1:] in name if start.startswith("*") else name.startswith(start)
+    return name.startswith(module) and (len(name) == len(module) or name[len(module)] in ".:/")
+
+
+def _name_of(properties: dict[str, Any], *keys: str) -> Optional[str]:
+    """The text of the first of these properties that is there."""
+    value = next((properties[key] for key in keys if key in properties), None)
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return str(value) if isinstance(value, (str, int, float)) else None
 
 
 def _parse_level_ord(raw: str, default: int = 2) -> int:
@@ -1053,18 +1069,13 @@ class Log:
     def _resolve_logger_min_level_locked(cls, logger_name: str) -> int:
         name_l = logger_name.lower()
         for pref in cls._disabled_prefixes:
-            if not pref or name_l == pref or name_l.startswith(pref + "."):
+            if not pref or _is_in_module(name_l, pref):
                 return 99
 
         best_len = -1
         best_ord: Optional[int] = None
         for mod, lvl in cls._env_rules.items():
-            matched = (
-                name_l.startswith(mod[:-1])
-                if mod.endswith("*")
-                else (name_l == mod or name_l.startswith(mod + "."))
-            )
-            if matched and len(mod) > best_len:
+            if _is_in_module(name_l, mod) and len(mod) > best_len:
                 best_len = len(mod)
                 best_ord = lvl
         if best_ord is not None:
@@ -1156,7 +1167,7 @@ class Log:
         redact_keys: tuple[str, ...] = DEFAULT_REDACT_KEYS,
         sampling_initial: int = 0,
         sampling_thereafter: int = 0,
-        queue_max_bytes: int = 256 * 1024 * 1024,
+        queue_max_bytes: int = 1024 * 1024 * 1024,
         when_full: str = "drop_oldest",
     ) -> None:
         cfg = config or LogConfig(
@@ -1682,9 +1693,9 @@ class Log:
             if not should_emit and not should_buffer:
                 return
 
-            if should_emit and cfg.sampling_initial > 0:
+            if should_emit and cfg.sampling_initial > 0 and level != "Fatal":
                 sec = int(time.monotonic())
-                key = (level, msg_str)
+                key = (level, resolved_logger, msg_str)
                 prev_sec, cnt = cls._sample_buckets.get(key, (-1, 0))
                 if prev_sec != sec:
                     cnt = 1
@@ -1717,14 +1728,11 @@ class Log:
                 pass
 
         if not sinks and not patchers and disp is not None and not should_buffer and cls._bt_capacity <= 0:
-            own_run_id = merged.get("RunId") or merged.get("runId")
-            if own_run_id is None or isinstance(own_run_id, str):
-                own_stage = stage or merged.get("Stage") or merged.get("stage")
-                disp.log(lvl_ord, msg_str, resolved_logger, exception, own_stage, elapsed_ms, artifacts, merged)
-                return
+            disp.log(lvl_ord, msg_str, resolved_logger, exception, stage, elapsed_ms, artifacts, merged)
+            return
 
-        run_id = merged.get("RunId") or merged.get("runId") or cfg.run_id
-        resolved_stage = stage or merged.get("Stage") or merged.get("stage")
+        run_id = _name_of(merged, "RunId", "runId") or cfg.run_id
+        resolved_stage = stage or _name_of(merged, "Stage", "stage")
 
         record: dict[str, Any] = {
             "timestampUtc": datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z"),

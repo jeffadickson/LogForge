@@ -193,12 +193,12 @@ struct LogConfig {
     std::optional<std::string> http_endpoint; // http://host:port/path; one POST per record. No https
     // The queue takes memory only for what waits in it. It is full at the first of these two limits.
     size_t queue_capacity = 1024 * 1024;
-    uint64_t queue_max_bytes = 256ULL * 1024ULL * 1024ULL;
+    uint64_t queue_max_bytes = 1024ULL * 1024ULL * 1024ULL;
     WhenFull when_full = WhenFull::DropOldest;
     size_t file_buffer_bytes = 64 * 1024;
     uint32_t flush_interval_ms = 250;
     WriterPriority writer_priority = WriterPriority::Lowest;
-    std::optional<std::string> filter_spec;
+    std::optional<std::string> filter_spec; // "warn,net=debug,*db*=off". Not given: the environment variable LOGFORGE_FILTER
     bool include_caller = false;
     bool redact_enabled = true;
     RedactionMode redact_mode = RedactionMode::Erase;
@@ -219,16 +219,13 @@ struct LogConfig {
 namespace detail {
 
 #ifdef _WIN32
-struct WsaInit {
-    WsaInit() {
-        WSADATA wsa{};
-        WSAStartup(MAKEWORD(2, 2), &wsa);
-    }
-    ~WsaInit() { WSACleanup(); }
-};
+// Without WSACleanup: it would run before the exit handler that sends what still waits, and the system does it anyway.
 inline void ensure_wsa() {
-    static WsaInit init;
-    (void)init;
+    static const int started = [] {
+        WSADATA wsa{};
+        return WSAStartup(MAKEWORD(2, 2), &wsa);
+    }();
+    (void)started;
 }
 using SocketHandle = SOCKET;
 constexpr SocketHandle kInvalidSocket = INVALID_SOCKET;
@@ -788,15 +785,11 @@ inline std::vector<FilterRule> parse_filter_spec(std::string_view spec) {
         if (!trimmed.empty()) {
             auto eq = trimmed.find('=');
             if (eq == std::string::npos) {
-                if (auto lvl = parse_level_str(trimmed)) {
-                    rules.push_back(FilterRule{"", *lvl});
-                }
+                rules.push_back(FilterRule{"", parse_level_str(trimmed).value_or(LogLevel::Info)});
             } else {
                 auto pfx = trim_ascii(std::string_view(trimmed).substr(0, eq));
                 auto rhs = trim_ascii(std::string_view(trimmed).substr(eq + 1));
-                if (auto lvl = parse_level_str(rhs)) {
-                    rules.push_back(FilterRule{std::move(pfx), *lvl});
-                }
+                rules.push_back(FilterRule{std::move(pfx), parse_level_str(rhs).value_or(LogLevel::Info)});
             }
         }
         if (comma == std::string_view::npos) break;
@@ -1014,15 +1007,19 @@ inline LogRecord complete_record(PendingRecord&& pending, const RecordContext& c
     for (auto& [k, v] : pending.fields) {
         props[std::move(k)] = std::move(v);
     }
-    auto text_of = [&](const char* name, const char* other_name) -> const std::string* {
+    auto name_of = [&](const char* name, const char* other_name) -> std::optional<std::string> {
         auto it = props.find(name);
         if (it == props.end()) it = props.find(other_name);
-        return it == props.end() ? nullptr : std::get_if<std::string>(&it->second);
+        if (it == props.end()) return std::nullopt;
+        const Value& value = it->second;
+        if (const auto* text = std::get_if<std::string>(&value)) return *text;
+        const bool is_plain = std::holds_alternative<int64_t>(value) || std::holds_alternative<double>(value) || std::holds_alternative<bool>(value);
+        return is_plain ? std::optional(format_value_inline(value)) : std::nullopt;
     };
     std::optional<std::string> run_id = cfg.run_id;
-    if (const auto* text = text_of("RunId", "runId")) run_id = *text;
+    if (auto name = name_of("RunId", "runId")) run_id = std::move(name);
     if (!pending.stage) {
-        if (const auto* text = text_of("Stage", "stage")) pending.stage = *text;
+        pending.stage = name_of("Stage", "stage");
     }
     return LogRecord{
         iso_utc(pending.time),
@@ -1908,7 +1905,7 @@ inline bool sample_allow_locked(GlobalState& st, LogLevel lvl, const std::string
     ++bucket.count;
     if (bucket.count <= st.config.sampling_initial) return true;
     if (st.config.sampling_thereafter == 0) return false;
-    return ((bucket.count - st.config.sampling_initial - 1) % st.config.sampling_thereafter) == 0;
+    return ((bucket.count - st.config.sampling_initial) % st.config.sampling_thereafter) == 0;
 }
 
 } // namespace detail
@@ -2020,7 +2017,7 @@ public:
     static void configure(LogConfig cfg) {
         if (cfg.machine.empty()) cfg.machine = detail::default_hostname();
         auto spec = cfg.filter_spec;
-        if (!spec || spec->empty()) {
+        if (!spec) {
             spec = detail::read_env_var("LOGFORGE_FILTER");
         }
         auto rules = (spec && !spec->empty()) ? detail::parse_filter_spec(*spec) : std::vector<detail::FilterRule>{};
@@ -2074,7 +2071,7 @@ public:
         auto rules = detail::parse_filter_spec(spec);
         auto& st = detail::global_state();
         std::lock_guard<std::mutex> lk(st.mu);
-        st.config.filter_spec = spec.empty() ? std::nullopt : std::optional<std::string>(spec);
+        st.config.filter_spec = spec;
         st.context_changed();
         st.filter_rules = std::move(rules);
         detail::recompute_effective_min_level(st);

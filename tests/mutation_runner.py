@@ -74,8 +74,8 @@ MUTANTS: list[Mutant] = [
     Mutant(
         "PY-06", "python", "sdks/python/logforge.py",
         "Widen module EnvFilter prefix match to naive substring (auth matches author)",
-        'else (name_l == mod or name_l.startswith(mod + "."))',
-        "else (mod in name_l)",
+        "return name.startswith(module) and (len(name) == len(module) or name[len(module)] in \".:/\")",
+        "return module in name",
         "python",
     ),
     Mutant(
@@ -264,11 +264,9 @@ MUTANTS: list[Mutant] = [
     Mutant(
         "NET-06", "dotnet", "src/LogForge.StaticLogger/Log.cs",
         "Widen C# EnvFilter module match to naive Contains substring",
-        """                ? loggerName.StartsWith(kv.Key[..^1], StringComparison.OrdinalIgnoreCase)
-                : (loggerName.Equals(kv.Key, StringComparison.OrdinalIgnoreCase) ||
-                   loggerName.StartsWith(kv.Key + ".", StringComparison.OrdinalIgnoreCase));""",
-        """                ? loggerName.StartsWith(kv.Key[..^1], StringComparison.OrdinalIgnoreCase)
-                : loggerName.Contains(kv.Key, StringComparison.OrdinalIgnoreCase);""",
+        """        return loggerName.StartsWith(module, StringComparison.OrdinalIgnoreCase)
+            && (loggerName.Length == module.Length || loggerName[module.Length] is '.' or ':' or '/');""",
+        "        return loggerName.Contains(module, StringComparison.OrdinalIgnoreCase);",
         "dotnet",
     ),
     Mutant(

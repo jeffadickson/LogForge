@@ -12,7 +12,7 @@ there; there is no second one. All of it is in `sdks/cpp/include/logforge.hpp`.
 - **The writer** (`Dispatcher::run`, `format`) adds the global properties, redacts, calls the sinks, formats and writes. It takes a chunk of up to 256 records at a time.
 - **Settings**: `RecordContext` is a shared copy of config, global properties and sinks. Everything that changes one of these must call `context_changed()`. A record gets
   the settings of the moment it was logged.
-- **When the buffer is full**: at 1,048,576 records (`queue_capacity`, 65,536 before) or 256 MiB (`queue_max_bytes`), `WhenFull::DropOldest` (default, as before, counted in
+- **When the buffer is full**: at 1,048,576 records (`queue_capacity`, 65,536 before) or 1 GiB (`queue_max_bytes`, 256 MiB at first), `WhenFull::DropOldest` (default, as before, counted in
   `dropped_count()`) or `WhenFull::Wait` (nothing is lost). It takes memory only for what waits.
 - **Waking**: at 256 records (or half the queue), at once for Error and Fatal, `flush()` and `shutdown()`, else within 10 ms.
 - **Priority** (only Windows has it): the writer runs at `writer_priority`, but at normal priority while a call waits for it, in `flush()`, `remove_sink`, `shutdown()` or on a full
@@ -47,11 +47,11 @@ redacts, makes the JSON (and the console text) and writes it. The text is the sa
   If it doesn't shrink, the network is given up, not the writing: what waits goes to the file and to the spool. Before, a viewer that took the connection but didn't read made the
   shutdown throw away what waited (460 of 500 records in the new test). Only the writer closes its file and sockets.
 - **Rust**: `PendingRecord::complete`, called in the worker or in the caller. The bounded channel became an unbounded one with a counter, because a bounded one takes the memory for all
-  its slots at once. When full, the newest record is dropped, as before.
+  its slots at once. When full, the newest record is dropped, as before. (Both changed since, see "The same behavior in all versions".)
 - **Python**: `_freeze` copies dicts, lists and tuples, and turns other objects into their `str()`; `_to_text` runs on the writer. `shutdown` waits up to 30 s while the queue shrinks (2 s
   before), and so may a program's exit. If it gives up, the writer keeps its file and sockets and closes them when it is done; closing them under it lost a record. The log's folder
   is only checked when the file is opened: on Windows that check took 0.4 ms, and for every record it made 100,000 records take longer than those 30 s.
-- **All three**: queues hold 1,048,576 records (65,536 before), without a limit in bytes, unlike C++. `flush` raises the writer to normal priority on Windows while it waits. C# and Rust
+- **All three**: queues hold 1,048,576 records (65,536 before), without a limit in bytes, unlike C++ (they have one since). `flush` raises the writer to normal priority on Windows while it waits. C# and Rust
   collect records for 10 ms after a first one, unless an error, a flush or the shutdown comes.
 - **Sinks, patchers and the backtrace buffer still run in the caller**, unlike C++. The record is then completed there, still without JSON. Moving them would make sinks
   asynchronous for existing programs; not decided.
@@ -145,8 +145,53 @@ Native Windows with 228d45b: the C++ tests 5 of 5 runs, `build.py --local`, 300,
 fault above, and that the TCP test closed its server before the lines had arrived (2 of 5 runs on a busy PC). Both are corrected, with two new tests (28 now); not yet run again there.
 Never run: any Mac, Windows on ARM, real ARM. Wine needs a small environment (`env -i HOME=... LANG=C.UTF-8 PATH=...`), otherwise it crashes at once.
 
-Next, as Jeff asked:
-1. Jeff reviews this. A round on native Windows before it merges.
-2. C++, C# and Rust in sync: a list of all differences, one shared test that runs the same cases through all of them, and in line what can't break existing programs. Known: a full queue drops the
-   newest record in Rust and the oldest in the others; sinks run on the writer thread in C++ and in the caller elsewhere; only C++ limits the queue in bytes and can wait; Rust has no lists and
-   maps as values and writes milliseconds. A pull request for Jeff to review.
+Next: Jeff reviews this, after a round on native Windows.
+
+## The same behavior in all versions (December 27, 2026)
+
+Jeff: "Let's keep rust then just make sure everyone is in sync". C++ (with Python on top), C# and Rust stay as own versions. **A pull request for Jeff to review; don't merge it without Jeff's OK.**
+It builds on the one above, which is merged (pull request 6, 797943b).
+
+**`python tests/same_behavior/run.py`** builds a small driver for each version, runs 24 scripts through all of them and checks what each one wrote. A change in behavior belongs in there first.
+`run.py cpp rust` takes only these versions, `--case sampling` only some cases. The commands of the scripts are in the file's head. What a version does differently on purpose is
+in the case itself (`not_in`), with the reason.
+
+Brought in line:
+- **Rust**: a full queue drops the oldest record (before: the newest); `queue_max_bytes`, `when_full: WhenFull::Wait`; what waits is written when `main` returns (`flush_on_exit`, through C's `atexit`;
+  on Windows `std::process::exit` ends the program without it); `set_enabled(true)` starts the output again; an HTTP answer other than 2xx, or none within 5 s, counts as failed and the record goes to
+  the spool; microseconds, `threadId`, `.zip` (`file_compression`), an exponent in numbers that would have over 24 characters; `*` in filters; no sampling of Fatal. The queue is now a deque with a lock (`Queue`) instead of a channel.
+- **C#**: `QueueMaxBytes`, `WhenFull`; secrets inside lists and objects are hidden (such a value then reaches sinks as a `JsonElement`, others unchanged); `:` and `/` separate modules too; `*text*`;
+  no sampling of Fatal. The queue is `Internal/RecordQueue.cs` instead of a channel. In the channel, a full queue could also drop a waiting `Flush`, which then took its whole time limit.
+- **C++ and Python**: sampling lets every n-th record after the first ones pass, as zap does (C++ took the 1st, then every n-th); Python: filters and Fatal as in C#. A number or bool in `RunId` or `Stage` counts.
+- **Everywhere**: sampling counts per logger, level and text. The queue's limit is 1 GiB, an upper limit: memory is only taken for what waits. With C++'s 256 MiB, a burst of 500,000 small records in Rust lost 12,237 that weren't lost before.
+
+- **C++ on Windows**: at the end of a program, what waited for a connection (TCP, UDP or HTTP) was lost, or held the program up, because `WSACleanup` ran before the exit handler that sends it. It isn't
+  called any more. The fault is older than this work; the shared test found it on native Windows.
+
+`LogConfig` in Rust has four new fields, so a program that lists every field without `..Default::default()` has to add them.
+
+These four can change what existing programs log. Jeff said yes to them (December 28, 5:37 AM):
+1. A filter in Rust takes a module and what is below it, as in the others, not every name that contains the text. `*auth*` does what `auth` did.
+2. Rust has lists and objects as values: `LogValue::List` and `LogValue::Map`, with secrets inside them hidden. A program that matches every kind of `LogValue` has to handle two more.
+3. An unknown level name in a C++ filter means Info, as in the others. The rule was ignored.
+4. An empty filter text in C++ means no filter. It read `LOGFORGE_FILTER`, which now happens only if no filter is given.
+
+Left as it is: sinks run on the writer thread in C++ and in the calling thread elsewhere; a backtrace with only a size in C++ also keeps records that were logged, and comes before the error.
+
+Different on purpose: the default logger (the source file in C#), property names in C# ignore case, names of rotated files, the readable console text, C# leaves out empty `properties` and `artifacts` and
+gives up at the end after 30 s without progress, `https://` only in C# and Python, what happens when a sink throws.
+
+Costs per call, C# 0.6 to 1.2 microseconds before and 0.7 to 1.2 after, Rust 2.7 to 3.8 and 3.1 to 3.6 (4 fields, 500,000 records, cloud machine, first run left out). The complete file takes as long as before.
+
+Checked on Linux: the shared test, the Rust tests (13, and the build with `disable_all`), the C# tests (47), the Python tests (28), the C++ tests with address, undefined behavior and thread sanitizers,
+the C test, `tests/cross_language_e2e.py`, 8 threads with small and large queues in Rust and C# (nothing lost when waiting, the count of dropped records exact, order kept), the Python mutants
+and NET-06 (the other mutants need Windows). Native Windows (5e0adb2): the shared test 5 of 5 runs, C++ (Release) 5 of 5, Rust 5 of 5, Python 5 of 5, C# 4 of 5 (the "TLS-TCP event missing" that main has too). Programs that end without a shutdown, with
+3 and 200,000 records, to a file and over TCP: complete and in order in C++ (return, `exit`) and in Rust (return, panic). Rust with `std::process::exit` loses most of them there, as the README and the book
+say. Never run: Macs, ARM.
+
+After the four changes: the shared test (96 runs), the Rust, C++ and C tests on Linux; not yet on native Windows.
+
+The Rust viewer (`rust/logforge-viewer/src/embedded.rs`, `convert_value`) hands on lists and objects too. Without that it didn't compile any more, because its `match` lacked the two new kinds of
+`LogValue`; the four changes had been checked without building it. `cargo test --all-targets` in `rust/logforge-viewer` passes (27). Run it after every change of `LogValue`.
+
+Next: Jeff said yes to merging (December 28, 5:58 AM) once this has passed on native Windows, the viewer's build included. Then the small, fast queue follows as a pull request of its own.

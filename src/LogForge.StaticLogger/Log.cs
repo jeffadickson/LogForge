@@ -38,7 +38,7 @@ public static class Log
     private static readonly HashSet<string> DisabledPrefixes = new(StringComparer.OrdinalIgnoreCase);
     private static readonly Dictionary<string, StaticLogLevel> EnvRules = new(StringComparer.OrdinalIgnoreCase);
     private static readonly Dictionary<string, long> EveryCounters = new(StringComparer.Ordinal);
-    private static readonly Dictionary<(StaticLogLevel Level, string Message), (long Sec, long Count)> SampleBuckets = new();
+    private static readonly Dictionary<(StaticLogLevel Level, string Logger, string Message), (long Sec, long Count)> SampleBuckets = new();
     private static readonly AsyncLocal<ImmutableStack<IReadOnlyDictionary<string, object?>>> ScopeStack = new();
 
     private static LogConfig _config = new();
@@ -149,13 +149,25 @@ public static class Log
             _ => fallback
         };
 
+    // `net*` takes every name that starts like that, `*net*` every name with it.
+    private static bool IsInModule(string loggerName, string module)
+    {
+        if (module.EndsWith('*'))
+        {
+            var start = module.AsSpan(0, module.Length - 1);
+            return start.StartsWith("*")
+                ? loggerName.AsSpan().Contains(start[1..], StringComparison.OrdinalIgnoreCase)
+                : loggerName.AsSpan().StartsWith(start, StringComparison.OrdinalIgnoreCase);
+        }
+        return loggerName.StartsWith(module, StringComparison.OrdinalIgnoreCase)
+            && (loggerName.Length == module.Length || loggerName[module.Length] is '.' or ':' or '/');
+    }
+
     private static StaticLogLevel ResolveLoggerMinLevelLocked(string loggerName)
     {
         foreach (var pref in DisabledPrefixes)
         {
-            if (pref.Length == 0 ||
-                loggerName.Equals(pref, StringComparison.OrdinalIgnoreCase) ||
-                loggerName.StartsWith(pref + ".", StringComparison.OrdinalIgnoreCase))
+            if (pref.Length == 0 || IsInModule(loggerName, pref))
                 return StaticLogLevel.Off;
         }
 
@@ -163,11 +175,7 @@ public static class Log
         StaticLogLevel? best = null;
         foreach (var kv in EnvRules)
         {
-            bool matched = kv.Key.EndsWith('*')
-                ? loggerName.StartsWith(kv.Key[..^1], StringComparison.OrdinalIgnoreCase)
-                : (loggerName.Equals(kv.Key, StringComparison.OrdinalIgnoreCase) ||
-                   loggerName.StartsWith(kv.Key + ".", StringComparison.OrdinalIgnoreCase));
-            if (matched && kv.Key.Length > bestLen)
+            if (IsInModule(loggerName, kv.Key) && kv.Key.Length > bestLen)
             {
                 bestLen = kv.Key.Length;
                 best = kv.Value;
@@ -982,10 +990,10 @@ public static class Log
             if (!shouldEmit && !shouldBuffer)
                 return;
 
-            if (shouldEmit && cfg.SamplingInitial > 0)
+            if (shouldEmit && cfg.SamplingInitial > 0 && level != StaticLogLevel.Fatal)
             {
                 long sec = Environment.TickCount64 / 1000;
-                var sk = (level, message);
+                var sk = (level, resolvedLogger, message);
                 if (!SampleBuckets.TryGetValue(sk, out var b) || b.Sec != sec)
                     b = (sec, 1);
                 else
@@ -1108,11 +1116,11 @@ public static class Log
 
         string? runId = pending.RunId;
         if (merged.TryGetValue("RunId", out var runVal) && runVal is not null)
-            runId = Convert.ToString(runVal);
+            runId = NameOf(runVal);
 
         string? resolvedStage = pending.Stage;
         if (string.IsNullOrWhiteSpace(resolvedStage) && merged.TryGetValue("Stage", out var stVal) && stVal is not null)
-            resolvedStage = Convert.ToString(stVal);
+            resolvedStage = NameOf(stVal);
 
         var record = new StaticLogRecord
         {
@@ -1145,13 +1153,12 @@ public static class Log
                 if (cfg.RedactKeys.Contains(kv.Key))
                 {
                     redactedProps ??= new Dictionary<string, object?>(record.Properties, StringComparer.OrdinalIgnoreCase);
-                    var raw = Convert.ToString(kv.Value, CultureInfo.InvariantCulture) ?? string.Empty;
-                    redactedProps[kv.Key] = cfg.RedactMode switch
-                    {
-                        StaticRedactionMode.Mask => raw.Length <= 4 ? "****" : "***" + raw[^4..],
-                        StaticRedactionMode.HmacHash => ComputeHmacToken(cfg.RedactHmacKey, raw),
-                        _ => "[REDACTED]"
-                    };
+                    redactedProps[kv.Key] = Redact(Convert.ToString(kv.Value, CultureInfo.InvariantCulture) ?? string.Empty, cfg);
+                }
+                else if (RedactInside(kv.Value, cfg) is { } redacted)
+                {
+                    redactedProps ??= new Dictionary<string, object?>(record.Properties, StringComparer.OrdinalIgnoreCase);
+                    redactedProps[kv.Key] = redacted;
                 }
             }
             if (redactedProps is not null)
@@ -1159,6 +1166,66 @@ public static class Log
         }
 
         return record;
+    }
+
+    private static string? NameOf(object value) =>
+        value is bool b ? (b ? "true" : "false") : Convert.ToString(value, CultureInfo.InvariantCulture);
+
+    private static string Redact(string raw, LogConfig cfg) => cfg.RedactMode switch
+    {
+        StaticRedactionMode.Mask => raw.Length <= 4 ? "****" : "***" + raw[^4..],
+        StaticRedactionMode.HmacHash => ComputeHmacToken(cfg.RedactHmacKey, raw),
+        _ => "[REDACTED]"
+    };
+
+    /// <summary>The value with the secrets in its lists and objects hidden, or null if it has none.</summary>
+    private static JsonElement? RedactInside(object? value, LogConfig cfg)
+    {
+        if (IsStable(value) || value is Array { Rank: 1 } a && a.GetType().GetElementType() is { } t && (t.IsPrimitive || t == typeof(string)))
+            return null;
+        JsonElement json;
+        try { json = value is JsonElement e ? e : JsonSerializer.SerializeToElement(value, SharedJsonOptions); }
+        catch { return null; } // It can't be written either
+        if (!HasSecret(json, cfg)) return null;
+
+        using var text = new MemoryStream();
+        using (var writer = new Utf8JsonWriter(text)) WriteRedacted(writer, json, cfg);
+        using var document = JsonDocument.Parse(text.ToArray());
+        return document.RootElement.Clone();
+    }
+
+    private static bool HasSecret(JsonElement value, LogConfig cfg) => value.ValueKind switch
+    {
+        JsonValueKind.Object => value.EnumerateObject().Any(p => cfg.RedactKeys.Contains(p.Name) || HasSecret(p.Value, cfg)),
+        JsonValueKind.Array => value.EnumerateArray().Any(item => HasSecret(item, cfg)),
+        _ => false
+    };
+
+    private static void WriteRedacted(Utf8JsonWriter writer, JsonElement value, LogConfig cfg)
+    {
+        switch (value.ValueKind)
+        {
+            case JsonValueKind.Object:
+                writer.WriteStartObject();
+                foreach (var p in value.EnumerateObject())
+                {
+                    writer.WritePropertyName(p.Name);
+                    if (cfg.RedactKeys.Contains(p.Name))
+                        writer.WriteStringValue(Redact(p.Value.ValueKind == JsonValueKind.Null ? "" : p.Value.ToString(), cfg));
+                    else
+                        WriteRedacted(writer, p.Value, cfg);
+                }
+                writer.WriteEndObject();
+                break;
+            case JsonValueKind.Array:
+                writer.WriteStartArray();
+                foreach (var item in value.EnumerateArray()) WriteRedacted(writer, item, cfg);
+                writer.WriteEndArray();
+                break;
+            default:
+                value.WriteTo(writer);
+                break;
+        }
     }
 
     private static void Deliver(StaticLogRecord record, SinkEntry[] sinksSnapshot, BackgroundDispatcher? dispatcher)

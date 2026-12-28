@@ -4,7 +4,6 @@ using System.Net;
 using System.Net.Http;
 using System.Net.Sockets;
 using System.Text;
-using System.Threading.Channels;
 
 namespace LogForge.StaticLogger.Internal;
 
@@ -35,7 +34,7 @@ internal sealed record PendingRecord(
         Done = done;
 }
 
-internal readonly record struct DispatcherItem(PendingRecord? Record, ManualResetEventSlim? FlushSignal = null);
+internal readonly record struct DispatcherItem(PendingRecord? Record, ManualResetEventSlim? FlushSignal = null, long Bytes = 0);
 
 /// <summary>
 /// Leaves a viewer alone for a while after a failed attempt that took long. Windows needs two seconds to report a refused connection,
@@ -60,10 +59,8 @@ internal sealed class BackgroundDispatcher : IDisposable
 {
     private static readonly TimeSpan ConnectLimit = TimeSpan.FromSeconds(3);
 
-    private const int CollectMs = 10;
-
     private readonly LogConfig _config;
-    private readonly Channel<DispatcherItem> _channel;
+    private readonly RecordQueue _queue;
     // Ends waiting for the network, never the writing to the file.
     private readonly CancellationTokenSource _leaveNetwork = new();
     private readonly Thread _worker;
@@ -72,7 +69,6 @@ internal sealed class BackgroundDispatcher : IDisposable
     private readonly object _spoolGate = new();
     private int _rotateSeq;
     private long _lastFileBucket;
-    private long _droppedCount;
     private FileStream? _fileStream;
     private StreamWriter? _fileWriter;
     private long _currentFileBytes;
@@ -81,7 +77,6 @@ internal sealed class BackgroundDispatcher : IDisposable
     private int _disposed;
     private readonly Lock _priorityGate = new();
     private int _waitingFlushes;
-    private readonly ManualResetEventSlim _hurry = new(false);
 
     private TcpClient? _tcpClient;
     private StreamWriter? _tcpWriter;
@@ -90,7 +85,7 @@ internal sealed class BackgroundDispatcher : IDisposable
     private UdpClient? _udpClient;
     private IPEndPoint? _udpEndPoint;
 
-    public long DroppedCount => Interlocked.Read(ref _droppedCount);
+    public long DroppedCount => _queue.DroppedCount;
     internal int WorkerManagedThreadId => _worker.ManagedThreadId;
     internal ThreadPriority WorkerThreadPriority { get; }
 
@@ -99,19 +94,7 @@ internal sealed class BackgroundDispatcher : IDisposable
         _config = config;
         _lastFileBucket = RollBucket(DateTime.UtcNow, config.RollInterval);
         _lastFlushTicks = Environment.TickCount64;
-        int capacity = Math.Max(64, config.QueueCapacity);
-        _channel = Channel.CreateBounded<DispatcherItem>(
-            new BoundedChannelOptions(capacity)
-            {
-                FullMode = BoundedChannelFullMode.DropOldest,
-                SingleReader = true,
-                SingleWriter = false
-            },
-            itemDropped: dropped =>
-            {
-                if (dropped.FlushSignal is null)
-                    Interlocked.Increment(ref _droppedCount);
-            });
+        _queue = new RecordQueue(Math.Max(64, config.QueueCapacity), config.QueueMaxBytes, config.WhenFull);
 
         if (!string.IsNullOrWhiteSpace(config.HttpEndpoint))
         {
@@ -144,9 +127,8 @@ internal sealed class BackgroundDispatcher : IDisposable
     /// <summary>Hands a record to the writer thread. Nothing in it may change afterwards.</summary>
     public bool Enqueue(PendingRecord record)
     {
-        bool taken = _channel.Writer.TryWrite(new DispatcherItem(record));
-        if (record.Level >= StaticLogLevel.Error && !_hurry.IsSet) _hurry.Set();
-        return taken;
+        // The writer thread itself can log, through a replaced Console.Out. It must not wait for itself.
+        return _queue.Add(record, mayWait: Thread.CurrentThread != _worker);
     }
 
     public bool Flush(TimeSpan? timeout = null)
@@ -156,12 +138,11 @@ internal sealed class BackgroundDispatcher : IDisposable
         ChangeWaitingFlushes(+1);
         try
         {
-            if (!_channel.Writer.TryWrite(new DispatcherItem(null, signal)))
+            if (!_queue.AddFlush(signal))
             {
-                // Channel completed (shutting down); wait for worker to exit and flush.
+                // Queue closed (shutting down); wait for worker to exit and flush.
                 return _worker.Join(waitTime);
             }
-            _hurry.Set();
             return signal.Wait(waitTime);
         }
         finally
@@ -200,33 +181,29 @@ internal sealed class BackgroundDispatcher : IDisposable
     }
 
     // Blocks instead of awaiting: a continuation would leave this thread, and its priority, for the thread pool.
-    // Ends when Dispose has closed the channel and it is empty.
+    // Ends when Dispose has closed the queue and it is empty.
     private void Process(CancellationToken ct)
     {
         int flushIntervalMs = Math.Max(10, _config.FlushIntervalMs);
+        var batch = new List<DispatcherItem>(RecordQueue.BatchSize);
         while (true)
         {
-            if (!_channel.Reader.TryRead(out var item))
+            if (!_queue.TryTake(batch))
             {
                 // Flush buffered writes when idle before blocking.
                 FlushFileWriterIfNeeded(force: true);
-                if (!_channel.Reader.WaitToReadAsync().AsTask().GetAwaiter().GetResult())
+                if (!_queue.WaitForItems())
                     break;
-                // Collect what follows, so that a burst doesn't wake this thread for every record.
-                _hurry.Wait(CollectMs);
-                _hurry.Reset();
                 continue;
             }
 
-            // Batch-drain queued items to amortize disk/network syscalls.
-            int batch = 0;
-            do
+            foreach (var item in batch)
             {
                 HandleItemAsync(item, ct).GetAwaiter().GetResult();
                 if (Environment.TickCount64 - _lastFlushTicks >= flushIntervalMs)
                     FlushFileWriterIfNeeded(force: true);
             }
-            while (++batch <= 1024 && _channel.Reader.TryRead(out item));
+            batch.Clear();
         }
     }
 
@@ -249,7 +226,7 @@ internal sealed class BackgroundDispatcher : IDisposable
         catch
         {
             // A value that can't be written costs its own record, not the writer thread.
-            Interlocked.Increment(ref _droppedCount);
+            _queue.CountDropped();
             return;
         }
 
@@ -698,8 +675,7 @@ internal sealed class BackgroundDispatcher : IDisposable
 
         // Boost priority temporarily so a busy system cannot starve final log draining on exit.
         try { _worker.Priority = ThreadPriority.Normal; } catch { }
-        _channel.Writer.TryComplete();
-        _hurry.Set();
+        _queue.Close();
         try
         {
             // The buffer can hold more than three seconds of work: go on while it shrinks, up to 30 seconds.
@@ -718,7 +694,7 @@ internal sealed class BackgroundDispatcher : IDisposable
         int left = int.MaxValue;
         while (!_worker.Join(TimeSpan.FromSeconds(3)))
         {
-            int now = _channel.Reader.Count;
+            int now = _queue.Count;
             if ((whileItShrinks && now >= left) || Environment.TickCount64 >= giveUpAt)
                 return false;
             left = now;
