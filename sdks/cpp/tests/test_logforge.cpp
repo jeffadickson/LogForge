@@ -11,6 +11,10 @@
 #include <thread>
 #include <vector>
 
+#ifndef _WIN32
+#include <sys/select.h>
+#endif
+
 static void run_unit_tests() {
     logforge::detail::ensure_wsa();
 
@@ -36,6 +40,13 @@ static void run_unit_tests() {
 
     std::vector<std::string> tcp_lines;
     std::thread server_thread([&] {
+        // Waits for the connection, but not forever if none comes.
+        fd_set ready;
+        FD_ZERO(&ready);
+        FD_SET(listen_sock, &ready);
+        timeval limit{};
+        limit.tv_sec = 30;
+        if (select(static_cast<int>(listen_sock) + 1, &ready, nullptr, nullptr, &limit) <= 0) return;
         auto client = accept(listen_sock, nullptr, nullptr);
         if (client == logforge::detail::kInvalidSocket) return;
         std::string buf;
@@ -86,8 +97,9 @@ static void run_unit_tests() {
 
     assert(logforge::Log::flush(std::chrono::milliseconds(3000)));
     logforge::Log::shutdown();
-    logforge::detail::close_socket(listen_sock);
+    // The server may not have accepted yet, so the listener stays open until it is done.
     server_thread.join();
+    logforge::detail::close_socket(listen_sock);
 
     logforge::Log::flush();
     assert(in_proc.size() == 2);

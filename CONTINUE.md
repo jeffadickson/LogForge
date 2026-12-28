@@ -31,7 +31,9 @@ sanitizer; both compile for Windows and Mac. JSON strings compared with the old 
 off, so build it without. `sdks/cpp26`'s test doesn't compile with Clang 19, with or without this change; its new `flush()` calls are untested. The tests of
 `.github/workflows/ci.yml`, cross-language ones included, haven't run, because that workflow is switched off.
 
-Native Windows, Clang 23.1.6, on a busy PC: commit ca04e907 passed 15 of 16 runs, see Priority. The correction has only been compiled for Windows so far, with a test for the
-priority that runs only there. Repeat it before the merge.
+Native Windows, Clang 23.1.6, on a busy PC: commit ca04e907 passed 15 of 16 runs, see Priority. With the correction (a191e93b), 78 runs at full load:
+no flush took over 3 s, the step that had failed took 0.43 s at most, and the Windows-only priority test passed in all 76 runs that reached it. The other 2 runs failed in the test itself:
+it closed its listening socket before its server thread had accepted the connection, which a faster `shutdown()` makes more likely. The test now joins that thread first, with a limit of
+30 s for the connection. Repeating only that step on Windows, joining first failed in none of 2,000 runs (87 before). Only the test changed after a191e93b.
 
 Next, not started: the C# SDK still makes the JSON text in the call (`Log.cs`, `SerializeToNdjsonLine` before `dispatcher.Enqueue`).
